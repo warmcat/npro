@@ -437,8 +437,9 @@ where
     Ok(Served::Body(Serving::new(file, len)))
 }
 
-/// 301 to the request's url with `/` on the end: C's
-/// `lws_http_redirect_hit()`.  With no `Host` to make it from, 400.
+/// 301 to the request's url with `/` on the end, its query kept: C's
+/// `lws_http_redirect_hit()`.  With no `Host` to make it from, 400; too
+/// long with its query, 414 rather than a redirect without it.
 fn redirect_with_slash<S, F, C>(
     txn: &mut Txn<'_, S>,
     scheme: Scheme,
@@ -447,6 +448,11 @@ fn redirect_with_slash<S, F, C>(
 where
     S: AsRef<[u8]> + AsMut<[u8]>,
 {
+    let mut query = [0u8; MAX_PATH];
+    let Ok(q) = txn.query(&mut query) else {
+        txn.status(414)?;
+        return Ok(Served::Answered);
+    };
     let mut loc = [0u8; MAX_PATH];
     let mut n = 0usize;
     let fits = {
@@ -470,6 +476,7 @@ where
         }) && push(host)
             && push(path)
             && push(b"/")
+            && push(query.get(..q).unwrap_or_default())
     };
     if !fits {
         txn.status(414)?;

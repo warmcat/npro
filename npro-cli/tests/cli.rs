@@ -94,11 +94,12 @@ mod cli {
             assert!(text.ends_with("<html>served</html>"));
             let moved = ask(
                 &sock,
-                b"GET /old/thing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                b"GET /old/thing?a=1&b=x%26y HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             );
+            // the rest of the path and the query go with it
             assert!(
                 moved.starts_with(
-                    b"HTTP/1.1 301 Redirect\r\nlocation: https://example.com/new/thing\r\n"
+                    b"HTTP/1.1 301 Redirect\r\nlocation: https://example.com/new/thing?a=1&b=x%26y\r\n"
                 ),
                 "{}",
                 moved.escape_ascii()

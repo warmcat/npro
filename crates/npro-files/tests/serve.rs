@@ -275,6 +275,16 @@ mod serve {
             "HTTP/1.1 301 Redirect\r\nlocation: http://test/docs/\r\ncontent-type: text/html\
              \r\ncontent-length: 0\r\nx-vhost: 1\r\nx-docs: 1\r\n\r\n"
         );
+        // its query kept, each name and value as it was encoded: C's
+        // api-test-sansio case 50
+        let (out6, _) = answer(&mut tree(), None, &get("/docs?limit=3&b=x%26y"));
+        assert!(
+            out6.starts_with(
+                b"HTTP/1.1 301 Redirect\r\nlocation: http://test/docs/?limit=3&b=x%26y\r\n"
+            ),
+            "{}",
+            out6.escape_ascii()
+        );
         let (out5, _) = answer(&mut tree(), None, &get("/docs/"));
         assert!(out5.ends_with(
             b"x-docs: 1\r\ncache-control: no-store\r\netag: 000000046553F100\r\n\r\ndocs"

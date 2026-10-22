@@ -82,7 +82,8 @@ pub struct Redirect<'p> {
 pub enum Append {
     /// Nothing: every request goes to `to` as it is.
     Nothing,
-    /// The rest of the request's path, after a `/`: C's `append-path`.
+    /// The rest of the request's path, after a `/`, and its query: C's
+    /// `append-path`.
     Path,
 }
 
@@ -756,20 +757,28 @@ fn read_off_the_turn<'s, 'j>(
 }
 
 /// Answers the request with the redirect `r` says: 301 to its `to`, the
-/// rest of the path after it if it appends, or 414 if that does not
-/// fit [`MAX_LOCATION`].
+/// rest of the path after it and the request's query if it appends, as
+/// C does since caa69dc7a, or 414 if that does not fit [`MAX_LOCATION`]:
+/// never a redirect without the query.
 fn redirect<S: AsRef<[u8]> + AsMut<[u8]>>(
     r: &Redirect<'_>,
     txn: &mut Txn<'_, S>,
 ) -> Result<(), npro_ss::event::RespondError> {
     let mut loc = Vec::with_capacity(MAX_LOCATION);
     loc.extend_from_slice(r.to.as_bytes());
-    if let (Append::Path, Some(routed)) = (r.append, txn.route()) {
-        if !routed.rest.is_empty() {
-            if !loc.ends_with(b"/") {
-                loc.push(b'/');
+    if let Append::Path = r.append {
+        if let Some(routed) = txn.route() {
+            if !routed.rest.is_empty() {
+                if !loc.ends_with(b"/") {
+                    loc.push(b'/');
+                }
+                loc.extend_from_slice(routed.rest);
             }
-            loc.extend_from_slice(routed.rest);
+        }
+        let mut query = [0u8; MAX_LOCATION];
+        match txn.query(&mut query) {
+            Ok(n) => loc.extend_from_slice(query.get(..n).unwrap_or_default()),
+            Err(npro_ss::query::TooLong) => return txn.status(414),
         }
     }
     if loc.len() > MAX_LOCATION {

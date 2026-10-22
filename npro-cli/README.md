@@ -110,8 +110,8 @@ authority come after; nothing here stops them):
   - `proxy`: requests passed to the origin at `address` (`unix:/path`
     or a host and port) under its `path`, with `host` the `Host` sent
     when the request had none;
-  - `redirect`: 301 to `to`, the rest of the request's path appended
-    if `append-path`;
+  - `redirect`: 301 to `to`, the rest of the request's path and its
+    query appended if `append-path`;
   - `cgi`: each request answered by a process running `exec` (C's
     `cgi://` origin), given the request as its environment (RFC 3875's
     variables as lwsws sets them, `PATH_INFO` the path after the
