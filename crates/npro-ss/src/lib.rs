@@ -14,6 +14,8 @@
 //!   one side and the application on the other;
 //! - [`event`]: what a stream is told, and the handles some events lend;
 //! - [`id`]: the ids streams, connections and listeners are named by;
+//! - [`query`]: a request's query put back together, to pass on or
+//!   redirect with;
 //! - [`access`]: the access log's line, in C's form, from a request and
 //!   its transaction's end.
 //!
@@ -109,4 +111,5 @@ pub mod access;
 pub mod event;
 pub mod id;
 pub mod policy;
+pub mod query;
 pub mod ss;

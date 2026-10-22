@@ -1,11 +1,12 @@
 //! The onward request's path: the origin's own prefix, then what came
 //! after the route's, re-encoded, then the arguments put back together.
-//! C's `lws_http_proxy_start()` with `lws_proxy_pct_encode()`.
+//! C's `lws_http_proxy_start()` with `lws_http_pct_encode()`.
 //!
 //! The parser decoded the request's path and split its query at every
 //! `&`, decoding each piece; what goes to the origin is encoded again,
-//! each argument's name and value separately, so a decoded `=` or `&`
-//! inside one cannot change the split the origin sees.
+//! the arguments as [`npro_ss::query`] puts them back together, so a
+//! decoded `=` or `&` inside one cannot change the split the origin
+//! sees.
 
 /// The longest onward path, arguments included: C's
 /// `max_http_header_data`, 1024 where nothing else is set.
@@ -15,12 +16,6 @@ pub const MAX_ONWARD: usize = 1024;
 /// characters, and the `/` and `.` of a path.
 const fn keep_in_path(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~' | b'/')
-}
-
-/// What is left as it is in an argument's name or value: the unreserved
-/// characters alone, so `=`, `&` and `/` are encoded.
-const fn keep_in_query(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~')
 }
 
 /// The onward path being composed.
@@ -72,20 +67,10 @@ impl Onward {
     ///
     /// [`TooLong`].
     pub fn with_args<'a>(mut self, args: impl Iterator<Item = &'a [u8]>) -> Result<Self, TooLong> {
-        for (i, arg) in args.enumerate() {
-            self.push(if i == 0 { b"?" } else { b"&" })?;
-            match arg.iter().position(|c| *c == b'=') {
-                Some(eq) => {
-                    self.push_encoded(arg.get(..eq).unwrap_or_default(), keep_in_query)?;
-                    self.push(b"=")?;
-                    self.push_encoded(
-                        arg.get(eq.saturating_add(1)..).unwrap_or_default(),
-                        keep_in_query,
-                    )?;
-                }
-                None => self.push_encoded(arg, keep_in_query)?,
-            }
-        }
+        let mut query = [0u8; MAX_ONWARD];
+        let n =
+            npro_ss::query::requery(args, &mut query).map_err(|npro_ss::query::TooLong| TooLong)?;
+        self.push(query.get(..n).unwrap_or_default())?;
         Ok(self)
     }
 

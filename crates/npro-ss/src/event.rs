@@ -413,6 +413,18 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
         self.table().fragments(Token::UriArgs)
     }
 
+    /// The request's arguments put back together as a query, `?a=1&b=2`,
+    /// into `out`, to pass on or to redirect with: how long it is, 0 for
+    /// none.  Each name and value is encoded on its own
+    /// ([`crate::query`]).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::query::TooLong`]: it does not fit `out`.
+    pub fn query(&self, out: &mut [u8]) -> Result<usize, crate::query::TooLong> {
+        crate::query::requery(self.args(), out)
+    }
+
     /// The value of the request's header `name`, any case, without its
     /// `:`.  A header that came more than once gives its first; one that
     /// npro knows by name is found as C's lextable finds it, any other
