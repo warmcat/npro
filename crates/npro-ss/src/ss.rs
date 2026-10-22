@@ -1949,7 +1949,7 @@ mod tests {
     extern crate alloc;
 
     use super::*;
-    use crate::access::{MAX_HEAD, MAX_LINE, MAX_PARTS, Record};
+    use crate::access::{MAX_LINE, Record};
     use crate::event::{Filled, MAX_HEADERS};
     use crate::policy::Payload;
     use alloc::vec;
@@ -3109,72 +3109,152 @@ mod tests {
         assert!(out[..m].ends_with(b"\" 0 0 \"https://x/'q'\" \"ua 'q' _\"\n"));
     }
 
-    #[test]
-    fn an_access_log_line_is_cut_to_c_size_the_user_agent_first() {
+    /// The access log record of the one request in `req`.
+    fn access_record(req: &[u8], peer: Option<SocketAddr>) -> Record {
         let ls = [listener!(WsPolicy::NotTaken)];
-        let mut sl: Slots = (0..2).map(|_| Slot::new(storage(4096, 0))).collect();
+        // a table and a read buffer with room for the longest of these
+        // heads
+        let mut st = storage(512, 0);
+        st.h1.table = vec![0; 4096];
+        st.bufs.rx = vec![0; 4096];
+        let mut sl: Slots = vec![Slot::new(st)];
         let mut ss = Ss::new(&ls, &mut sl).unwrap();
-        let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
-        let long = |c: u8, n: usize| alloc::string::String::from_utf8(vec![c; n]).unwrap();
-        let req = alloc::format!(
-            "GET /{} HTTP/1.0\r\nReferer: {}\r\nUser-Agent: {}\r\n\r\n",
-            long(b'p', 300),
-            long(b'r', 300),
-            long(b'u', 300)
-        );
-        read(&mut ss, conn, req.as_bytes());
+        let conn = ss.accepted(T0, ListenerId::new(0), None, peer).unwrap();
+        // as much as each read takes
+        for piece in req.chunks(512) {
+            read(&mut ss, conn, piece);
+        }
         let mut record = None;
         while let Some(ev) = ss.poll_event(T0) {
             if let Kind::ServerTxn(txn) = ev.kind {
                 record = Some(Record::of(&txn, 0));
             }
         }
+        record.unwrap()
+    }
+
+    /// The access log line `record` comes to, checked to be one whole
+    /// line whatever the peer sent: printable ASCII, every `\` the start
+    /// of a whole escape, six quotes, the newline.
+    fn access_line(record: &Record, sent: u64) -> alloc::string::String {
         let mut out = [0u8; MAX_LINE];
-        let n = record.unwrap().line(
+        let n = record.line(
             Ended {
                 status: Some(200),
-                sent: u64::MAX,
+                sent,
             },
             &mut out,
         );
-        let line = core::str::from_utf8(&out[..n]).unwrap();
-        assert!(n <= MAX_LINE, "{line}");
-        assert!(line.starts_with("- - - [01/Jan/1970:00:00:00 +0000] \"GET /ppp"));
-        // the head is C's 255, so the request line is cut, its quote lost
-        // as C loses it; the referrer takes what is left, which C gives it
-        // first; nothing is left for the user agent; and the line closes
-        assert_eq!(line.find(" 200 "), Some(MAX_HEAD));
-        assert!(line.ends_with(&alloc::format!(
-            " 200 {} \"{}\" \"\"\n",
-            u64::MAX,
-            long(b'r', MAX_PARTS - MAX_HEAD)
-        )));
-        assert_eq!(line.matches('"').count(), 5);
-        // a short referrer leaves the user agent its room
-        let conn2 = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
-        let req2 = alloc::format!(
-            "GET / HTTP/1.1\r\nReferer: ref\r\nUser-Agent: {}\r\n\r\n",
-            long(b'u', 600)
+        let body = out[..n].strip_suffix(b"\n").unwrap();
+        assert!(
+            body.iter().all(|b| (0x20..0x7f).contains(b)),
+            "{:?}",
+            body.escape_ascii()
         );
-        read(&mut ss, conn2, req2.as_bytes());
-        let mut record2 = None;
-        while let Some(ev) = ss.poll_event(T0) {
-            if let Kind::ServerTxn(txn) = ev.kind {
-                record2 = Some(Record::of(&txn, 0));
-            }
+        let line = core::str::from_utf8(body).unwrap();
+        let mut rest = body;
+        while let Some(i) = rest.iter().position(|b| *b == b'\\') {
+            rest = match rest.get(i..).unwrap_or_default() {
+                [_, b'\\', more @ ..] => more,
+                [_, b'x', h, l, more @ ..] if h.is_ascii_hexdigit() && l.is_ascii_hexdigit() => {
+                    more
+                }
+                _ => panic!("a part escape: {line}"),
+            };
         }
-        let m = record2.unwrap().line(
-            Ended {
-                status: Some(200),
-                sent: 1,
-            },
-            &mut out,
+        assert_eq!(line.matches('"').count(), 6, "{line}");
+        line.into()
+    }
+
+    #[test]
+    fn an_access_log_line_escapes_what_the_peer_sent() {
+        let peer: SocketAddr = "[2001:db8::1]:4242".parse().unwrap();
+        let record = access_record(
+            b"GET /a%5cb%9b HTTP/1.1\r\nHost: test\r\nReferer: https://x/\\\r\n\
+              User-Agent: ua \x9b \xc2\x9b \\\r\n\r\n",
+            Some(peer),
         );
-        let line2 = core::str::from_utf8(&out[..m]).unwrap();
-        assert!(m <= MAX_LINE && m > MAX_LINE - 40, "{m}: {line2}");
-        assert!(line2.contains("\"GET / HTTP/1.1\" 200 1 \"ref\" \"uuuu"));
-        assert!(line2.ends_with("u\"\n"));
-        assert_eq!(line2.matches('"').count(), 6);
+        // the path's decoded backslash and C1 byte, the referrer's and the
+        // user agent's raw ones: none reaches the log as it came, and no
+        // field's closing quote is escaped by the peer's backslash
+        assert!(
+            access_line(&record, 1).ends_with(
+                r#""GET /a\\b\x9b HTTP/1.1" 200 1 "https://x/\\" "ua \x9b \xc2\x9b \\""#
+            )
+        );
+        assert!(access_line(&record, 1).starts_with("2001:db8::1 - - ["));
+    }
+
+    #[test]
+    fn an_access_log_line_keeps_its_request_and_shares_the_rest() {
+        let long = |c: u8, n: usize| alloc::string::String::from_utf8(vec![c; n]).unwrap();
+        // a path past C's 255 is cut, but the request line is whole, its
+        // quote kept, however long the rest is
+        let record = access_record(
+            alloc::format!(
+                "GET /{} HTTP/1.0\r\nReferer: {}\r\nUser-Agent: {}\r\n\r\n",
+                long(b'p', 300),
+                long(b'r', 900),
+                long(b'u', 900)
+            )
+            .as_bytes(),
+            None,
+        );
+        let cut = access_line(&record, u64::MAX);
+        assert!(cut.starts_with(&alloc::format!(
+            "- - - [01/Jan/1970:00:00:00 +0000] \"GET /{} HTTP/1.0\" 200 {} \"rrr",
+            long(b'p', 254),
+            u64::MAX
+        )));
+        // too long both: each is given half of the room
+        let (r, u) = (cut.matches('r').count(), cut.matches('u').count());
+        assert!(r.abs_diff(u) <= 1, "{r} {u}: {cut}");
+        // a path of escapes is cut between them
+        let escapes = access_record(
+            alloc::format!("GET /{} HTTP/1.1\r\n\r\n", "%9b".repeat(100)).as_bytes(),
+            None,
+        );
+        assert!(access_line(&escapes, 0).contains(&alloc::format!(
+            "GET /{} HTTP/1.1\" 200 0 \"\" \"\"",
+            r"\x9b".repeat(63)
+        )));
+        // as C's sweep: a 400 byte referrer and user agents of every
+        // length, the referrer kept whole while the user agent needs less
+        // than half of the room, and each cut fairly past that
+        let mut room = None;
+        for ul in (0..=700).step_by(7) {
+            let swept = access_line(
+                &access_record(
+                    alloc::format!(
+                        "GET / HTTP/1.1\r\nReferer: {}\r\nUser-Agent: {}\r\n\r\n",
+                        long(b'r', 400),
+                        long(b'u', ul)
+                    )
+                    .as_bytes(),
+                    None,
+                ),
+                1,
+            );
+            assert!(swept.contains("\"GET / HTTP/1.1\" 200 1 \""), "{swept}");
+            let (rs, us) = (swept.matches('r').count(), swept.matches('u').count());
+            if rs == 400 && us == ul {
+                continue;
+            }
+            // cut: the room is the same each time, and shared as C shares
+            // it
+            let both = rs.checked_add(us).unwrap();
+            let all = *room.get_or_insert(both);
+            assert_eq!(both, all, "{swept}");
+            let half = all.checked_div(2).unwrap();
+            assert_eq!(us, ul.min(all.checked_sub(rs).unwrap()), "{swept}");
+            let fair = if ul < half {
+                all.checked_sub(ul).unwrap()
+            } else {
+                half
+            };
+            assert_eq!(rs, fair, "{swept}");
+        }
+        assert!(room.is_some());
     }
 
     #[test]

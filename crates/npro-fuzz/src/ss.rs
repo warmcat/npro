@@ -181,8 +181,10 @@ fn check_routed(txn: &Txn<'_, Vec<u8>>) {
 }
 
 /// The access log's line for the request is whole and one line: the
-/// peer's fields cannot add a record, hide the rest, or break the
-/// quoting, however long or strange they are.
+/// peer's fields cannot add a record, hide the rest, break the quoting or
+/// reach a terminal, however long or strange they are.  It is printable
+/// ASCII and its newline, every `\` begins a whole escape, `\\` or `\xhh`,
+/// and it has its six quotes.
 fn check_access_line(txn: &Txn<'_, Vec<u8>>, how: u8) {
     let record = Record::of(txn, u64::from(how) << 24);
     let mut out = [0u8; MAX_LINE];
@@ -194,12 +196,25 @@ fn check_access_line(txn: &Txn<'_, Vec<u8>>, how: u8) {
         &mut out,
     );
     let line = out.get(..n).unwrap_or_default();
-    let quotes = line.split(|b| *b == b'"').count().saturating_sub(1);
-    let controls = line
-        .iter()
-        .filter(|b| (**b < 0x20 && **b != b'\n') || **b == 0x7f)
-        .count();
-    if n == 0 || n > MAX_LINE || !line.ends_with(b"\n") || quotes != 6 || controls != 0 {
+    let body = line.strip_suffix(b"\n").unwrap_or(line);
+    let quotes = body.split(|b| *b == b'"').count().saturating_sub(1);
+    let printable = body.iter().all(|b| (0x20..0x7f).contains(b));
+    let mut escapes = true;
+    let mut rest = body;
+    while let Some(i) = rest.iter().position(|b| *b == b'\\') {
+        rest = rest.get(i.saturating_add(1)..).unwrap_or_default();
+        match rest {
+            [b'\\', more @ ..] => rest = more,
+            [b'x', h, l, more @ ..] if h.is_ascii_hexdigit() && l.is_ascii_hexdigit() => {
+                rest = more;
+            }
+            _ => {
+                escapes = false;
+                break;
+            }
+        }
+    }
+    if n == 0 || n > MAX_LINE || body.len() == line.len() || quotes != 6 || !printable || !escapes {
         finding(
             TARGET,
             format_args!(
