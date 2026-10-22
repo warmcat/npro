@@ -165,9 +165,13 @@ pub struct Request<'a> {
     pub method: &'a [u8],
     /// The path, with any urlargs.
     pub path: &'a [u8],
-    /// The `Host`, if any.
+    /// The `Host`, if any.  A bare IPv6 literal, `::1`, is sent
+    /// bracketed, `[::1]`, as C's `lws_http_client_authority()` sends it:
+    /// on the wire it cannot be told from a host and port (RFC 3986
+    /// 3.2.2).  Given as a name, as for tls' SNI, it stays bare.
     pub host: Option<&'a [u8]>,
-    /// The `Origin`'s host, sent after the scheme, if any.
+    /// The `Origin`'s host, sent after the scheme, if any; a bare IPv6
+    /// literal bracketed as for `host`.
     pub origin: Option<&'a [u8]>,
     /// The scheme `Origin` says.
     pub scheme: Scheme,
@@ -1386,7 +1390,7 @@ fn request_head<S: AsRef<[u8]> + AsMut<[u8]>>(
     }
     if let Some(h) = r.host {
         o.push(b"Host: ")?;
-        o.push(h)?;
+        push_authority(o, h)?;
         o.push(b"\r\n")?;
     }
     if let Some(origin) = r.origin {
@@ -1394,7 +1398,7 @@ fn request_head<S: AsRef<[u8]> + AsMut<[u8]>>(
             Scheme::Http => b"Origin: http://",
             Scheme::Https => b"Origin: https://",
         })?;
-        o.push(origin)?;
+        push_authority(o, origin)?;
         o.push(b"\r\n")?;
     }
     match r.connection {
@@ -1413,6 +1417,24 @@ fn request_head<S: AsRef<[u8]> + AsMut<[u8]>>(
         RequestBody::Chunked => o.push(b"Transfer-Encoding: chunked\r\n")?,
     }
     o.push(b"\r\n")
+}
+
+/// A host the caller gave, as an authority to send: C's
+/// `lws_http_client_authority()`.  More than one `:` and no bracket is a
+/// bare IPv6 literal, which is bracketed; anything else goes as it is.
+fn push_authority<S: AsRef<[u8]> + AsMut<[u8]>>(
+    o: &mut Own<S>,
+    host: &[u8],
+) -> Result<(), RespondError> {
+    let bare_v6 =
+        host.first() != Some(&b'[') && host.iter().filter(|c| **c == b':').nth(1).is_some();
+    if bare_v6 {
+        o.push(b"[")?;
+        o.push(host)?;
+        o.push(b"]")
+    } else {
+        o.push(host)
+    }
 }
 
 /// C's `atoi()`: leading white space, a sign, then digits, as far as they
@@ -1478,6 +1500,54 @@ mod tests {
         let mut out = [0u8; 512];
         let _ = c.tx(T0, &mut out, &mut NoPayload);
         c
+    }
+
+    #[test]
+    fn a_bare_ipv6_host_and_origin_go_bracketed() {
+        let head = |host: &'static [u8]| {
+            let mut c = Client::new(
+                Storage {
+                    table: [0u8; 1024],
+                    out: [0u8; 1024],
+                },
+                Request {
+                    method: b"GET",
+                    path: b"/x",
+                    host: Some(host),
+                    origin: Some(host),
+                    scheme: Scheme::Https,
+                    no_cache: false,
+                    connection: Connection::KeepAlive,
+                    headers: &[],
+                    body: RequestBody::None,
+                },
+            )
+            .unwrap();
+            let mut out = [0u8; 512];
+            let n = c.tx(T0, &mut out, &mut NoPayload);
+            out[..n].to_vec()
+        };
+        // as C sends them: a literal on its own can't be told from a host
+        // and port on the wire; bracketed already, a name, or a host and
+        // port, each goes as it came
+        for (given, sent) in [
+            (&b"::1"[..], &b"[::1]"[..]),
+            (b"2001:db8::1", b"[2001:db8::1]"),
+            (b"[::1]", b"[::1]"),
+            (b"[::1]:8443", b"[::1]:8443"),
+            (b"h:80", b"h:80"),
+            (b"127.0.0.1", b"127.0.0.1"),
+        ] {
+            let want = [
+                &b"GET /x HTTP/1.1\r\nHost: "[..],
+                sent,
+                b"\r\nOrigin: https://",
+                sent,
+                b"\r\n\r\n",
+            ]
+            .concat();
+            assert_eq!(head(given), want, "{}", given.escape_ascii());
+        }
     }
 
     #[test]
