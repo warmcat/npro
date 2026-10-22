@@ -67,6 +67,11 @@ fi
 "$cc" -g -Wall -Wextra -Wno-unused-parameter $flags \
 	-o "$b/c-heads" "$dst/c-heads.c" "$b/lib/libwebsockets.a" -lpthread -lm
 
+# the corpus in byte order, whatever the locale, so the output's order
+# changes only when the corpus does
+LC_ALL=C
+export LC_ALL
+
 heads=""
 for f in "$dst"/requests/*.http "$dst"/responses/*.http; do
 	heads="$heads server:$f client:$f"
