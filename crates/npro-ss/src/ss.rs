@@ -1825,6 +1825,12 @@ where
     let (at, taken) = match conn.role() {
         Role::H1Server(server) => {
             let t = server.request();
+            if t.is_present(Token::Connect) {
+                // asking for a tunnel, which npro makes nowhere: refused as
+                // C refuses one with no CONNECT mount for it (G-002),
+                // rather than handed to a stream that never asked for it
+                return refuse_connect(conn, now);
+            }
             let vhost = find_vhost(l.vhosts, t.first(Token::Host)).unwrap_or(0);
             let path = request_path(t).unwrap_or_default();
             let found = l.vhosts.get(vhost).and_then(|v| find_route(v.routes, path));
@@ -1874,6 +1880,30 @@ where
         }
         // never so: the request was just found awaiting its answer
         Err(_) => Kind::UpgradeRefused(Refusal::Dropped),
+    }
+}
+
+/// A CONNECT refused, as C refuses one nothing is mounted for: 405 with
+/// an empty `allow:` and C's status page, and the connection shut down
+/// once that has gone.
+fn refuse_connect<S, R, T>(conn: &mut Conn<S, R>, now: Instant) -> Kind<'_, S, R, T>
+where
+    S: AsRef<[u8]> + AsMut<[u8]>,
+    R: Random,
+{
+    let RoleMut::H1Server(server) = conn.role_mut() else {
+        return Kind::PeerClose { code: None };
+    };
+    if server
+        .refuse_upgrade(now, 405, Some((b"allow", b"")))
+        .is_ok()
+    {
+        Kind::UpgradeRefused(Refusal::Status(405))
+    } else {
+        // never so: the request was just found awaiting its answer, and
+        // the page fits any storage that held its head
+        server.abort();
+        Kind::UpgradeRefused(Refusal::Dropped)
     }
 }
 
@@ -2558,6 +2588,32 @@ mod tests {
         read(&mut ss, b, none);
         assert_eq!(serve(&mut ss, true), [Seen::Refused(Refusal::Status(400))]);
         assert!(written(&mut ss, b).starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+    }
+
+    #[test]
+    fn a_connect_is_refused_never_given_to_a_stream() {
+        let ls = [listener!(WsPolicy::NotTaken)];
+        let mut sl = slots(1);
+        let mut ss = Ss::new(&ls, &mut sl).unwrap();
+        let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+        // a request behind it on the connection is not served either
+        read(
+            &mut ss,
+            conn,
+            b"CONNECT test:443 HTTP/1.1\r\nHost: test:443\r\n\r\nGET / HTTP/1.1\r\nHost: test\r\n\r\n",
+        );
+        assert_eq!(serve(&mut ss, true), [Seen::Refused(Refusal::Status(405))]);
+        let out = written(&mut ss, conn);
+        assert!(
+            out.starts_with(
+                b"HTTP/1.1 405 Method Not Allowed\r\ncontent-type: text/html\r\nallow: \r\n"
+            ),
+            "{}",
+            out.escape_ascii()
+        );
+        assert!(out.ends_with(b"<h1>405</h1></body></html>"));
+        // shut down once it has gone
+        assert!(matches!(ss.want(T0, conn), Ok(Want::HalfClose)));
     }
 
     #[test]

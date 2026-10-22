@@ -449,4 +449,13 @@ mod ss_server_replay {
             replay(&transcript(&all, case), Is::Uri, Deflate::Off);
         }
     }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "reads the transcripts: native runs keep it")]
+    fn cs_connect_transcripts_replay_through_a_stream() {
+        let all = vendored().unwrap();
+        for case in ["h1-connect-unmounted", "h1-connect-other-target"] {
+            replay(&transcript(&all, case), Is::Uri, Deflate::Off);
+        }
+    }
 }

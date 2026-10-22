@@ -49,8 +49,9 @@ pub enum Kind<'a, S, R, T> {
         /// The route it was on, whose `to` says what serves it.
         route: &'a Route<'a>,
     },
-    /// The request asked for ws, and was refused as C refuses it: the
-    /// connection closes once the refusal has gone.
+    /// The request asked to switch its connection, to ws, or with
+    /// `CONNECT` to a tunnel, which npro makes nowhere, and was refused as
+    /// C refuses it: the connection closes once the refusal has gone.
     UpgradeRefused(Refusal),
     /// A stream that asked for ws on connecting has the server's
     /// agreement, C's `CLIENT_ESTABLISHED`: from here its payload is
@@ -346,7 +347,8 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
 
     /// The request's path, decoded and made safe as the parser does
     /// (`//`, `/./` and `/../` taken out, never above the root), without
-    /// its arguments; for `CONNECT`, the authority.
+    /// its arguments.  (A `CONNECT`, whose target is an authority, never
+    /// reaches a stream: npro-ss refuses it, [`Kind::UpgradeRefused`].)
     #[must_use]
     pub fn path(&self) -> Option<&[u8]> {
         request_path(self.table())
