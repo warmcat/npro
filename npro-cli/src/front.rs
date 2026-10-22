@@ -689,7 +689,17 @@ fn apply(ss: &mut Streams<'_, Front>, now: Instant, a: Act) {
             let _ = npro_proxy::answer(ss, client, origin, proxy_side);
         }
         Act::Status(s, code) => status(ss, now, s, code),
-        Act::OriginGone(client) => npro_proxy::origin_gone(ss, now, client, proxy_side),
+        Act::OriginGone { client, origin } => {
+            npro_proxy::origin_gone(ss, now, client, origin, proxy_side);
+        }
+        // the proxying is over with the client's transaction: its stream
+        // takes the next request on its connection afresh
+        Act::Over { client, origin } => {
+            if let Ok(u) = ss.user(client) {
+                u.state = State::Answered;
+            }
+            let _ = ss.destroy(now, origin);
+        }
         Act::Destroy(s) => {
             let _ = ss.destroy(now, s);
         }
@@ -846,14 +856,18 @@ pub fn act<'s>(
                 Some(d) => Then::Dist(d.event(*i, kind, now, jobs)),
                 None => Then::Nothing,
             },
-            (
-                State::Idle | State::Answered | State::File(_) | State::Proxy(_),
-                Kind::ServerTxnEnd(ended),
-            ) => {
+            (State::Idle | State::Answered | State::File(_), Kind::ServerTxnEnd(ended)) => {
                 if let Some((at, record)) = log.take() {
                     logs.write(at, &record, ended);
                 }
                 Then::Nothing
+            }
+            // a proxied transaction over: the proxy is over with it too
+            (State::Proxy(side), kind @ Kind::ServerTxnEnd(ended)) => {
+                if let Some((at, record)) = log.take() {
+                    logs.write(at, &record, ended);
+                }
+                Then::Acts(npro_proxy::on_event(stream, side, kind))
             }
             // a script's transaction over, or its client gone: the script
             // is over with

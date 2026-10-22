@@ -186,7 +186,13 @@ fn apply(ss: &mut S<'_>, a: Act) {
                 let _ = ss.request_tx(s);
             }
         }
-        Act::OriginGone(client) => origin_gone(ss, T0, client, side_of),
+        Act::OriginGone { client, origin } => origin_gone(ss, T0, client, origin, side_of),
+        Act::Over { client, origin } => {
+            if let Ok(u) = ss.user(client) {
+                *u = App::Idle;
+            }
+            let _ = ss.destroy(T0, origin);
+        }
         Act::Destroy(s) => drop(ss.destroy(T0, s)),
         Act::RequestTx(s) => drop(ss.request_tx(s)),
         Act::Flow(s, f) => drop(ss.flow(s, f)),

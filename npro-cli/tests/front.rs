@@ -1,8 +1,8 @@
 //! The front over real sockets: a directory served by npro-files through
 //! the runner, its reads done by the adapter's workers, a 404 document,
 //! a 304, a HEAD, a request passed to an origin by npro-proxy and its
-//! answer passed back, an origin that is not there, and a policy naming
-//! a service that is not built in.
+//! answer passed back, and a second on the same connection, an origin
+//! that is not there, and a policy naming a service that is not built in.
 
 #![expect(
     unused_crate_dependencies,
@@ -49,30 +49,49 @@ mod front {
     /// its request's head kept, and `body` sent back with a length, then
     /// closed.  `None` for an address nothing listens on.
     fn origin(body: Vec<u8>) -> (&'static str, thread::JoinHandle<Vec<u8>>) {
+        let (address, handle) = origins(vec![body]);
+        (
+            address,
+            thread::spawn(move || handle.join().unwrap().concat()),
+        )
+    }
+
+    /// An origin the test plays, at `address`: a connection accepted for
+    /// each of `bodies`, in turn, its request's head kept and the body
+    /// sent back with a length, the connection closed only once the next
+    /// is accepted, so it lingers into the client's next request.
+    fn origins(bodies: Vec<Vec<u8>>) -> (&'static str, thread::JoinHandle<Vec<Vec<u8>>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let address: &'static str = l.local_addr().unwrap().to_string().leak();
         let handle = thread::spawn(move || {
-            let (mut s, _) = l.accept().unwrap();
-            let mut head = Vec::new();
-            let mut buf = [0u8; 1024];
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = s.read(&mut buf).unwrap();
-                if n == 0 {
-                    break;
+            let mut heads = Vec::new();
+            let mut last = None;
+            for body in bodies {
+                let (mut s, _) = l.accept().unwrap();
+                drop(last.take());
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&buf[..n]);
                 }
-                head.extend_from_slice(&buf[..n]);
-            }
-            s.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Origin: 1\r\n\
-                     Set-Cookie: a=1\r\nContent-Length: {}\r\n\r\n",
-                    body.len()
+                s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Origin: 1\r\n\
+                         Set-Cookie: a=1\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
-            )
-            .unwrap();
-            s.write_all(&body).unwrap();
-            head
+                .unwrap();
+                s.write_all(&body).unwrap();
+                heads.push(head);
+                last = Some(s);
+            }
+            heads
         });
         (address, handle)
     }
@@ -383,6 +402,62 @@ mod front {
                     "{sent}"
                 );
                 assert!(sent.contains("cookie: s=2\r\n"), "{sent}");
+            }));
+            stop.stop();
+            server.join().unwrap().unwrap();
+            if let Err(e) = outcome {
+                std::panic::resume_unwind(e);
+            }
+        });
+        drop(std::fs::remove_dir_all(root));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets: native runs keep it")]
+    fn requests_on_one_connection_are_each_passed_to_the_origin() {
+        let (up, origin) = origins(vec![b"one".to_vec(), b"two".to_vec()]);
+        let root = www("requests_on_one_connection_are_each_passed_to_the_origin");
+        let (services, listener) = policy_with(root, up);
+        let listeners = [listener];
+        let mut app = App {
+            services,
+            logs: Logs::none(),
+            dist: None,
+        };
+        let bound = bind(&listeners).unwrap();
+        let addr = bound.local_addr(ListenerId::new(0)).unwrap();
+        let stop = Stop::new();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                bound.serve(
+                    8,
+                    |ss: &mut Streams<'_, Front>, now, jobs| {
+                        act(&mut app, ss, now, jobs);
+                    },
+                    Workers::default(),
+                    &stop,
+                )
+            });
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // the second request, kept alive behind the first, is
+                // passed on as the first was, although the first origin's
+                // connection is still open when it comes
+                let got = ask(
+                    addr,
+                    &format!(
+                        "GET /up/a HTTP/1.1\r\nHost: localhost\r\n\r\n{}",
+                        get("/up/b", "")
+                    ),
+                );
+                let got = String::from_utf8_lossy(&got);
+                assert_eq!(got.matches("HTTP/1.1 200 OK\r\n").count(), 2, "{got}");
+                assert!(
+                    got.contains("\r\n\r\none") && got.ends_with("\r\n\r\ntwo"),
+                    "{got}"
+                );
+                let sent = origin.join().unwrap();
+                assert!(sent[0].starts_with(b"GET /o/a HTTP/1.1\r\n"));
+                assert!(sent[1].starts_with(b"GET /o/b HTTP/1.1\r\n"));
             }));
             stop.stop();
             server.join().unwrap().unwrap();

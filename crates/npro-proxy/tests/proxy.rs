@@ -52,6 +52,13 @@ mod proxy {
 
     type S<'s> = Ss<'s, App, Vec<u8>, SeededRandom>;
 
+    thread_local! {
+        /// The front leaves an origin to end on its own when the client's
+        /// transaction is over, rather than destroying it: what it is
+        /// then told must not reach the client's next request.
+        static LEAVE_ORIGINS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    }
+
     fn side_of(u: &mut App) -> Option<&mut Side<Vec<u8>>> {
         match u {
             App::Proxy(s) => Some(s),
@@ -166,34 +173,63 @@ mod proxy {
                     ss.request_tx(s).unwrap();
                 }
             }
-            Act::OriginGone(client) => origin_gone(ss, now, client, side_of),
+            Act::OriginGone { client, origin } => origin_gone(ss, now, client, origin, side_of),
+            Act::Over { client, origin } => {
+                *ss.user(client).unwrap() = App::Idle;
+                if !LEAVE_ORIGINS.get() {
+                    let _ = ss.destroy(now, origin);
+                }
+            }
             Act::Destroy(s) => drop(ss.destroy(now, s)),
             Act::RequestTx(s) => drop(ss.request_tx(s)),
             Act::Flow(s, f) => drop(ss.flow(s, f)),
         }
     }
 
-    /// The origin, as the test plays it: its connection, what it was
+    /// When an origin the test plays closes its connection.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Close {
+        /// Never.
+        No,
+        /// Once its answer has gone.
+        AfterSend,
+        /// Once its answer has gone and the proxy has connected to the
+        /// next origin: it lingers past its answer, into the client's
+        /// next request.
+        OnNextConnect,
+    }
+
+    /// An origin, as the test plays it: its connection, what it was
     /// sent, what it is to send back.
     struct Origin {
         conn: Option<ConnId>,
         got: Vec<u8>,
         send: Vec<u8>,
-        /// Closes once `send` has gone.
-        close: bool,
+        close: Close,
+        /// Whether it may close yet.
+        may_close: bool,
     }
 
-    /// One turn of everything: the client's bytes read in, the origin's
-    /// connect answered and its bytes exchanged, events taken, the
-    /// client's output written `pace` bytes at a time.  Whether anything
-    /// moved.
+    /// What one origin does when it is connected to: answers this and
+    /// closes as said.
+    type Script<'r> = (&'r [u8], Close);
+
+    /// One turn of everything: the client's bytes read in, a connect to
+    /// an origin answered, as `connect` says, by the next of `scripts`,
+    /// every origin's bytes exchanged, events taken, the client's output
+    /// written `pace` bytes at a time.  Whether anything moved.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the test's whole world, each turn"
+    )]
     fn turn(
         ss: &mut S<'_>,
         client: ConnId,
         input: &mut &[u8],
         out: &mut Vec<u8>,
         pace: usize,
-        origin: &mut Origin,
+        origins: &mut Vec<Origin>,
+        scripts: &mut &[Script<'_>],
         connect: Result<(), ()>,
     ) -> bool {
         let mut moved = false;
@@ -214,46 +250,26 @@ mod proxy {
             match connect {
                 Ok(()) => {
                     ss.connected(T0, conn, None).unwrap();
-                    origin.conn = Some(conn);
+                    let ((send, close), rest) = scripts.split_first().unwrap();
+                    *scripts = rest;
+                    for o in origins.iter_mut() {
+                        o.may_close = true;
+                    }
+                    origins.push(Origin {
+                        conn: Some(conn),
+                        got: Vec::new(),
+                        send: send.to_vec(),
+                        close: *close,
+                        may_close: *close == Close::AfterSend,
+                    });
                 }
                 Err(()) => ss.connect_failed(T0, conn).unwrap(),
             }
             moved = true;
         }
         moved |= events(ss, T0);
-        if let Some(oc) = origin.conn {
-            // what the proxy sent the origin
-            while let Ok(Want::Io(Io { write: Some(w), .. })) = ss.want(T0, oc) {
-                let n = w.len();
-                origin.got.extend_from_slice(w);
-                ss.write_done(T0, oc, n).unwrap();
-                moved = true;
-            }
-            // what the origin sends back, as far as the proxy reads it
-            if !origin.send.is_empty() {
-                if let Ok(n) = ss.received(T0, oc, &origin.send) {
-                    origin.send.drain(..n);
-                    moved |= n > 0;
-                }
-            } else if origin.close {
-                origin.close = false;
-                ss.read_done(T0, oc, 0).unwrap();
-                moved = true;
-            }
-            moved |= events(ss, T0);
-            match ss.want(T0, oc) {
-                Ok(Want::HalfClose) => {
-                    ss.half_closed(T0, oc).unwrap();
-                    moved = true;
-                }
-                Ok(Want::Release(_)) => {
-                    ss.released(oc).unwrap();
-                    origin.conn = None;
-                    moved = true;
-                }
-                Ok(Want::Io(_)) | Err(_) => {}
-            }
-            moved |= events(ss, T0);
+        for origin in origins.iter_mut() {
+            moved |= exchange(ss, origin);
         }
         if let Ok(Want::Io(Io { write: Some(w), .. })) = ss.want(T0, client) {
             let n = w.len().min(pace);
@@ -264,17 +280,57 @@ mod proxy {
         moved
     }
 
-    /// Serves `request` through the proxy to an origin that answers
-    /// `response` (and closes after if `close`), the client's output
-    /// taken `pace` bytes at a time: what the client got, and what the
-    /// origin was sent.
-    fn proxied(
+    /// One origin's bytes exchanged with the proxy, and its close: whether
+    /// anything moved.
+    fn exchange(ss: &mut S<'_>, origin: &mut Origin) -> bool {
+        let Some(oc) = origin.conn else {
+            return false;
+        };
+        let mut moved = false;
+        // what the proxy sent the origin
+        while let Ok(Want::Io(Io { write: Some(w), .. })) = ss.want(T0, oc) {
+            let n = w.len();
+            origin.got.extend_from_slice(w);
+            ss.write_done(T0, oc, n).unwrap();
+            moved = true;
+        }
+        // what the origin sends back, as far as the proxy reads it
+        if !origin.send.is_empty() {
+            if let Ok(n) = ss.received(T0, oc, &origin.send) {
+                origin.send.drain(..n);
+                moved |= n > 0;
+            }
+        } else if origin.close != Close::No && origin.may_close {
+            origin.close = Close::No;
+            ss.read_done(T0, oc, 0).unwrap();
+            moved = true;
+        }
+        moved |= events(ss, T0);
+        match ss.want(T0, oc) {
+            Ok(Want::HalfClose) => {
+                ss.half_closed(T0, oc).unwrap();
+                moved = true;
+            }
+            Ok(Want::Release(_)) => {
+                ss.released(oc).unwrap();
+                origin.conn = None;
+                moved = true;
+            }
+            Ok(Want::Io(_)) | Err(_) => {}
+        }
+        moved |= events(ss, T0);
+        moved
+    }
+
+    /// Serves `request` through the proxy to origins each answering as
+    /// the next of `scripts` says, the client's output taken `pace` bytes
+    /// at a time: what the client got, and what each origin was sent.
+    fn proxied_by(
         request: &[u8],
-        response: &[u8],
-        close: bool,
+        mut scripts: &[Script<'_>],
         pace: usize,
         connect: Result<(), ()>,
-    ) -> (Vec<u8>, Vec<u8>) {
+    ) -> (Vec<u8>, Vec<Vec<u8>>) {
         let listeners = [Listener {
             name: "test",
             bind: "unix:/test",
@@ -282,17 +338,12 @@ mod proxy {
             h1: Config::default(),
             vhosts: &VHOSTS,
         }];
-        let mut sl = slots(2);
+        let mut sl = slots(scripts.len().max(1).saturating_add(1));
         let mut ss = Ss::new(&listeners, &mut sl).unwrap();
         let client = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
         let mut input = request;
         let mut out = Vec::new();
-        let mut origin = Origin {
-            conn: None,
-            got: Vec::new(),
-            send: response.to_vec(),
-            close,
-        };
+        let mut origins = Vec::new();
         for _ in 0..100_000 {
             if !turn(
                 &mut ss,
@@ -300,13 +351,29 @@ mod proxy {
                 &mut input,
                 &mut out,
                 pace,
-                &mut origin,
+                &mut origins,
+                &mut scripts,
                 connect,
             ) {
                 break;
             }
         }
-        (out, origin.got)
+        (out, origins.into_iter().map(|o| o.got).collect())
+    }
+
+    /// Serves `request` through the proxy to an origin that answers
+    /// `response` (and closes after if `close`): what the client got, and
+    /// what the origin was sent.
+    fn proxied(
+        request: &[u8],
+        response: &[u8],
+        close: bool,
+        pace: usize,
+        connect: Result<(), ()>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let close = if close { Close::AfterSend } else { Close::No };
+        let (out, mut sent) = proxied_by(request, &[(response, close)], pace, connect);
+        (out, sent.pop().unwrap_or_default())
     }
 
     const GET: &[u8] = b"GET /up/repo.git/info?a=1&b=x%26y HTTP/1.1\r\nHost: test\r\nCookie: s=1\r\nX-Other: no\r\n\r\n";
@@ -399,5 +466,35 @@ mod proxy {
             b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\nconnection: close\r\n"
         ));
         assert_eq!(got[at..], body[..]);
+    }
+
+    #[test]
+    fn requests_on_one_connection_each_go_on_however_their_origins_linger() {
+        let (a, b): (&[u8], &[u8]) = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\na!",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nb!",
+        );
+        let two =
+            b"GET /up/a HTTP/1.1\r\nHost: test\r\n\r\nGET /up/b HTTP/1.1\r\nHost: test\r\n\r\n";
+        let answers = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\
+                       x-route: up\r\n\r\n";
+        let both = format!("{answers}a!{answers}b!");
+        // the second request is routed afresh once the first is over,
+        // rather than taken for more of the first; and an origin closing
+        // only once the second has gone on does not answer it 502, nor
+        // take its answer's place
+        for leave in [false, true] {
+            LEAVE_ORIGINS.set(leave);
+            for close in [Close::AfterSend, Close::OnNextConnect, Close::No] {
+                let (got, sent) =
+                    proxied_by(two, &[(a, close), (b, Close::AfterSend)], 4096, Ok(()));
+                let how = format!("{close:?}, origins left: {leave}");
+                assert_eq!(String::from_utf8_lossy(&got), both, "{how}");
+                assert_eq!(sent.len(), 2, "{how}");
+                assert!(sent[0].starts_with(b"GET /git/a HTTP/1.1\r\n"), "{how}");
+                assert!(sent[1].starts_with(b"GET /git/b HTTP/1.1\r\n"), "{how}");
+            }
+        }
+        LEAVE_ORIGINS.set(false);
     }
 }

@@ -263,8 +263,25 @@ pub enum Act {
     /// not answered yet.
     Status(StreamId, u16),
     /// The origin went: the client's answer ends with what came, or, not
-    /// yet answered, is 502.
-    OriginGone(StreamId),
+    /// yet answered, is 502: [`origin_gone`].
+    OriginGone {
+        /// The client's.
+        client: StreamId,
+        /// The origin's that went.
+        origin: StreamId,
+    },
+    /// The client's transaction is over, and with it the proxying: the
+    /// client's stream goes back to what it is between requests, so the
+    /// next request on its connection is routed afresh, and the stream
+    /// to the origin, if it is still there, is destroyed.  C clears
+    /// `proxy_clientside` at the onward leg's completion for the same
+    /// reason: a pipelined request is not the proxy's.
+    Over {
+        /// The client's.
+        client: StreamId,
+        /// The origin's.
+        origin: StreamId,
+    },
     /// The stream is done with.
     Destroy(StreamId),
     /// The stream has payload to write.
@@ -586,9 +603,16 @@ where
                 from: stream,
                 to: peer,
             });
-            acts.push(Act::OriginGone(peer));
+            acts.push(Act::OriginGone {
+                client: peer,
+                origin: stream,
+            });
         }
         (Role::Client { .. }, Kind::Disconnected) => acts.push(Act::Destroy(peer)),
+        (Role::Client { .. }, Kind::ServerTxnEnd(_)) => acts.push(Act::Over {
+            client: stream,
+            origin: peer,
+        }),
         (
             Role::Origin { .. } | Role::Client { .. },
             Kind::ServerTxn(_)
@@ -597,9 +621,9 @@ where
             | Kind::ClientUpgraded { .. }
             | Kind::NotUpgraded { .. }
             | Kind::Pong
-            | Kind::PeerClose { .. }
-            | Kind::ServerTxnEnd(_),
+            | Kind::PeerClose { .. },
         )
+        | (Role::Origin { .. }, Kind::ServerTxnEnd(_))
         | (Role::Client { .. }, Kind::Response(_) | Kind::ConnectFailed) => {}
     }
     acts
@@ -610,7 +634,8 @@ where
 /// and gives it again once `to` has drained; ends `to`'s sending when
 /// `from` received its last.  `side_of` finds a stream's [`Side`] in
 /// its `U`.  What comes of it is applied here: calls on `ss`, with
-/// nothing left for the caller.
+/// nothing left for the caller.  Nothing is moved to a side that is no
+/// longer `from`'s peer.
 pub fn moved<U, S, R, T, B>(
     ss: &mut Ss<'_, U, S, R, T>,
     from: StreamId,
@@ -626,8 +651,8 @@ pub fn moved<U, S, R, T, B>(
     let mut any = false;
     loop {
         let room = match ss.user(to).ok().and_then(&side_of) {
-            Some(t) => t.out.room(),
-            None => return,
+            Some(t) if t.peer == from => t.out.room(),
+            Some(_) | None => return,
         };
         let want = room.min(piece.len());
         let (n, ended, left) = match ss.user(from).ok().and_then(&side_of) {
@@ -671,7 +696,8 @@ pub fn moved<U, S, R, T, B>(
 }
 
 /// Answers the client's stream from the head held on the origin's:
-/// [`Act::Answer`].  The client's side is then marked answered.
+/// [`Act::Answer`].  The client's side is then marked answered.  A
+/// client whose side is no longer the origin's peer is not answered.
 ///
 /// # Errors
 ///
@@ -700,6 +726,9 @@ where
         }) => (*status, *content_length, headers.clone()),
         Some(_) | None => return Err(RespondError::Gone),
     };
+    if !matches!(ss.user(client).ok().and_then(&side_of), Some(c) if c.peer == origin) {
+        return Err(RespondError::Gone);
+    }
     let mut all: [(&[u8], &[u8]); MAX_HEADERS] = [(&[], &[]); MAX_HEADERS];
     let n = headers.fill(&mut all);
     let mut rest: [(&[u8], &[u8]); MAX_HEADERS] = [(&[], &[]); MAX_HEADERS];
@@ -734,14 +763,18 @@ where
     Ok(())
 }
 
-/// The origin went: [`Act::OriginGone`].  A client not yet answered is
-/// answered 502, at `now`; one answered has its answer end with what
-/// came, short of its length if the origin stopped short, which the
-/// connection answers by closing.
+/// The origin `origin` went: [`Act::OriginGone`].  A client not yet
+/// answered is answered 502, at `now`; one answered has its answer end
+/// with what came, short of its length if the origin stopped short, which
+/// the connection answers by closing.  A client whose side is no longer
+/// the origin's peer, as when its connection has gone on to another
+/// request, is left alone: an origin lingering past its answer must not
+/// answer the next request 502, which was C's bug (1f512a1ec).
 pub fn origin_gone<U, S, R, T, B>(
     ss: &mut Ss<'_, U, S, R, T>,
     now: npro_core::time::Instant,
     client: StreamId,
+    origin: StreamId,
     side_of: impl Fn(&mut U) -> Option<&mut Side<B>>,
 ) where
     S: AsRef<[u8]> + AsMut<[u8]>,
@@ -751,10 +784,11 @@ pub fn origin_gone<U, S, R, T, B>(
 {
     let answered = match ss.user(client).ok().and_then(&side_of) {
         Some(Side {
+            peer,
             role: Role::Client { answered: made },
             out,
             ..
-        }) => {
+        }) if *peer == origin => {
             out.end();
             *made
         }
