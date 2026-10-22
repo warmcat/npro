@@ -15,7 +15,8 @@ tree at the commit in `C-COMMIT`, are what `tests/states.rs` holds them to.
 
 The suite runs in the three builds C's README measures coverage over: the
 default, one adding the options some rows need (socks5, mqtt, the http
-and raw proxies, the async queue, fault injection, email), and one with
+and raw proxies, the async queue, fault injection, email, and tls
+passthrough, whose row from SSL_INIT nothing else fires), and one with
 tls accepts on a worker.  Each has `LWS_WITH_STATE_CHECK` too, which
 aborts on any edge the table does not allow, and every test passed: the
 observed edges are all the table's.

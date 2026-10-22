@@ -385,7 +385,15 @@ pub(super) const fn row(
         // listener, or a later request on a kept-alive connection or a
         // listener already raw
         Event::RawUpgraded => match (role, side, from, site_role) {
-            (_, Server, St::Headers | St::SslAckPending | St::Established, Some(_)) => change(
+            // from the head, the non-tls fallback's first byte peek, a tls
+            // passthrough's look at the ClientHello before the accept, or a
+            // later request on a kept-alive connection
+            (
+                _,
+                Server,
+                St::Headers | St::SslAckPending | St::SslInit | St::Established,
+                Some(_),
+            ) => change(
                 RoleTo::Site,
                 SideTo::Keep,
                 RoleState::Live(Live::Established),
