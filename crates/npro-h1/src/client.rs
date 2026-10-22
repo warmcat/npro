@@ -131,8 +131,8 @@ pub enum RedirectError {
     /// From tls to plaintext, not allowed: "HS: Redirect attempted SSL
     /// downgrade".
     Downgrade,
-    /// More than one `Location`, which C does not check: which to follow
-    /// is not known.
+    /// More than one `Location`: which to follow is not known.  C refuses
+    /// it too, since b53a5bff9.
     Locations,
 }
 
@@ -886,10 +886,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Client<S> {
     /// to plaintext is refused unless `downgrade` (C's
     /// `LCCSCF_ACCEPT_TLS_DOWNGRADE_REDIRECTS`).
     ///
-    /// The method, by RFC 9110 15.4 and as browsers do, where C makes
-    /// every redirect but a 307 or 308 a GET: a 307 or 308 keeps the
-    /// method and its body; a 303 is a GET, but for a HEAD; a 301 or 302
-    /// makes a POST a GET, and keeps any other method.
+    /// The method, by RFC 9110 15.4 and as browsers do, as C has it since
+    /// b53a5bff9: a 307 or 308 keeps the method and its body; a 303 is a
+    /// GET, but for a HEAD; a 301 or 302 makes a POST a GET, and keeps any
+    /// other method.
     ///
     /// ```
     /// use npro_h1::client::{Client, Connection, Event, RedirectMethod, Request, RequestBody, Scheme};
@@ -972,11 +972,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Client<S> {
     /// Without a body, the server's answer is due from when the head
     /// begins to go, as C sends it whole, in one push, and starts waiting
     /// then.  With one, as C, the body's next bytes are due from when the
-    /// head has gone, and the answer from when the body has.  Unlike C,
-    /// whose `PENDING_TIMEOUT_CLIENT_ISSUE_PAYLOAD` is set once for the
-    /// whole body, each piece of the body that goes renews the wait for
-    /// the next, as a server's answer renews its own: a body slower to go
-    /// than the timeout is not cut off while it moves.
+    /// head has gone, and the answer from when the body has.  Each piece
+    /// of the body that goes renews the wait for the next, as a server's
+    /// answer renews its own, and as C renews its
+    /// `PENDING_TIMEOUT_CLIENT_ISSUE_PAYLOAD` since 779ec329d: a body
+    /// slower to go than the timeout is not cut off while it moves.
     pub fn tx(&mut self, now: Instant, out: &mut [u8], src: &mut dyn TxSource) -> usize {
         let mut written = 0usize;
         loop {
@@ -1165,9 +1165,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Client<S> {
     /// Where a transaction that is over leaves the connection, at `now`:
     /// kept warm if the request kept it and the response lets it be used
     /// again, HTTP/1.1 without `Connection: close`, as C has it; or else
-    /// not to be used again.  C does not look at the response's
-    /// `Connection` but for a digest retry: RFC 9112 9.6 says a client
-    /// told `close` sends no more requests.
+    /// not to be used again.  RFC 9112 9.6 says a client told `close`
+    /// sends no more requests, which C honours too since cd4de7456.
     fn ended(&self, now: Instant) -> Phase {
         let t = self.head.table();
         let reusable =
@@ -2019,7 +2018,7 @@ mod tests {
         let n = c.tx(at(1), &mut out, &mut NoPayload);
         assert!(n > 0);
         assert_eq!(c.next_deadline(), Some(at(16)));
-        // each piece renews it, where C's is set once for the whole body
+        // each piece renews it, as C's does since 779ec329d
         assert_eq!(c.tx(at(10), &mut out[..1], &mut src), 1);
         assert_eq!(c.next_deadline(), Some(at(25)));
         c.deadline_passed(at(24));
@@ -2358,7 +2357,7 @@ mod tests {
             (Connection::Close, &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..]),
             // HTTP/1.0, as C
             (Connection::KeepAlive, b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n"),
-            // the server said close, which C does not look at
+            // the server said close, which C honours too since cd4de7456
             (Connection::KeepAlive, b"HTTP/1.1 200 OK\r\nConnection: Keep-Alive, CLOSE\r\nContent-Length: 0\r\n\r\n"),
             (Connection::KeepAlive, b"HTTP/1.1 200 OK\r\nConnection: x\r\nConnection: close \r\nContent-Length: 0\r\n\r\n"),
         ] {

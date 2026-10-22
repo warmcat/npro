@@ -10,7 +10,10 @@
 //! from, and its request target (path and query) is one slice, as an h1
 //! request line wants it, with dot segments removed.
 //!
-//! Stricter than C, which takes what it is given and cuts it up:
+//! Stricter than C's `lws_parse_uri()`, which takes what it is given
+//! and cuts it up; C resolves a `Location` as this does since b53a5bff9
+//! (`lws_client_redirect_resolve()`), refusing userinfo and a port out
+//! of range there too:
 //!
 //! - userinfo (`user@host`) is refused: RFC 9110 4.2.4 forbids it in an
 //!   `http` URI, and it is a way to make a host look like another;
@@ -21,9 +24,10 @@
 //! - the path, query and fragment must be RFC 3986's characters, with
 //!   each `%` followed by two hex digits, so nothing that reaches a
 //!   request line can end it early or change its meaning;
-//! - a relative reference is resolved by RFC 3986 5.2, where C takes any
-//!   reference without a `:` as an absolute path, so that `foo` is `/foo`
-//!   rather than beside the base's last segment, and `//host/x` is a path;
+//! - a relative reference is resolved by RFC 3986 5.2, as C resolves a
+//!   `Location` now, where it took any reference without a `:` as an
+//!   absolute path, so that `foo` was `/foo` rather than beside the base's
+//!   last segment, and `//host/x` a path;
 //! - the fragment is dropped, as a request does not carry it.
 //!
 //! [RFC 3986 5.2]: https://www.rfc-editor.org/rfc/rfc3986#section-5.2
