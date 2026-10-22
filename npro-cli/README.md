@@ -137,7 +137,10 @@ authority come after; nothing here stops them):
   those paths may be bound before they are there: it refuses
   connections until the client has installed them, and serves each
   renewal as it comes.  The pki directory must be this process'
-  own; `/var/npro/pki` if `pki` is not given.  A dropped link is made
+  own; `/var/npro/pki` if `pki` is not given.  Each `<pki>/<name>/` is
+  made private (0700) if it is not there, and an install into one
+  that is not a directory owned by this process' uid, or that its
+  group or others may write to, is refused, as C refuses it.  A dropped link is made
   again after 1 to 5 seconds; a certificate that could not be
   installed is fetched again after 10 seconds, growing to hourly.
 

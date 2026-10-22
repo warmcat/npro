@@ -474,7 +474,16 @@ fn install(pki: &Path, name: &str, fullchain: &[u8], privkey: &[u8]) -> Result<I
         return Err("the certificate or key is not PEM".to_owned());
     }
     let dir = pki.join(name);
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    let mut make = fs::DirBuilder::new();
+    make.recursive(true);
+    #[cfg(unix)]
+    {
+        // private from the start, as C makes it
+        use std::os::unix::fs::DirBuilderExt;
+        make.mode(0o700);
+    }
+    make.create(&dir)
+        .map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
     private_dir(&dir)?;
     if fs::read(dir.join("fullchain.pem")).is_ok_and(|have| have == fullchain) {
         return Ok(Installed::Unchanged);
@@ -502,21 +511,62 @@ fn install(pki: &Path, name: &str, fullchain: &[u8], privkey: &[u8]) -> Result<I
 }
 
 /// The directory a key is about to be written into is a real one, not
-/// a symlink, that nobody but its owner can write to.
+/// a symlink, owned by the uid this process writes as and that nobody
+/// else can write to: else a local user could have planted symlinks in
+/// it, as C's `cdc_install()` checks it since C-212.
 #[cfg(unix)]
 fn private_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::MetadataExt;
     let m = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !m.is_dir() {
         return Err(format!("{} is not a directory", dir.display()));
     }
-    if m.permissions().mode() & 0o022 != 0 {
+    private(dir, m.uid(), m.mode(), own_uid()?)
+}
+
+/// A directory owned by `uid` with `mode` is private to `us`: owned by
+/// it, and not writable by its group or others.
+#[cfg(unix)]
+fn private(dir: &Path, uid: u32, mode: u32, us: u32) -> Result<(), String> {
+    if uid != us {
+        return Err(format!(
+            "{} is owned by uid {uid}: not a private directory of uid {us}",
+            dir.display()
+        ));
+    }
+    if mode & 0o022 != 0 {
         return Err(format!(
             "{} is writable by others: not a private directory",
             dir.display()
         ));
     }
     Ok(())
+}
+
+/// The uid this process writes files as, its effective one: the owner of
+/// a file it has just made, since std has no `geteuid()` and npro no
+/// unsafe code to call it with.  Found once.
+#[cfg(unix)]
+fn own_uid() -> Result<u32, String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::OnceLock;
+    static UID: OnceLock<Result<u32, String>> = OnceLock::new();
+    UID.get_or_init(|| {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let probe = std::env::temp_dir().join(format!(".npro-uid-{}-{stamp}", std::process::id()));
+        let made = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .and_then(|f| f.metadata())
+            .map(|m| m.uid())
+            .map_err(|e| format!("cannot learn this process' uid at {}: {e}", probe.display()));
+        drop(fs::remove_file(&probe));
+        made
+    })
+    .clone()
 }
 
 #[cfg(not(unix))]
@@ -627,6 +677,43 @@ mod tests {
         // what is not a pair, or a name, is refused
         assert!(install(&dir, "npro.rs", c, b"").is_err());
         assert!(install(&dir, "../x", c, k).is_err());
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_install_is_only_into_a_private_directory_of_this_uid() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("npro-certdist-priv-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let c = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let k = b"-----BEGIN PRIVATE KEY-----\nMIGH\n-----END PRIVATE KEY-----\n";
+        // a directory the group may write to is refused, and nothing is
+        // written; made private, the retry installs, as C's test has it
+        fs::create_dir_all(dir.join("npro.rs")).unwrap();
+        fs::set_permissions(dir.join("npro.rs"), fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(
+            install(&dir, "npro.rs", c, k)
+                .unwrap_err()
+                .contains("writable by others")
+        );
+        assert_eq!(fs::read_dir(dir.join("npro.rs")).unwrap().count(), 0);
+        fs::set_permissions(dir.join("npro.rs"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(install(&dir, "npro.rs", c, k), Ok(Installed::Installed));
+        // one it makes is private from the start, and its own
+        assert_eq!(install(&dir, "other", c, k), Ok(Installed::Installed));
+        let made = fs::metadata(dir.join("other")).unwrap();
+        assert_eq!(made.mode() & 0o777, 0o700);
+        assert_eq!(made.uid(), own_uid().unwrap());
+        // another uid's, however private, is not ours to write a key in
+        let us = own_uid().unwrap();
+        let other = us.wrapping_add(1);
+        assert!(
+            private(&dir, other, 0o700, us)
+                .unwrap_err()
+                .contains("owned by uid")
+        );
+        assert_eq!(private(&dir, us, 0o755, us), Ok(()));
         drop(fs::remove_dir_all(&dir));
     }
 }
