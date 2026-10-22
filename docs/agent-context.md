@@ -1,7 +1,10 @@
 # lws agent context
 
 This is distilled from the working notes that coding agents kept while
-working on the C libwebsockets tree with Andy, up to 2026-09-29.  It holds
+working on the C libwebsockets tree with Andy, up to 2026-09-29, and
+refreshed on 2026-10-22 against C main-dev 845ab4c7, after the hundreds of
+fixes of C's security audit (the `G-nnn` in its commit subjects) and the
+C tree's own agent notes, `.agents/`.  It holds
 what an agent starting on lws-rs would otherwise have to rediscover: who you
 are working with, how Andy wants the work done, the decisions already taken
 for this project, and what the C library taught us the hard way.
@@ -124,6 +127,11 @@ Read these first; they are the design documents written for this port:
 - `READMEs/README.wsi-state-machines.md`: the per-connection state
   machines, what each state means, the events that move them, and the
   close invariants.
+- `READMEs/README.sans-io-port.md`: the guide to porting the sansIO
+  half, which docs/port-plan.md puts into practice.
+- `.agents/library-traps.md`: the C tree's running list of traps,
+  kept by its agents; the protocol ones are distilled below, but it
+  grows with every audit.
 
 Where the C code's history matters, the commit messages explain the
 reasons for most of the rules below; `git log -S` on the C tree finds
@@ -165,6 +173,25 @@ half.
   server through in-memory buffers, is how C tests the split
   (`api-test-sansio`, `api-test-sansio-split`).  Design `lws-core` so the
   same harness is trivial: that is the no-IO test surface for everything.
+- The peer is a **stack of addresses**, not one: the transport's own
+  peer, then any a trusted front vouched for (a PROXY v2 header), each
+  with a credibility (HEARSAY < VOUCHED < ROUTABLE < CRYPTO; quic raises
+  its entries as it proves them).  The C README's contract now has
+  `peer_describe`, `peer_walk` and `peer_raise`.  Per-client policy
+  (limits, bans, keys) must not key on hearsay, and what is decided at
+  accept runs before any PROXY header is read.  npro's `Txn::peer()`, one
+  `SocketAddr`, will have to become this.
+- A writable offer can come that nobody asked for (h2's WINDOW_UPDATE on
+  stream 0 wakes every child).  Whatever waits on a side channel tracks
+  its own completion, and never takes "offered" as "my turn".
+- A failed write leaves the connection unusable: report it as a close,
+  never leave a stream waiting for an offer that will not come.
+- Closing tls: send close_notify, then read and discard until FIN, as
+  for plaintext.  Closing over unread rx makes the kernel send RST, which
+  drops the tail of what was just flushed.
+- An optional IO hook asking permission defaults to allow when absent;
+  every other optional hook defaults to "cannot be done".  Say which
+  kind each hook is.
 
 ## State machines: lessons that apply directly
 
@@ -192,16 +219,34 @@ half.
   hides bugs: one such row masked a raw socket reporting "connected" in
   the middle of a SOCKS handshake.  Prefer explicit source states.  In
   Rust, exhaustive `match` without `_ =>` gives this for free.
+- A step that is usually asynchronous can finish inside the call that
+  starts it: a resumed tls handshake, a dns cache hit or NXDOMAIN, a
+  failed connect to a numeric address.  The connection's end is then
+  decided before the caller holds its handle; design entry points so a
+  caller can never act on a connection whose end is already decided.
+- Every client connection gets exactly one terminal event, "never
+  connected" or "closed", teardown included.  Callers track closure by
+  it, never by watching a handle.
+- When a request moves to another object, its state moves with it: C's
+  redirect counter stayed behind when an h2 client request moved to a
+  new stream, so it reset on every redirect needing a new connection
+  (G-026).  In Rust, keep such state in the request's own type.
+- Twins drift: C's two ws writeable paths, its server and client ws rx
+  parsers and its two compositions of the client handshake each had
+  fixes land in one twin only (G-036..G-044).  Share one implementation,
+  or test both; and when one request type hardens its file access, look
+  at its siblings (G-098).
 - A client multiplexed connection (h2, h3) whose last stream has closed
   is kept warm for a few seconds (idle state with a timeout) so a new
   request to the same endpoint joins it.  This is design intent, not dead
   code.
 - A request that joins a kept-warm h2/h3 connection is told
   "established" at the join with status 0, before any response arrives,
-  and C's Secure Streams relies on that.  npro does not copy it (Andy,
-  2026-10-12): a stream is connected when the peer has answered, since a
-  warm connection may already be closed at the peer
-  (docs/ss-design.md).
+  and C's Secure Streams relies on that; C's own notes now call it an
+  open design question, and its tests skip a status-0 established.
+  npro does not copy it (Andy, 2026-10-12): a stream is connected when
+  the peer has answered, since a warm connection may already be closed
+  at the peer (docs/ss-design.md).
 - A client redirect is a transport phase ("restarting") of the same
   connection object, and its tests found three separate defects in the C
   h2 path.  Test redirects over every protocol.
@@ -227,10 +272,11 @@ half.
 - **Chunked bodies**: one decoder shared by client and server; chunk
   extensions and trailers skipped within a bound (4096 bytes in C); at
   least one hex digit; only a lone `chunked` Transfer-Encoding is
-  accepted (anything else is 501).  An h1 POST with neither
-  Content-Length nor Transfer-Encoding is counted by other means in C
-  because the C client sends multipart bodies like that: decide this
-  explicitly for Rust, with a test.
+  accepted (anything else is 501).  An h1 request with neither
+  Content-Length nor Transfer-Encoding has no body, whatever its method
+  (RFC 9112 6.3; C since b851fb393, whose client now sends a body of
+  unknown length chunked): what follows its head is the next request.
+  Only an h2/h3 stream's body may run to the end of the stream.
 - **Body bytes that arrive with the headers** must be kept before the
   handler runs: in C a status page reused the receive buffer and
   clobbered them.
@@ -272,6 +318,67 @@ half.
   accepting on listeners when reached, with no log.  Every limit the
   port has should be visible when hit.
 
+From C's 2026-10 security audit (each `G-nnn` is in a C commit subject):
+
+- **A check belongs where every path goes through it.**  C's refusal of
+  control bytes in outgoing header values sat in wrappers that the h2/h3
+  header adders and the h1 client's request line bypassed (G-156): put
+  it in the encoder.  Likewise body checks live in the body's own state,
+  not in whether the head's storage is still there: in C they silently
+  stopped once the header table was released (G-016), and an h3 trailers
+  block brought fresh storage back (G-022).  A body's completion is told
+  once per request on every role.
+- **HEAD**: the role drops the body bytes of a HEAD's answer, keeping its
+  end, so no handler checks for HEAD itself (G-190).
+- **A slow body has a deadline**: C requires a minimum request body rate
+  on every role (500 B/s after 20 s, G-028), and every transfer renews
+  its timeout per piece.  npro's h1 server renews per piece but has no
+  minimum rate yet.  h2/h3 header budgets per connection leave out
+  streams the peer has finished.
+- **A Location built from a decoded path** must be re-encoded: `%5C`
+  decodes to `\`, and browsers follow `/\host` as `//host` (G-173).  The
+  proxy's onward request, made from the decoded URI, likewise.  A query
+  passed on is re-encoded a name and a value at a time, so a decoded `&`
+  or `=` cannot change its split (npro_ss::query).
+- **CONNECT** is taken only where something tunnels it, never handed to
+  a protocol that did not ask (G-002); npro refuses every CONNECT, 405.
+- **A proxied request's end ends the proxying**: an onward leg lingering
+  past its answer must not answer the client's next, pipelined, request
+  (C 1f512a1ec; npro's Act::Over).
+- **ws**: a received piece is not a message, and its UTF-8 may end
+  mid-character until the final fragment; whatever stores or relays each
+  piece as a TEXT message reassembles or validates it (G-379).
+- **Vhost selection** by Host, `:authority` or SNI considers only the
+  accepting listener's vhosts (G-329), a refused move is acted on (421 or
+  drop), never served by the old vhost (G-330), and plaintext accepted on
+  a tls listener stays on that listener's vhost (G-362).  npro has the
+  first by construction, listeners owning their vhosts; keep it when SNI
+  or shared listeners come.
+- **Credentials across a client redirect** are decided in one place, and
+  only follow to https with strict verification, to the same host or a
+  subdomain of it (G-027).  npro does not follow redirects yet: this is
+  a requirement of the day it does.  Resolving any untrusted url needs
+  the caller's own scheme policy: C's resolver passed `file://` through
+  (G-088).
+- **Numeric hosts**: glibc's `getaddrinfo()`, which Rust's
+  `ToSocketAddrs` uses, takes inet_aton forms (`012.0.0.1` is 10.0.0.1;
+  `10.1`, `167772161`, `0xa.0.0.1`).  A filter deciding on a host string
+  the platform will resolve refuses ambiguous numeric forms first (G-197,
+  G-212).  Per-host limits on IPv6 key on the /64, a host's whole
+  allocation (G-094).
+- **Varint length encoders** (hpack, qpack, quic) bound each piece just
+  before writing it: "length plus a little slack" up front fails once
+  both length varints go multi-byte (G-154).  qpack's Required Insert
+  Count and Base are validated, and every dynamic reference goes through
+  one bounded lookup (G-191, which C does not do yet).
+- **Only authenticated input changes connection state**: C's quic
+  decrypt-failure and key-phase counters let an injector kill
+  connections (G-104); a server quic connection takes a tls slot only at
+  address validation, so spoofed Initials cost nothing (G-361).
+- **Where one parser checks a signed payload and another consumes it**,
+  the consumer derives the identity again with its own parser and
+  compares (G-117).
+
 ## Parsers
 
 - Streaming parsers must be restartable at any byte boundary.  The oracle
@@ -285,6 +392,25 @@ half.
   JSON for the port, test arrays of scalars explicitly.
 - A parse that returns "ok" having consumed less than its input is a held
   byte, not an error; callers loop while progress is made.
+- Bound the total work per document or request, not per nesting level:
+  k levels each allowed 4096 steps is 4096^k (G-080, G-082).
+
+## Logging
+
+npro's library crates log nothing yet; the access log is the one place
+peer text is written.  When there is more:
+
+- a request path is logged without its query, with control and non-ASCII
+  bytes masked; a header value is logged as its length alone if it can
+  carry credentials (Authorization, Cookie and the like), holds the
+  urlargs, or has a name the library does not know; ws subprotocol offers
+  show only the vhost's own names in clear; cookie values, keys, PEM and
+  tokens are never logged or dumped at any level (G-345, G-349 to G-351,
+  G-354).  One helper does it, and every log site goes through it.
+- The access log escapes as Apache's `mod_log_config` does, `\` as `\\`
+  and DEL and above as `\xhh` (G-342), and one request is always one
+  line with its quotes and newline, whatever the peer sent (G-332):
+  npro_ss::access.
 
 ## DNS, DNSSEC and the DHT
 
