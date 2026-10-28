@@ -237,6 +237,11 @@ fn h2_hpack() {
 }
 
 #[test]
+fn h2_server() {
+    smoke(Target::H2Server, seeded).unwrap();
+}
+
+#[test]
 fn chunked() {
     smoke(Target::Chunked, seeded).unwrap();
 }
@@ -303,6 +308,7 @@ fn every_target_has_a_smoke_test() {
         "cgi-head",
         "certdist-update",
         "h2-hpack",
+        "h2-server",
     ];
     assert_eq!(Target::ALL.map(Target::name), tested);
 }

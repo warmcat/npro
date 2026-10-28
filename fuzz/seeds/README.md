@@ -37,7 +37,10 @@ The protocol crates' targets start from the C library's corpora
   0, named as there, `bomb-2mb-zeros.ws` among them;
 - `ws-client`: C has no client corpus, so what the server sent after the
   101 in each of the `ws-client-*` transcripts but the pmd ones, behind a
-  control byte of 0, named for the transcript.
+  control byte of 0, named for the transcript;
+- `h2-server`: C's `fuzz/fuzz-h2/seeds`, each behind a control byte of
+  0, named as there: the frames C's `fuzz-h2` feeds its server after an
+  h2c upgrade and the preface, which the target feeds after the same.
 - `ss-server`: written for it, a control byte first, then the operations
   `crates/npro-fuzz/src/ss.rs` reads: a GET answered, two pipelined and a
   hangup, a POST's body, a stream destroyed, a head that times out, a ws

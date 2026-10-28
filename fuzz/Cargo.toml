@@ -150,3 +150,10 @@ path  = "fuzz_targets/h2_hpack.rs"
 test  = false
 doc   = false
 bench = false
+
+[[bin]]
+name  = "h2-server"
+path  = "fuzz_targets/h2_server.rs"
+test  = false
+doc   = false
+bench = false

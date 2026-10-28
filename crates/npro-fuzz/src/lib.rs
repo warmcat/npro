@@ -25,6 +25,7 @@ mod cgi;
 mod files;
 mod h1;
 mod h2;
+mod h2_server;
 mod json;
 mod proxy;
 mod ss;
@@ -36,6 +37,7 @@ pub use cgi::cgi_head;
 pub use files::files;
 pub use h1::{chunked, h1_request, h1_response, uri};
 pub use h2::h2_hpack;
+pub use h2_server::h2_server;
 pub use json::json;
 pub use proxy::proxy;
 pub use ss::ss_server;
@@ -94,11 +96,14 @@ pub enum Target {
     /// [`h2_hpack`]: h2 frames carrying hpack blocks, against a model
     /// decoder.
     H2Hpack,
+    /// [`h2_server`]: the h2 server connection, its streams adopted and
+    /// answered, driven by frames.
+    H2Server,
 }
 
 impl Target {
     /// Every target.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Utf8,
         Self::Sha1,
         Self::Base64,
@@ -117,6 +122,7 @@ impl Target {
         Self::CgiHead,
         Self::CertdistUpdate,
         Self::H2Hpack,
+        Self::H2Server,
     ];
 
     /// The target's name.
@@ -141,6 +147,7 @@ impl Target {
             Self::CgiHead => "cgi-head",
             Self::CertdistUpdate => "certdist-update",
             Self::H2Hpack => "h2-hpack",
+            Self::H2Server => "h2-server",
         }
     }
 
@@ -170,6 +177,7 @@ impl Target {
             Self::CgiHead => cgi_head(data),
             Self::CertdistUpdate => certdist_update(data),
             Self::H2Hpack => h2_hpack(data),
+            Self::H2Server => h2_server(data),
         }
     }
 }
