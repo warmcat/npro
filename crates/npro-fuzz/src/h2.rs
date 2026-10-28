@@ -748,7 +748,7 @@ pub fn h2_hpack(data: &[u8]) {
     };
     let max_list = if ctl & 0x40 == 0 { 65536 } else { 64 };
     let real = Decoder::new(vec![0u8; dyn_size], max_list)
-        .unwrap_or_else(|e| finding("h2-hpack", format_args!("no decoder: {e}")));
+        .unwrap_or_else(|(e, _)| finding("h2-hpack", format_args!("no decoder: {e}")));
     let mut both = Both {
         real,
         model: Model::new(u32::try_from(dyn_size).unwrap_or(u32::MAX), max_list),

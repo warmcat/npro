@@ -181,7 +181,7 @@ impl Text {
 /// ```
 /// use npro_h2::hpack::dyntable::DynTable;
 ///
-/// let mut t = DynTable::new([0u8; 4096])?;
+/// let mut t = DynTable::new([0u8; 4096]).map_err(|(e, _)| e)?;
 /// assert_eq!((t.size(), t.used(), t.count()), (4096, 0, 0));
 /// t.begin_entry();
 /// for c in b"custom-key" {
@@ -237,12 +237,13 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> DynTable<D> {
     ///
     /// # Errors
     ///
-    /// [`TooLarge`] if `storage` is longer than [`MAX_SIZE`].
-    pub fn new(storage: D) -> Result<Self, TooLarge> {
-        let cap = u32::try_from(storage.as_ref().len()).map_err(|_| TooLarge)?;
-        if cap > MAX_SIZE {
-            return Err(TooLarge);
-        }
+    /// [`TooLarge`] if `storage` is longer than [`MAX_SIZE`], with the
+    /// storage back.
+    pub fn new(storage: D) -> Result<Self, (TooLarge, D)> {
+        let cap = match u32::try_from(storage.as_ref().len()) {
+            Ok(cap) if cap <= MAX_SIZE => cap,
+            Ok(_) | Err(_) => return Err((TooLarge, storage)),
+        };
         Ok(Self {
             buf: storage,
             cap,

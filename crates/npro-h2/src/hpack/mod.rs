@@ -230,7 +230,7 @@ fn pseudo_bit(t: Token) -> Option<u8> {
 /// use npro_h2::hpack::{Block, Decoder};
 ///
 /// // RFC 7541 C.3.1: the first request, without Huffman
-/// let mut d = Decoder::new([0u8; 4096], 65536)?;
+/// let mut d = Decoder::new([0u8; 4096], 65536).map_err(|(e, _)| e)?;
 /// let mut t = HeaderTable::new([0u8; 1024]).map_err(|(e, _)| e)?;
 /// d.begin_block(Block::Request)?;
 /// for b in [0x82, 0x86, 0x84, 0x41, 0x0f, b'w', b'w', b'w', b'.', b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b'c', b'o', b'm'] {
@@ -271,8 +271,9 @@ impl<D: AsRef<[u8]> + AsMut<[u8]>> Decoder<D> {
     ///
     /// # Errors
     ///
-    /// [`dyntable::TooLarge`] if `storage` is longer than a table may be.
-    pub fn new(storage: D, max_list_size: u32) -> Result<Self, dyntable::TooLarge> {
+    /// [`dyntable::TooLarge`] if `storage` is longer than a table may be,
+    /// with the storage back.
+    pub fn new(storage: D, max_list_size: u32) -> Result<Self, (dyntable::TooLarge, D)> {
         Ok(Self {
             table: DynTable::new(storage)?,
             max_list: max_list_size,

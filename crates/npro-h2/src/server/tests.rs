@@ -309,8 +309,10 @@ fn past_the_idle_timeout_it_closes_with_no_goaway() {
 #[test]
 fn the_dynamic_tables_storage_must_be_the_advertised_size() {
     assert_eq!(
-        Server::new(vec![0u8; 4096], Config::new(), T0).map(|_| ()),
-        Err(NewError::TableSize)
+        Server::new(vec![0u8; 4096], Config::new(), T0)
+            .map(|_| ())
+            .map_err(|(e, t)| (e, t.len())),
+        Err((NewError::TableSize, 4096))
     );
     let mut small = Settings::STOCK;
     small.set(Id::HeaderTableSize, 4096);
@@ -1007,7 +1009,7 @@ fn an_h2c_upgrade_with_bad_settings_is_refused() {
         b"!!!",
         T0,
     );
-    assert!(matches!(bad, Err(NewError::Http2Settings(_))));
+    assert!(matches!(bad, Err((NewError::Http2Settings(_), ..))));
 }
 
 #[cfg(feature = "ws")]

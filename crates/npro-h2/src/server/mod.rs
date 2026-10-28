@@ -497,7 +497,7 @@ enum Dispatch {
 ///
 /// let now = Instant::from_micros(1_000_000);
 /// // the dynamic table's storage is the advertised `HEADER_TABLE_SIZE`
-/// let mut s = Server::new(vec![0u8; 65536], Config::new(), now)?;
+/// let mut s = Server::new(vec![0u8; 65536], Config::new(), now).map_err(|(e, _)| e)?;
 /// let mut input = *b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
 /// let len = input.len();
 /// let rx = s.rx(now, &mut input, &mut []);
@@ -553,8 +553,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     ///
     /// # Errors
     ///
-    /// [`NewError::TableSize`].
-    pub fn new(table: S, config: Config, now: Instant) -> Result<Self, NewError> {
+    /// [`NewError::TableSize`], with `table` back.
+    pub fn new(table: S, config: Config, now: Instant) -> Result<Self, (NewError, S)> {
         Self::make(table, config, now, Settings::DEFAULTS, false)
     }
 
@@ -569,7 +569,13 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     ///
     /// # Errors
     ///
-    /// [`NewError`].
+    /// [`NewError`], with the storage back: a bad `HTTP2-Settings` is the
+    /// peer's, which C answers by dropping the connection; the rest are
+    /// the host's.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the request's table comes back with the error, as every storage given here does: the host lent it"
+    )]
     pub fn from_h2c(
         table: S,
         config: Config,
@@ -577,14 +583,18 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         out: S,
         http2_settings: &[u8],
         now: Instant,
-    ) -> Result<Self, NewError> {
+    ) -> Result<Self, (NewError, S, HeaderTable<S>, S)> {
         let mut peer = Settings::DEFAULTS;
-        settings::http2_settings(http2_settings, &mut peer, &config.settings)
-            .map_err(NewError::Http2Settings)?;
-        let mut s = Self::make(table, config, now, peer, true)?;
-        if out.as_ref().len() < MIN_OUT {
-            return Err(NewError::OutTooSmall);
+        if let Err(e) = settings::http2_settings(http2_settings, &mut peer, &config.settings) {
+            return Err((NewError::Http2Settings(e), table, request, out));
         }
+        if out.as_ref().len() < MIN_OUT {
+            return Err((NewError::OutTooSmall, table, request, out));
+        }
+        let mut s = match Self::make(table, config, now, peer, true) {
+            Ok(s) => s,
+            Err((e, table)) => return Err((e, table, request, out)),
+        };
         let sid = StreamId::new(1).unwrap_or(StreamId::MAX);
         let mut st = Stream::new(
             sid,
@@ -619,19 +629,20 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         now: Instant,
         peer: Settings,
         h2c_101: bool,
-    ) -> Result<Self, NewError> {
+    ) -> Result<Self, (NewError, S)> {
         let mut pps = Queue::new();
         if h2c_101 {
             // the queue is empty: it fits
             let _ = pps.push(Pps::H2c101);
         }
-        let advertised = usize::try_from(config.settings.get(Id::HeaderTableSize))
-            .map_err(|_| NewError::TableSize)?;
-        if table.as_ref().len() != advertised {
-            return Err(NewError::TableSize);
+        let advertised = usize::try_from(config.settings.get(Id::HeaderTableSize)).ok();
+        if advertised != Some(table.as_ref().len()) {
+            return Err((NewError::TableSize, table));
         }
-        let decoder = Decoder::new(table, config.settings.get(Id::MaxHeaderListSize))
-            .map_err(|_| NewError::TableSize)?;
+        let decoder = match Decoder::new(table, config.settings.get(Id::MaxHeaderListSize)) {
+            Ok(d) => d,
+            Err((_, table)) => return Err((NewError::TableSize, table)),
+        };
         Ok(Self {
             config,
             peer,
