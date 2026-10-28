@@ -8,7 +8,8 @@
 //!   the caller's bytes;
 //! - [`settings`]: the SETTINGS parameters, ours and the peer's, with C's
 //!   stock values and its checks on what the peer sends, and the
-//!   `HTTP2-Settings` of an h2c upgrade.
+//!   `HTTP2-Settings` of an h2c upgrade;
+//! - [`huffman`]: hpack's Huffman decoding (RFC 7541 Appendix B).
 //!
 //! What follows in the plan, hpack and the server, comes module by module.
 //! Nothing here owns a socket or reads a clock: bytes come in as the
@@ -19,4 +20,5 @@
 #![forbid(unsafe_code)]
 
 pub mod frame;
+pub mod huffman;
 pub mod settings;
