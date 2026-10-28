@@ -28,11 +28,18 @@ mod serve {
     /// A tree in memory: files by path, and the directories above them.
     struct Tree(Vec<File>);
 
+    /// What is at these paths is neither a file nor a directory: a fifo,
+    /// a device.
+    const SPECIAL: [&str; 1] = ["/srv/www/fifo"];
+
     impl Fs for Tree {
         /// Which file: the runner reads it by index.
         type File = usize;
 
         fn open(&mut self, path: &[u8]) -> Option<Opened<usize>> {
+            if SPECIAL.iter().any(|p| p.as_bytes() == path) {
+                return Some(Opened::Other);
+            }
             if let Some(i) = self.0.iter().position(|(p, _)| p.as_bytes() == path) {
                 return Some(Opened::File {
                     file: i,
@@ -231,6 +238,8 @@ mod serve {
             ("/srv/www/x.tar.gz", vec![0x1f, 0x8b]),
             ("/srv/www/README.md", b"# no type".to_vec()),
             ("/srv/docs/index.html", b"docs".to_vec()),
+            // a directory named like the default document
+            ("/srv/www/loop/index.html/keep.txt", b"keep".to_vec()),
         ])
     }
 
@@ -346,5 +355,35 @@ mod serve {
         // another route's answer is the application's
         let (out5, _) = answer(&mut tree(), Some("/404.html"), &get("/cb/y"));
         assert!(out5.starts_with(b"HTTP/1.1 302 Redirect\r\nlocation: /404.html\r\n"));
+    }
+
+    #[test]
+    fn what_is_not_a_regular_file_is_403() {
+        // as C's api-test-http-attack (G-463): a directory whose default
+        // document is a directory too, asked for with or without its /
+        for path in ["/loop", "/loop/"] {
+            let (out, reads) = answer(&mut tree(), Some("/404.html"), &get(path));
+            assert!(
+                out.starts_with(b"HTTP/1.1 403 Forbidden\r\n"),
+                "{path}: {}",
+                out.escape_ascii()
+            );
+            assert_eq!(reads, 0, "{path}");
+        }
+        // a fifo or a device is never read
+        let (fifo, reads) = answer(&mut tree(), None, &get("/fifo"));
+        assert!(
+            fifo.starts_with(b"HTTP/1.1 403 Forbidden\r\n"),
+            "{}",
+            fifo.escape_ascii()
+        );
+        assert_eq!(reads, 0);
+        // what is inside such a directory is served as ever
+        let (inside, _) = answer(&mut tree(), None, &get("/loop/index.html/keep.txt"));
+        assert!(
+            inside.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "{}",
+            inside.escape_ascii()
+        );
     }
 }

@@ -15,8 +15,10 @@
 //! media type from the suffix, the mount's own first, and 415 for one
 //! unknown; `cache-control` as the mount says; the `ETag` from the length
 //! and the time, and 304 for a matching `if-none-match`; a HEAD answered
-//! with the head alone; 403 for a path reaching outside the mount; and
-//! the vhost's 404 document, by [`npro_ss::event::Txn::status`].
+//! with the head alone; 403 for a path reaching outside the mount, and
+//! for anything that is not a regular file once the default document
+//! was looked for; and the vhost's 404 document, by
+//! [`npro_ss::event::Txn::status`].
 //!
 //! Not yet: precompressed (`gzip://`) variants, byte ranges, interpreted
 //! files, basic auth, and C's on-the-fly compression.
@@ -141,6 +143,10 @@ pub enum Opened<F> {
     },
     /// A directory.
     Dir,
+    /// Something there that is neither a regular file nor a directory: a
+    /// device, a fifo, a socket.  It is not served, and reading one could
+    /// block the runner: C refuses it with a 403 (G-463).
+    Other,
 }
 
 /// The runner's file system: C's `lws_plat_file_ops`, as far as opening
@@ -149,8 +155,8 @@ pub trait Fs {
     /// An open file, read by the runner where it chooses.
     type File;
 
-    /// What is at `path`, or `None` for nothing that can be served: not
-    /// there, not readable, or neither a file nor a directory.
+    /// What is at `path`, or `None` for nothing there, or nothing that
+    /// can be read.
     fn open(&mut self, path: &[u8]) -> Option<Opened<Self::File>>;
 }
 
@@ -389,14 +395,23 @@ where
         }
         opened = fs.open(file_path.as_bytes());
     }
-    let Some(Opened::File {
-        file,
-        len,
-        modified,
-    }) = opened
-    else {
-        txn.status(404)?;
-        return Ok(Served::Answered);
+    let (file, len, modified) = match opened {
+        Some(Opened::File {
+            file,
+            len,
+            modified,
+        }) => (file, len, modified),
+        // not a regular file, even after the default document: a device,
+        // a fifo, or a directory named like the default document.  C
+        // refuses them all (G-463)
+        Some(Opened::Dir | Opened::Other) => {
+            txn.status(403)?;
+            return Ok(Served::Answered);
+        }
+        None => {
+            txn.status(404)?;
+            return Ok(Served::Answered);
+        }
     };
     // decided before the conditional GET, so a guessed ETag cannot get a
     // 304 for a file that would be refused

@@ -288,7 +288,7 @@ impl Fs for StdFs {
             return Some(Opened::Dir);
         }
         if !meta.is_file() {
-            return None;
+            return Some(Opened::Other);
         }
         let modified = meta
             .modified()
