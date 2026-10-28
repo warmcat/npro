@@ -4,7 +4,8 @@ This is distilled from the working notes that coding agents kept while
 working on the C libwebsockets tree with Andy, up to 2026-09-29, and
 refreshed on 2026-10-22 against C main-dev 845ab4c7, after the hundreds of
 fixes of C's security audit (the `G-nnn` in its commit subjects) and the
-C tree's own agent notes, `.agents/`.  It holds
+C tree's own agent notes, `.agents/`, and again on 2026-10-28 against
+f3a0359f.  It holds
 what an agent starting on lws-rs would otherwise have to rediscover: who you
 are working with, how Andy wants the work done, the decisions already taken
 for this project, and what the C library taught us the hard way.
@@ -162,6 +163,15 @@ half.
   across platforms and tls libraries.  In Rust this is the IO crate's
   concern, but the sansIO side must accept "peer closed" as an input at
   any point.
+- A hangup is not the end of what came before it.  OSX and the BSDs
+  report the peer's FIN as a bare POLLHUP to a socket asking for neither
+  read nor write, as a client's is while its app has not pulled the
+  body; WSAPoll does the same to one not asking to read.  C took that as
+  the connection being done, with the body's tail unread in the kernel
+  and, for a body running to the close, its end unheard (a044ee2b9).
+  npro's threads adapter learns of the FIN from a read of 0, after
+  everything before it, and the driver passes it on only once that was
+  taken; an adapter over poll or kqueue must keep that order.
 - Time must be an input.  The C sansIO half still reads the clock itself
   in about 56 places (quic congestion control, loss detection, pacing
   among them); the port must pass "now" in on every entry point instead.
@@ -359,7 +369,40 @@ From C's 2026-10 security audit (each `G-nnn` is in a C commit subject):
   subdomain of it (G-027).  npro does not follow redirects yet: this is
   a requirement of the day it does.  Resolving any untrusted url needs
   the caller's own scheme policy: C's resolver passed `file://` through
-  (G-088).
+  (G-088).  Headers the application added are credentials too: C sent
+  them on to any redirect's target (G-614).  And a redirect, an auth
+  retry or a fallback is a second connect for everything decided at the
+  first, the vhost and the trust among them: a rule enforced only at
+  connect is bypassed by a 302 (G-407).
+- **Every gate a request passes, its upgrade passes too.**  C's mount
+  basic auth was met by plain requests only, so a ws upgrade to a
+  proxied mount reached the backend unauthenticated (G-489).  npro has
+  no mount gates yet; whatever comes (auth, a filter) gates the ws
+  upgrade, and a proxied one, where it gates the request.
+- **Per-request state goes with the request.**  An h1 connection carried
+  one request's interpreter and caching into the next keep-alive
+  transaction (G-493); h2 and h3 streams are new each time, so tests
+  there missed it.  npro-h1's server keeps such state in its `Txn`,
+  which the next request replaces: keep it there.
+- **Only a regular file is served**: C served whatever it had after
+  looking for the default document, a device, a fifo, a directory named
+  like the document; now it refuses them 403 (G-463), and on windows
+  refuses device names before opening, since the open can act on the
+  hardware.  npro-files does the same with `Opened::Other`.
+- **A script's own timeout after its body**: while a request's body
+  comes, the body's timeout stands in for the cgi's; once it is in, the
+  cgi's own comes back, not the context's 15s, which killed a
+  git-http-backend packing quietly (5f7e4e38d).  npro-h1's
+  `answer_within()` allowance does the same.
+- **ws liveness and relaying**: an unsolicited PONG counts as the peer
+  being alive, so a peer that never reads but sends PONGs is never hung
+  up by the validity timer: guarding a stalled tx is the protocol's own
+  job (G-576).  A relay passes a message on as the type it came as:
+  BINARY is never UTF-8 checked, and relayed as TEXT it breaks every
+  receiver (G-450).
+- **Budgets are per connection, not per pass or per frame**: h2 and h3
+  now spend a reset budget per connection (G-646, G-647), and a quic
+  ACK frame is one walk of the in-flight lists (G-648).
 - **Numeric hosts**: glibc's `getaddrinfo()`, which Rust's
   `ToSocketAddrs` uses, takes inet_aton forms (`012.0.0.1` is 10.0.0.1;
   `10.1`, `167772161`, `0xa.0.0.1`).  A filter deciding on a host string
@@ -394,6 +437,14 @@ From C's 2026-10 security audit (each `G-nnn` is in a C commit subject):
   byte, not an error; callers loop while progress is made.
 - Bound the total work per document or request, not per nesting level:
   k levels each allowed 4096 steps is 4096^k (G-080, G-082).
+- A configuration parser writes a member only into the object that
+  holds it: C's lejp matched a key containing `.` against a deeper
+  member's pattern while that object was never opened, and wrote into
+  whatever was current (G-395, G-399).  A policy whose document did not
+  end is not installed (G-398).
+- A structure parsed from the peer's JSON is not validated by being
+  parsed: members the peer left out are absent, numbers unchecked
+  (G-437, G-440..G-442).  Its consumer checks each member it uses.
 
 ## Logging
 
