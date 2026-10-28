@@ -1250,6 +1250,26 @@ integer past four continuation bytes, a name byte rule, the 65537 case,
 a size update last in a block, a duplicate pseudo-header, an oversized
 block leaving the table in step); and the lint, doc and MSRV gates.
 
+**Built (2026-10-28)**, as above but for these: the fuzz target's
+oracle is a model decoder in npro-fuzz, written from RFC 7541 over
+`Vec`s with the rules C adds, rather than a one-shot-versus-fragmented
+pass, since the decoder is a byte at a time by construction and the
+model also checks what it decodes to; its seeds are C's ten, the
+zero-slot insert as a HEADERS frame, the transcript's three blocks and
+the RFC's Huffman examples.  npro-h1 gained what hpack writes with: the
+table's byte-wise writers public, `alias` (C's `lws_hdr_alias()`), and
+the request target's decoding as `head::Target`, which the h1 head now
+uses too.  npro-core gained base64 decoding for `HTTP2-Settings`.  The
+dynamic table's name and value text is kept for every entry, so a name
+lws does not know is seen again by index.  The first fuzz runs found
+three gaps in the model; a review found one in the decoder, a `:`
+name too long for any token taken as a regular one.
+
+Not in 2a, for 2b: the decoder table's size wired to our
+`HEADER_TABLE_SIZE`; `Host` aliased to `:authority` and the method's
+URI token to `:path` at the block's end; a `:status` in a request
+refused; the 431 composed and sent.
+
 #### Phase 2b: the server carrier and its streams
 
 - **`npro_h2::server::Server<S>`**: the carrier (preface, our SETTINGS
