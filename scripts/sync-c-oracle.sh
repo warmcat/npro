@@ -19,10 +19,12 @@ fi
 
 c="$1"
 here="$(cd "$(dirname "$0")/.." && pwd)"
-src="$c/minimal-examples-lowlevel/api-tests/api-test-sansio/transcripts"
+# relative to the checkout, as git -C takes a pathspec
+rel="minimal-examples-lowlevel/api-tests/api-test-sansio/transcripts"
+src="$c/$rel"
 dst="$here/crates/npro-test/transcripts"
 
-if [ -n "$(git -C "$c" status --porcelain -- "$src")" ]; then
+if [ -n "$(git -C "$c" status --porcelain -- "$rel")" ]; then
 	echo "$src has uncommitted changes" >&2
 	exit 1
 fi
