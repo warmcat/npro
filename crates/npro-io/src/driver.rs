@@ -354,6 +354,9 @@ pub struct Driver<S, R, B, T = NoTls> {
     /// What the last step took, let go at the next call: until then its
     /// event may borrow it.
     taken: usize,
+    /// The event found in what was taken, until it is let go:
+    /// [`Driver::step`] gives it out.
+    found: Option<Found>,
     /// What of `bufs.tx` is pulled and not yet written or sealed.
     tx: Window,
     write: Write,
@@ -403,6 +406,7 @@ impl<S, R, B, T> Driver<S, R, B, T> {
             bufs,
             rx: Window { start: 0, end: 0 },
             taken: 0,
+            found: None,
             tx: Window { start: 0, end: 0 },
             write: Write::Idle,
             fin: Fin::Open,
@@ -429,6 +433,7 @@ impl<S, R, B, T> Driver<S, R, B, T> {
             bufs,
             rx: Window::default(),
             taken: 0,
+            found: None,
             tx: Window::default(),
             write: Write::Idle,
             fin: Fin::Open,
@@ -544,18 +549,33 @@ where
     /// than leaving it to [`Driver::want`].
     #[must_use]
     pub fn is_writable(&self) -> bool {
+        self.tx_room() > 0
+    }
+
+    /// How much a pull now could write: the tx buffer's room, once what
+    /// is unwritten is moved up, or 0 when the connection is not
+    /// writable at all.  For a caller whose connection frames the
+    /// application's payload, and so would not ask for it into room too
+    /// small for a frame: an h2 host asks its server whether the stream's
+    /// payload could go into this much.
+    #[must_use]
+    pub fn tx_room(&self) -> usize {
         let up = match &self.wire {
             Wire::Plain => true,
             Wire::Tls(t) => t.handshake == Handshake::Done,
         };
+        if !up || self.stage != Stage::Live {
+            return 0;
+        }
         let held = self.tx.end.saturating_sub(self.tx.start);
-        up && self.stage == Stage::Live && held < self.bufs.tx.as_ref().len()
+        self.bufs.tx.as_ref().len().saturating_sub(held)
     }
 
     /// Lets go of what the last step took.
     const fn let_go(&mut self) {
         self.rx.start = self.rx.start.saturating_add(self.taken);
         self.taken = 0;
+        self.found = None;
         if self.rx.start > self.rx.end {
             self.rx.start = self.rx.end;
         }
@@ -571,9 +591,43 @@ where
     /// Once all before it was taken, the peer's FIN is passed on, which
     /// may itself be an event, an h1 client's body ending with the close.
     pub fn poll_rx(&mut self, now: Instant) -> Option<Step<'_, S, R>> {
+        if self.find_rx(now) { self.step() } else { None }
+    }
+
+    /// Finds the next event in what was read, as [`Driver::poll_rx`]
+    /// does, and holds it instead of giving it out: [`Driver::step`] gives
+    /// it, as often as asked, until the next find, or [`Driver::want`],
+    /// lets its bytes go.  For a host that looks at several connections
+    /// before it knows which event it tells next, and lends that one once
+    /// it knows: a step given out from inside the search would borrow the
+    /// driver past the search's next turn.
+    ///
+    /// ```
+    /// use npro_core::random::SeededRandom;
+    /// use npro_core::time::Instant;
+    /// use npro_h1::Storage;
+    /// use npro_h1::server::{Config, Event as H1, Server};
+    /// use npro_io::conn::{Conn, Event};
+    /// use npro_io::driver::{Buffers, Driver};
+    ///
+    /// let now = Instant::from_micros(1_000_000);
+    /// let s = Server::new(Storage { table: vec![0u8; 1024], out: vec![0u8; 512] }, Config::default(), now)?;
+    /// let conn: Conn<_, SeededRandom> = Conn::h1_server(s);
+    /// let mut d = Driver::new(conn, Buffers { rx: vec![0u8; 256], tx: vec![0u8; 256], inflate: Vec::new() });
+    /// d.received(now, b"GET / HTTP/1.1\r\n\r\n");
+    /// assert!(d.find_rx(now));
+    /// // the same step, as often as asked
+    /// assert!(matches!(d.step().map(|s| s.event()), Some(Event::H1Server(H1::Request))));
+    /// assert!(matches!(d.step().map(|s| s.event()), Some(Event::H1Server(H1::Request))));
+    /// // let go by the next find
+    /// assert!(!d.find_rx(now));
+    /// assert!(d.step().is_none());
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub fn find_rx(&mut self, now: Instant) -> bool {
         self.let_go();
         if !matches!(self.stage, Stage::Live) {
-            return None;
+            return false;
         }
         // An event borrows the buffers, so one cannot be returned from
         // inside the loop that takes the steps coming to none: the borrow
@@ -589,11 +643,14 @@ where
                 .unwrap_or_default();
             if input.is_empty() && !self.conn.rx_pending() {
                 if self.fin != Fin::Seen {
-                    return None;
+                    return false;
                 }
                 self.fin = Fin::Told;
+                let Some(event) = self.conn.rx_closed(now) else {
+                    return false;
+                };
                 break Found {
-                    event: self.conn.rx_closed(now)?,
+                    event,
                     at: At::Nowhere,
                 };
             }
@@ -617,7 +674,7 @@ where
                     self.taken = consumed;
                     break f;
                 }
-                None if consumed == 0 => return None,
+                None if consumed == 0 => return false,
                 None => {
                     self.taken = consumed;
                     self.let_go();
@@ -627,8 +684,20 @@ where
         if found.at == At::Lost {
             // the role gave bytes from neither buffer: not to be trusted
             self.drop_all();
+            return false;
+        }
+        self.found = Some(found);
+        true
+    }
+
+    /// The step [`Driver::find_rx`] found, with the connection to act on
+    /// it, or `None` once there is none: not yet found, let go, or the
+    /// connection no longer live.
+    pub fn step(&mut self) -> Option<Step<'_, S, R>> {
+        if !matches!(self.stage, Stage::Live) {
             return None;
         }
+        let found = self.found?;
         let Self {
             conn,
             bufs,
