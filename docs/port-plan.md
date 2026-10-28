@@ -1076,10 +1076,11 @@ as a value, tx a pull, nothing parked on the heap.
    status page's DATA, a ws control frame), then pulls the named
    stream's payload into DATA frames bounded by `min(stream credit,
    connection credit)`, the peer's `MAX_FRAME_SIZE` and the room.
-   Fairness among streams that asked is the host's: npro-ss's
-   `poll_event` walks its slots in order, giving each its `Tx` in turn,
-   which is C's walk (new at the head, serviced to the tail, bounded by
-   the count at the start) in a different place.  Two gates:
+   Fairness among streams that asked is the host's: npro-ss's h2
+   connection keeps the slot after the stream it last gave a `Tx`, and
+   looks for the next from there, round the slots, which is C's walk
+   (new at the head, serviced to the tail, bounded by the count at the
+   start) in a different place.  Two gates:
    - no stream frame goes before our ACK of the peer's SETTINGS has
      been written (C's `H2_SETTINGS_ACKED`, the "third step"): every
      transcript shows SETTINGS, ACK, then the streams', and the h2c
@@ -1234,7 +1235,8 @@ each is a unit test in the port, and a C transcript when one exists:
   checked, so a bad entry's GOAWAY follows the ACK.
 - hpack (C's, kept): a table size update larger than advertised is
   clamped, except 65537 against 65536, which is COMPRESSION_ERROR (an
-  h2spec case); size 0 clears the table and keeps its capacity; a size
+  h2spec case; what h2spec makes of these rules is with 2b's "Built",
+  below); size 0 clears the table and keeps its capacity; a size
   update only has to not be the block's last field line, not its first.
   An integer takes at most four continuation bytes (COMPRESSION_ERROR
   past 28 bits of extension).  Names are checked byte by byte (no
@@ -1416,6 +1418,76 @@ passes with the h2 rows; npro-cli serves npro-test's files over h2 to
 tls with ALPN `h2`; h2spec against it, every case passing or its
 exclusion written down with why (ask before installing h2spec); the
 threads adapter's h1 and ws tests still pass unchanged.
+
+**Built (2026-10-28)**, as above, in thirteen commits, with these
+departures and additions, each in its commit with its tests:
+
+- *npro-h1* gives `Fragments::none()`, the pieces of a value that is
+  not there, for a request handle that may have lost its stream.
+- *npro-io's driver* finds an event and holds it (`find_rx`, then
+  `step` as often as asked, until the next find or `want` lets its
+  bytes go), since npro-ss must look at every slot before it knows
+  which stream it tells and cannot lend a step out of that search; and
+  `tx_room()`, how much a pull now could write, since an h2 stream is
+  not offered a chance that comes to nothing.  `Host::released` carries
+  the time, as every other call of the adapter's does: an h2 connection
+  released with streams on it ends them then.
+- *npro-h2* gained `takes_payload(sid, room)`: whether a pull for the
+  stream would reach the source now, which is C's writable callback
+  coming only with tx credit; a stream waiting on the window keeps
+  asking and is offered the chance when the window comes.  A pending
+  h2c request is dropped when the connection closes, which the fuzz
+  target found.
+- *npro-ss* is as refined above: `Link::Child` with the h1 storage lent
+  and the rest idle, the stream told its transaction's end and that it
+  is gone as an h1 stream is when its connection goes, the connection
+  released ending every stream.  An h2c upgrade with no free slot for
+  stream 1 is served as h1 (RFC 7540 3.2 allows it; C makes the child
+  wsi first and drops the connection if it cannot).  `Txn::version`
+  is npro-ss's own `Version`, with `Http2` for the access log's
+  `HTTP/2` as C writes it.  `Ss::close(now, id, code, reason)` is C's
+  `lws_close_reason()`, which the h2ws transcripts' echo needs, and
+  gives `Call` a lifetime.  `poll_event` asks `U: Default` to adopt
+  streams.  Every h2 listener must advertise one `HEADER_TABLE_SIZE`,
+  since a slot's h2 storage is one length.  `Link` grows to the h2
+  server's size, about 5.5 KiB a slot, which boxing would need alloc
+  to avoid.
+- *npro-core* has the rows as listed; the h2 client's, and the ws it
+  carries on `Ce`, wait for 2c, which the oracle test says where it
+  lets C's edges onto the h2 client pass.  `Side` has `ServerEncap` and
+  `ClientEncap` as variants, since C matches a side's name whole and a
+  row for `S` is not one for `Se`; its `name()` replaces `letter()`.
+- *npro-cli* takes `"h2": "off" | "on" | "prior-knowledge"` on a
+  listener and offers `h2` by ALPN only where it is `on`.  It
+  advertises a `HEADER_TABLE_SIZE` of 4096 (the RFC's default): C's
+  stock 65536 would be 64 KiB a slot for every slot of a process with
+  an h2 listener, which is a decision to take with that cost in view,
+  and a policy knob to add if it is wanted.
+- *The crossed-close transcript* through a driver: "the transport took
+  nothing" is modelled as the connection not asked what it wants, so
+  nothing is pulled, and the next step's bytes put in before it is
+  asked again.  A real adapter that pulls before it reads would send
+  our 1001 close before it saw the peer's, which is legitimate, and not
+  the transcript's conditions.
+
+*h2spec* (v2.6.0, built from source under `~/.local` with a user-local
+Go) against npro-cli's prior-knowledge listener serving a directory:
+139 of 146 cases pass, 141 of 147 with `-S`.  The seven that do not are
+each C's own rule, by C's code; C's example server was not run against
+h2spec here, so "as C" is by reading, not by measurement:
+
+| case | what h2spec expects | what npro does, as C |
+|---|---|---|
+| 5.1 closed 8, 11: DATA after the peer's RST_STREAM, DATA after END_STREAM both ways | STREAM_CLOSED | ignored, the connection window repaired: C's straggler rule for DATA on a sid at or below the highest opened with no stream (http2.c, "ignoring straggling DATA", RFC 9113 5.1's frames after our RST) |
+| 5.1 closed 9, 12: HEADERS after the peer's RST_STREAM, after END_STREAM both ways | STREAM_CLOSED | decoded into nothing: C's `lws_h2_hpack_sink_start()` for a recently closed sid, trailers in flight when the stream went |
+| 5.5 2: an unknown frame type inside a header block | PROTOCOL_ERROR | ignored: C sets an unknown type to `COUNT` before its continuation check, which skips ignored frames |
+| 6.1 3: DATA with a pad length past the frame, on a POST the application answered at its head | PROTOCOL_ERROR | the stream was answered and reset (`NO_ERROR`, "answered before the request ended") before the DATA came, which is then a straggler, ignored before its padding is looked at, as C's `IGNORING FRAME` comes before its padding check; on a stream still open the check is there ("execssive padding"), and h2spec's HEADERS case of it passes |
+| HPACK 6.3 1: a table size update one over the advertised size | COMPRESSION_ERROR | clamped, as C clamps it for browsers, except 65537 against 65536 (above): passes with the stock 65536 table, which npro-cli does not advertise |
+
+Not done, for later: permessage-deflate on a ws stream over h2 at the
+npro-ss level, which no transcript pins; the ALPN choice tested through
+npro-cli's runner over rustls only, with no npro-ss test on a toy
+record layer; a policy knob for the h2 table size; the h2 client.
 
 #### Phase 2c: the h2 client
 
