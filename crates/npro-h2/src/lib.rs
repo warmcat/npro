@@ -11,9 +11,9 @@
 //!   `HTTP2-Settings` of an h2c upgrade;
 //! - [`huffman`]: hpack's Huffman decoding (RFC 7541 Appendix B);
 //! - [`hpack`]: the decoder into a stream's header table, its dynamic
-//!   table in the caller's storage, and the encoder.
+//!   table in the caller's storage, and the encoder;
+//! - [`server`]: a server connection and its streams.
 //!
-//! What follows in the plan, hpack and the server, comes module by module.
 //! Nothing here owns a socket or reads a clock: bytes come in as the
 //! caller's slices, output goes into the caller's buffer, and time is a
 //! value passed in.
@@ -24,6 +24,7 @@
 pub mod frame;
 pub mod hpack;
 pub mod huffman;
+pub mod server;
 pub mod settings;
 
 /// A connection error: the GOAWAY's code and the reason C sends as its
