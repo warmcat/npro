@@ -570,8 +570,14 @@ fn keep_headers(pairs: &[(&str, &str)]) -> &'static [(&'static [u8], &'static [u
 }
 
 /// How long a script may take to begin its answer when the policy does
-/// not say, in seconds.
+/// not say, or says 0, in seconds.  A deadline of nothing would let no
+/// script answer, so 0 takes the default, as C's mount `cgi-timeout` does.
 const DEFAULT_TIMEOUT: u64 = 30;
+
+/// A script's `timeout` as the policy gives it, `None` if it does not.
+fn script_timeout(secs: Option<u64>) -> Duration {
+    Duration::from_secs(secs.filter(|&t| t != 0).unwrap_or(DEFAULT_TIMEOUT))
+}
 
 /// The policy's Rust types from the merged layers `v`.
 ///
@@ -705,7 +711,7 @@ fn services(top: &Members<'_>) -> Result<Vec<(&'static str, Service<'static>)>, 
                     exec: keep(m.required("exec")?),
                     env: Vec::leak(env),
                     dir: m.string("dir")?.map(keep),
-                    timeout: Duration::from_secs(m.number("timeout")?.unwrap_or(DEFAULT_TIMEOUT)),
+                    timeout: script_timeout(m.number("timeout")?),
                 })
             }
             other => {
@@ -1063,6 +1069,22 @@ mod tests {
                 append: Append::Path
             })
         ));
+    }
+
+    #[test]
+    fn a_scripts_timeout_of_0_or_none_is_the_default() {
+        let timeout = |t: &str| {
+            let text = format!(r#"{{"services": {{"s": {{"type": "cgi", "exec": "/x"{t}}}}}}}"#);
+            let p = policy(&parse("t", text.as_bytes()).unwrap()).unwrap();
+            let Service::Cgi(s) = &p.services.by_name[0].1 else {
+                panic!("not a cgi");
+            };
+            s.timeout
+        };
+        let default = Duration::from_secs(DEFAULT_TIMEOUT);
+        assert_eq!(timeout(""), default);
+        assert_eq!(timeout(r#", "timeout": 0"#), default);
+        assert_eq!(timeout(r#", "timeout": 1"#), Duration::from_secs(1));
     }
 
     #[test]

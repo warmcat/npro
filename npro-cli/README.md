@@ -119,7 +119,7 @@ authority come after; nothing here stops them):
     (`/tmp` if none, C's `cgi-chdir`), its stdin the request's body,
     its stdout the answer: `Status`, `Location` (a 302), the headers,
     then the payload, close-delimited when the script gives no length.
-    It may take `timeout` seconds (30 if not given, C's `cgi-timeout`)
+    It may take `timeout` seconds (C's `cgi-timeout`; 30 if not given or 0)
     to begin its answer, counted again from the end of the request's
     body, while which the body's own timeout stands in.  Its stderr is this process' stderr.  Each read
     of its output occupies a worker thread while it waits, so `workers`
