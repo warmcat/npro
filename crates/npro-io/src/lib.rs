@@ -6,7 +6,8 @@
 //! IO, as `docs/io-model.md` lays out:
 //!
 //! - [`conn`]: the connection, whichever its role, h1 server or client, ws
-//!   either end, or raw, and its changes of role, h1 to ws or raw;
+//!   either end, raw, or with the `h2` feature an h2 server and its
+//!   streams, and its changes of role, h1 to ws, raw or h2;
 //! - [`driver`]: what carries it, keeping its buffers, close stages and
 //!   deadlines, and saying what IO it wants;
 //! - [`raw`]: the raw role, bytes as they are both ways;

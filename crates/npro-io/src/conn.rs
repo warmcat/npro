@@ -2,8 +2,9 @@
 //!
 //! A [`Conn`] is one of the roles the protocol crates have: an h1 server or
 //! client ([`npro_h1::server::Server`], [`npro_h1::client::Client`]), ws
-//! at either end ([`npro_ws::conn::Ws`]), or raw bytes
-//! ([`crate::raw::Raw`]).  It answers what the driver asks
+//! at either end ([`npro_ws::conn::Ws`]), raw bytes
+//! ([`crate::raw::Raw`]), or, with the `h2` feature, an h2 server and its
+//! streams (`npro_h2::server::Server`).  It answers what the driver asks
 //! of any connection, whatever its role: take these bytes ([`Conn::rx`]),
 //! write into this buffer ([`Conn::tx`]), the peer closed
 //! ([`Conn::rx_closed`]), what do you want ([`Conn::wants_write`],
@@ -16,7 +17,10 @@
 //! happen, and give back its storage: as C drops a connection's ah when the user returns from
 //! ESTABLISHED, the h1 role's request or response event is the last time
 //! its headers are seen.  Bytes after the h1 head were never taken by the
-//! h1 role, so they are the new role's.
+//! h1 role, so they are the new role's.  With `h2`, h1 becomes h2 through
+//! `Conn::accept_h2c`, the request that asked becoming stream 1, or
+//! `Conn::select_h2`, for a connection whose tls chose h2 by ALPN before
+//! the h1 role took anything.
 //!
 //! The application acts on the role through [`Conn::role`] and
 //! [`Conn::role_mut`], views that borrow it: it can answer, send and close
@@ -32,6 +36,21 @@ use npro_ws::conn::{self as ws, AsClient, AsServer, Ws};
 
 use crate::raw::{self, Raw};
 
+#[cfg(feature = "h2")]
+use npro_h2::server::{self as h2, Server as H2Server};
+
+/// Which of a connection's streams a write is for: the connection's own,
+/// or, on a multiplexed role, one stream's payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxTarget {
+    /// The connection's own, or the one stream an h1 or ws connection
+    /// is.
+    Connection,
+    /// The payload of this stream of an h2 connection.
+    #[cfg(feature = "h2")]
+    Stream(npro_h2::frame::StreamId),
+}
+
 /// The role a connection has now.
 #[derive(Clone, Debug)]
 #[expect(
@@ -44,6 +63,8 @@ enum Inner<S, R> {
     WsServer(Ws<AsServer>),
     WsClient(Ws<AsClient<R>>),
     Raw(Raw),
+    #[cfg(feature = "h2")]
+    H2Server(H2Server<S>),
 }
 
 /// One connection, whichever its role, `S` the storage of an h1 role's
@@ -102,6 +123,16 @@ pub enum Event<'a> {
     Ws(ws::Event<'a>),
     /// Raw: bytes as they came, or the peer's close.
     Raw(raw::Event<'a>),
+    /// An h2 server's, on one of its streams: a stream opened, a
+    /// request's head, a piece of its body or its end, or what a stream
+    /// carrying ws made of its DATA.
+    #[cfg(feature = "h2")]
+    H2Server {
+        /// The stream.
+        sid: npro_h2::frame::StreamId,
+        /// What happened on it.
+        event: h2::Event<'a>,
+    },
 }
 
 impl<'a> Event<'a> {
@@ -116,6 +147,14 @@ impl<'a> Event<'a> {
             | Self::H1Client(client::Event::Response | client::Event::BodyEnd)
             | Self::Ws(ws::Event::Pong(_) | ws::Event::PeerClose(_))
             | Self::Raw(raw::Event::PeerClosed) => None,
+            #[cfg(feature = "h2")]
+            Self::H2Server { event, .. } => match event {
+                h2::Event::Body(d) | h2::Event::Ws(ws::Event::Message { data: d, .. }) => Some(d),
+                h2::Event::StreamOpened
+                | h2::Event::Request
+                | h2::Event::BodyEnd
+                | h2::Event::Ws(ws::Event::Pong(_) | ws::Event::PeerClose(_)) => None,
+            },
         }
     }
 
@@ -123,6 +162,28 @@ impl<'a> Event<'a> {
     /// that carries any.
     pub(crate) const fn with_data(self, data: &[u8]) -> Event<'_> {
         match self {
+            #[cfg(feature = "h2")]
+            Self::H2Server { sid, event } => Event::H2Server {
+                sid,
+                event: match event {
+                    h2::Event::Body(_) => h2::Event::Body(data),
+                    h2::Event::Ws(ws::Event::Message {
+                        kind, first, last, ..
+                    }) => h2::Event::Ws(ws::Event::Message {
+                        kind,
+                        data,
+                        first,
+                        last,
+                    }),
+                    h2::Event::StreamOpened => h2::Event::StreamOpened,
+                    h2::Event::Request => h2::Event::Request,
+                    h2::Event::BodyEnd => h2::Event::BodyEnd,
+                    h2::Event::Ws(ws::Event::Pong(c)) => h2::Event::Ws(ws::Event::Pong(c)),
+                    h2::Event::Ws(ws::Event::PeerClose(c)) => {
+                        h2::Event::Ws(ws::Event::PeerClose(c))
+                    }
+                },
+            },
             Self::H1Server(server::Event::Body(_)) => Event::H1Server(server::Event::Body(data)),
             Self::H1Server(server::Event::Request) => Event::H1Server(server::Event::Request),
             Self::H1Server(server::Event::BodyEnd) => Event::H1Server(server::Event::BodyEnd),
@@ -168,6 +229,9 @@ pub enum Role<'c, S, R> {
     WsClient(&'c Ws<AsClient<R>>),
     /// Raw.
     Raw(&'c Raw),
+    /// An h2 server.
+    #[cfg(feature = "h2")]
+    H2Server(&'c H2Server<S>),
 }
 
 /// The connection's role, borrowed to act on: [`Conn::role_mut`].
@@ -183,6 +247,10 @@ pub enum RoleMut<'c, S, R> {
     WsClient(&'c mut Ws<AsClient<R>>),
     /// Raw: to close.
     Raw(&'c mut Raw),
+    /// An h2 server: to adopt or refuse a stream, answer on one, complete
+    /// it, act on the ws it carries.
+    #[cfg(feature = "h2")]
+    H2Server(&'c mut H2Server<S>),
 }
 
 /// A role change asked for where it cannot happen: the connection is not
@@ -234,6 +302,17 @@ impl<S, R> Conn<S, R> {
         }
     }
 
+    /// An h2 server's connection from its start: the peer speaks h2 by
+    /// prior knowledge, or chose it by ALPN before the connection was
+    /// made.
+    #[cfg(feature = "h2")]
+    #[must_use]
+    pub const fn h2_server(s: H2Server<S>) -> Self {
+        Self {
+            inner: Inner::H2Server(s),
+        }
+    }
+
     /// The connection done with, its h1 role's storage back, as
     /// [`Server::into_storage`] gives it; `None` once the role changed,
     /// since the change gave it back then.
@@ -260,6 +339,28 @@ impl<S, R> Conn<S, R> {
             Inner::H1Server(s) => Some(s.into_storage()),
             Inner::H1Client(c) => Some(c.into_storage()),
             Inner::WsServer(_) | Inner::WsClient(_) | Inner::Raw(_) => None,
+            // its dynamic table's: Conn::into_h2_storage
+            #[cfg(feature = "h2")]
+            Inner::H2Server(_) => None,
+        }
+    }
+
+    /// The connection done with, its h2 role's dynamic table storage
+    /// back; `None` for any other role.  The streams' storage came back
+    /// as each closed (`npro_h2::server::Server::take_closed`).
+    #[cfg(feature = "h2")]
+    #[must_use]
+    pub fn into_h2_storage(self) -> Option<S>
+    where
+        S: AsRef<[u8]> + AsMut<[u8]>,
+    {
+        match self.inner {
+            Inner::H2Server(s) => Some(s.into_storage()),
+            Inner::H1Server(_)
+            | Inner::H1Client(_)
+            | Inner::WsServer(_)
+            | Inner::WsClient(_)
+            | Inner::Raw(_) => None,
         }
     }
 
@@ -272,6 +373,8 @@ impl<S, R> Conn<S, R> {
             Inner::WsServer(w) => Role::WsServer(w),
             Inner::WsClient(w) => Role::WsClient(w),
             Inner::Raw(r) => Role::Raw(r),
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => Role::H2Server(s),
         }
     }
 
@@ -284,6 +387,8 @@ impl<S, R> Conn<S, R> {
             Inner::WsServer(w) => RoleMut::WsServer(w),
             Inner::WsClient(w) => RoleMut::WsClient(w),
             Inner::Raw(r) => RoleMut::Raw(r),
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => RoleMut::H2Server(s),
         }
     }
 }
@@ -300,19 +405,30 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
             Inner::WsServer(w) => w.rx_pending(),
             Inner::WsClient(w) => w.rx_pending(),
             Inner::Raw(_) => false,
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => s.rx_pending(),
         }
     }
 
     /// Whether the connection has something of its own to write.  What
     /// the application has is the driver's to know.
     #[must_use]
-    pub const fn wants_write(&self) -> bool {
+    #[cfg_attr(
+        not(feature = "h2"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "with h2 it asks the h2 server, which walks its streams; the API is one"
+        )
+    )]
+    pub fn wants_write(&self) -> bool {
         match &self.inner {
             Inner::H1Server(s) => s.wants_write(),
             Inner::H1Client(c) => c.wants_write(),
             Inner::WsServer(w) => w.wants_write(),
             Inner::WsClient(w) => w.wants_write(),
             Inner::Raw(_) => false,
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => s.wants_write(),
         }
     }
 
@@ -326,18 +442,29 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
             Inner::WsServer(w) => w.close(),
             Inner::WsClient(w) => w.close(),
             Inner::Raw(r) => r.closing(),
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => s.close(),
         }
     }
 
     /// When the connection next needs [`Conn::deadline_passed`].
     #[must_use]
-    pub const fn next_deadline(&self) -> Option<Instant> {
+    #[cfg_attr(
+        not(feature = "h2"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "with h2 it asks the h2 server, which walks its streams; the API is one"
+        )
+    )]
+    pub fn next_deadline(&self) -> Option<Instant> {
         match &self.inner {
             Inner::H1Server(s) => s.next_deadline(),
             Inner::H1Client(c) => c.next_deadline(),
             Inner::WsServer(w) => w.next_deadline(),
             Inner::WsClient(w) => w.next_deadline(),
             Inner::Raw(_) => None,
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => s.next_deadline(),
         }
     }
 
@@ -389,6 +516,14 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
                     event: event.map(Event::Raw),
                 }
             }
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => {
+                let r = s.rx(now, input, out);
+                Rx {
+                    consumed: r.consumed,
+                    event: r.event.map(|(sid, event)| Event::H2Server { sid, event }),
+                }
+            }
         }
     }
 
@@ -411,18 +546,41 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
                 None
             }
             Inner::Raw(r) => r.rx_closed().map(Event::Raw),
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => {
+                s.rx_closed(now);
+                None
+            }
         }
     }
 
     /// Writes what is owed the peer into `out`, at `now`, the
-    /// application's payload pulled from `src`, returning how much.
-    pub fn tx(&mut self, now: Instant, out: &mut [u8], src: &mut dyn TxSource) -> usize {
+    /// application's payload pulled from `src` for `target`, returning how
+    /// much.  Every role but h2's is one stream, for which the target
+    /// says nothing.
+    pub fn tx(
+        &mut self,
+        now: Instant,
+        out: &mut [u8],
+        src: &mut dyn TxSource,
+        target: TxTarget,
+    ) -> usize {
+        #[cfg(not(feature = "h2"))]
+        let _ = target;
         match &mut self.inner {
             Inner::H1Server(s) => s.tx(now, out, src).written,
             Inner::H1Client(c) => c.tx(now, out, src),
             Inner::WsServer(w) => w.tx(now, out, src),
             Inner::WsClient(w) => w.tx(now, out, src),
             Inner::Raw(r) => r.tx(out, src),
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => {
+                let for_stream = match target {
+                    TxTarget::Connection => None,
+                    TxTarget::Stream(sid) => Some(sid),
+                };
+                s.tx(now, out, src, for_stream).written
+            }
         }
     }
 
@@ -436,6 +594,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
             Inner::WsClient(w) => w.deadline_passed(now),
             // no deadline of its own
             Inner::Raw(_) => {}
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => s.deadline_passed(now),
         }
     }
 
@@ -458,6 +618,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
             | Inner::Raw(_) => {
                 return Err(NotNow);
             }
+            #[cfg(feature = "h2")]
+            Inner::H2Server(_) => return Err(NotNow),
         }
         match core::mem::replace(&mut self.inner, Inner::WsServer(ws)) {
             Inner::H1Server(s) => Ok(s.into_storage()),
@@ -465,6 +627,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
             was
             @ (Inner::H1Client(_) | Inner::WsServer(_) | Inner::WsClient(_) | Inner::Raw(_)) => {
                 self.inner = was;
+                Err(NotNow)
+            }
+            #[cfg(feature = "h2")]
+            Inner::H2Server(h) => {
+                self.inner = Inner::H2Server(h);
                 Err(NotNow)
             }
         }
@@ -489,6 +656,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
             | Inner::Raw(_) => {
                 return Err(NotNow);
             }
+            #[cfg(feature = "h2")]
+            Inner::H2Server(_) => return Err(NotNow),
         }
         match core::mem::replace(&mut self.inner, Inner::WsClient(ws)) {
             Inner::H1Client(c) => Ok(c.into_storage()),
@@ -496,6 +665,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
             was
             @ (Inner::H1Server(_) | Inner::WsServer(_) | Inner::WsClient(_) | Inner::Raw(_)) => {
                 self.inner = was;
+                Err(NotNow)
+            }
+            #[cfg(feature = "h2")]
+            Inner::H2Server(h) => {
+                self.inner = Inner::H2Server(h);
                 Err(NotNow)
             }
         }
@@ -520,6 +694,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
             | Inner::WsServer(_)
             | Inner::WsClient(_)
             | Inner::Raw(_) => return Err(NotNow),
+            #[cfg(feature = "h2")]
+            Inner::H2Server(_) => return Err(NotNow),
         }
         match core::mem::replace(&mut self.inner, Inner::Raw(Raw::new())) {
             Inner::H1Server(s) => Ok(s.into_storage()),
@@ -529,13 +705,145 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
                 self.inner = was;
                 Err(NotNow)
             }
+            #[cfg(feature = "h2")]
+            Inner::H2Server(h) => {
+                self.inner = Inner::H2Server(h);
+                Err(NotNow)
+            }
+        }
+    }
+
+    /// The h1 server's request in hand asks to upgrade to h2c, and the
+    /// host takes it: the connection becomes an h2 server with the
+    /// request as stream 1 and `table` as its dynamic table, under
+    /// `config`, at `now`; C's 101 goes first, then it awaits the
+    /// preface.  The request's storage moves to stream 1, and comes back
+    /// as that stream closes.
+    ///
+    /// # Errors
+    ///
+    /// [`NotNow`] with `table` back, the connection as it was, if the h1
+    /// server has no such request, `table` is not the length `config`
+    /// advertises, or the request's `HTTP2-Settings` cannot be taken,
+    /// which C answers by dropping the connection: the host aborts it.
+    #[cfg(feature = "h2")]
+    pub fn accept_h2c(
+        &mut self,
+        table: S,
+        config: h2::Config,
+        now: Instant,
+    ) -> Result<(), (NotNow, S)> {
+        let mut settings = [0u8; npro_h2::settings::MAX_HTTP2_SETTINGS];
+        let n = match &self.inner {
+            Inner::H1Server(s) => match s.h2c_asked().flatten() {
+                Some(field) if field.len() <= settings.len() => {
+                    let n = field.len();
+                    if let Some(d) = settings.get_mut(..n) {
+                        d.copy_from_slice(field);
+                    }
+                    n
+                }
+                Some(_) | None => return Err((NotNow, table)),
+            },
+            Inner::H1Client(_)
+            | Inner::WsServer(_)
+            | Inner::WsClient(_)
+            | Inner::Raw(_)
+            | Inner::H2Server(_) => return Err((NotNow, table)),
+        };
+        let field = settings.get(..n).unwrap_or_default();
+        // what the h2 server would refuse, checked before the h1 role is
+        // taken apart, so a refusal leaves the connection as it was
+        let mut peer = npro_h2::settings::Settings::DEFAULTS;
+        if npro_h2::settings::http2_settings(field, &mut peer, config.settings()).is_err() {
+            return Err((NotNow, table));
+        }
+        let advertised = config
+            .settings()
+            .get(npro_h2::settings::Id::HeaderTableSize);
+        if usize::try_from(advertised).ok() != Some(table.as_ref().len()) {
+            return Err((NotNow, table));
+        }
+        let h1 = match core::mem::replace(&mut self.inner, Inner::Raw(Raw::new())) {
+            Inner::H1Server(h1) => h1,
+            // not so, as just seen: put it back
+            was @ (Inner::H1Client(_)
+            | Inner::WsServer(_)
+            | Inner::WsClient(_)
+            | Inner::Raw(_)
+            | Inner::H2Server(_)) => {
+                self.inner = was;
+                return Err((NotNow, table));
+            }
+        };
+        let (request, out) = h1.into_request();
+        match H2Server::from_h2c(table, config, request, out, field, now) {
+            Ok(s) => {
+                self.inner = Inner::H2Server(s);
+                Ok(())
+            }
+            // not so, as just checked: the connection is dropped, as C
+            // drops one whose upgrade failed
+            Err((_, table, _, _)) => {
+                let mut raw = Raw::new();
+                raw.close(Close::Abort);
+                self.inner = Inner::Raw(raw);
+                Err((NotNow, table))
+            }
+        }
+    }
+
+    /// The connection's tls chose h2 by ALPN before the h1 server took
+    /// anything: the connection becomes an h2 server with `table` as its
+    /// dynamic table, under `config`, at `now`, awaiting the preface.
+    /// The h1 role's storage comes back.
+    ///
+    /// # Errors
+    ///
+    /// [`NotNow`] with `table` back, the connection as it was, if it is
+    /// not an h1 server, or `table` is not the length `config`
+    /// advertises.
+    #[cfg(feature = "h2")]
+    pub fn select_h2(
+        &mut self,
+        table: S,
+        config: h2::Config,
+        now: Instant,
+    ) -> Result<Storage<S>, (NotNow, S)> {
+        let h1 = match core::mem::replace(&mut self.inner, Inner::Raw(Raw::new())) {
+            Inner::H1Server(h1) => h1,
+            was @ (Inner::H1Client(_)
+            | Inner::WsServer(_)
+            | Inner::WsClient(_)
+            | Inner::Raw(_)
+            | Inner::H2Server(_)) => {
+                self.inner = was;
+                return Err((NotNow, table));
+            }
+        };
+        match H2Server::new(table, config, now) {
+            Ok(s) => {
+                self.inner = Inner::H2Server(s);
+                Ok(h1.into_storage())
+            }
+            Err((_, table)) => {
+                self.inner = Inner::H1Server(h1);
+                Err((NotNow, table))
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "h2")]
+    extern crate alloc;
+
     use super::*;
+    #[cfg(feature = "h2")]
+    use alloc::vec;
+    #[cfg(feature = "h2")]
+    use alloc::vec::Vec;
     use npro_core::random::SeededRandom;
     use npro_h1::client::{Connection, Request, RequestBody, Scheme};
     use npro_h1::server::Config;
@@ -651,7 +959,7 @@ mod tests {
         let ws = || Ws::client(SeededRandom::new(1), T0);
         assert_eq!(c.upgraded_ws(ws()), Err(NotNow));
         let mut out = [0u8; 256];
-        c.tx(T0, &mut out, &mut Nothing);
+        c.tx(T0, &mut out, &mut Nothing, TxTarget::Connection);
         let mut input = *b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
         c.rx(T0, &mut input, &mut []);
         assert!(c.upgraded_ws(ws()).is_ok());
@@ -688,7 +996,7 @@ mod tests {
             .unwrap(),
         );
         let mut out = [0u8; 256];
-        c.tx(T0, &mut out, &mut Nothing);
+        c.tx(T0, &mut out, &mut Nothing, TxTarget::Connection);
         let mut input = *b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n";
         let rx = c.rx(T0, &mut input, &mut []);
         assert_eq!((rx.consumed, rx.event), (0, None));
@@ -733,7 +1041,7 @@ mod tests {
         // not until the 101 has gone
         assert_eq!(c.switch_raw(), Err(NotNow));
         let mut out = [0u8; 256];
-        let n = c.tx(T0, &mut out, &mut Nothing);
+        let n = c.tx(T0, &mut out, &mut Nothing, TxTarget::Connection);
         assert_eq!(
             &out[..n],
             b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: x\r\nx-a: 1\r\n\r\n"
@@ -764,13 +1072,113 @@ mod tests {
             let mut c = upgrading_client();
             assert_eq!(c.switch_raw(), Err(NotNow));
             let mut out = [0u8; 256];
-            c.tx(T0, &mut out, &mut Nothing);
+            c.tx(T0, &mut out, &mut Nothing, TxTarget::Connection);
             let mut input = [0u8; 64];
             input[..response.len()].copy_from_slice(response);
             c.rx(T0, &mut input[..response.len()], &mut []);
             assert_eq!(c.switch_raw().is_ok(), raw, "{}", response.escape_ascii());
             assert_eq!(matches!(c.role(), Role::Raw(_)), raw);
         }
+    }
+
+    /// An h2 connection through the driver: the preface and SETTINGS, a
+    /// GET on stream 1 adopted and answered with the stream named for
+    /// its payload, the stream's storage back once it is over.
+    /// The payload of a 200.
+    #[cfg(feature = "h2")]
+    struct Text(&'static [u8]);
+    #[cfg(feature = "h2")]
+    impl TxSource for Text {
+        fn fill(&mut self, buf: &mut [u8]) -> usize {
+            let n = self.0.len().min(buf.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            n
+        }
+    }
+
+    #[cfg(feature = "h2")]
+    #[test]
+    fn an_h2_server_answers_a_stream_named_for_its_payload() {
+        use crate::driver::{Buffers, Driver, Want};
+        use npro_h2::frame::StreamId;
+        use npro_h2::server::{Config as H2Config, Event as H2};
+
+        let h2 = npro_h2::server::Server::new(vec![0u8; 65536], H2Config::new(), T0)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        let conn: Conn<Vec<u8>, SeededRandom> = Conn::h2_server(h2);
+        let mut d = Driver::new(
+            conn,
+            Buffers {
+                rx: vec![0u8; 4096],
+                tx: vec![0u8; 4096],
+                inflate: Vec::new(),
+            },
+        );
+        // the peer's preface and empty SETTINGS, then a GET / on stream 1:
+        // :method GET, :scheme http, :path /, :authority a, each indexed
+        // or a literal without indexing
+        let mut input =
+            b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+        input.extend_from_slice(b"\x00\x00\x06\x01\x05\x00\x00\x00\x01\x82\x86\x84\x01\x01a");
+        assert_eq!(d.received(T0, &input), input.len());
+        let mut app = Text(b"ok");
+        let sid = StreamId::new(1).unwrap();
+        let mut seen = Vec::new();
+        while let Some(mut step) = d.poll_rx(T0) {
+            let Event::H2Server { sid: on, event } = step.event() else {
+                panic!("not an h2 event");
+            };
+            assert_eq!(on, sid);
+            let RoleMut::H2Server(s) = step.conn().role_mut() else {
+                panic!("not an h2 server");
+            };
+            match event {
+                H2::StreamOpened => s
+                    .adopt(
+                        Storage {
+                            table: vec![0u8; 1024],
+                            out: vec![0u8; 1024],
+                        },
+                        T0,
+                    )
+                    .unwrap(),
+                H2::Request => {
+                    s.respond(
+                        sid,
+                        &server::Response {
+                            status: 200,
+                            content_type: None,
+                            content_length: Some(2),
+                            headers: &[],
+                        },
+                    )
+                    .unwrap();
+                    step.request_write_for(TxTarget::Stream(sid));
+                }
+                H2::Body(_) | H2::BodyEnd | H2::Ws(_) => panic!("unexpected"),
+            }
+            seen.push(matches!(event, H2::Request));
+        }
+        assert_eq!(seen, [false, true]);
+        let Want::Io(io) = d.want(T0, &mut app) else {
+            panic!("not io");
+        };
+        let out = io.write.unwrap().to_vec();
+        // our SETTINGS and ACK, the window grants, the HEADERS, the DATA
+        // ending the stream
+        assert_eq!(&out[..9], [0, 0, 36, 4, 0, 0, 0, 0, 0]);
+        assert_eq!(&out[45..54], [0, 0, 0, 4, 1, 0, 0, 0, 0]);
+        assert_eq!(&out[54..63], [0, 0, 4, 8, 0, 0, 0, 0, 1]);
+        assert!(out.ends_with(b"\x00\x00\x02\x00\x01\x00\x00\x00\x01ok"));
+        let RoleMut::H2Server(s) = d.conn().role_mut() else {
+            panic!("not an h2 server");
+        };
+        s.complete(sid, T0);
+        let (closed, storage) = s.take_closed().unwrap();
+        assert_eq!((closed.stream, closed.answered), (sid, Some(200)));
+        assert_eq!(storage.table.len(), 1024);
     }
 
     #[test]

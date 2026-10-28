@@ -86,7 +86,7 @@ use npro_core::random::Random;
 use npro_core::time::Instant;
 use npro_h1::server::TxSource;
 
-use crate::conn::{Conn, Event};
+use crate::conn::{Conn, Event, TxTarget};
 use crate::tls::{NoTls, RecordLayer};
 
 /// How long a closing connection may take to flush what it wrote: C's
@@ -178,7 +178,13 @@ impl<'d, S, R> Step<'d, S, R> {
 
     /// The application has payload to write: [`Driver::request_write`].
     pub const fn request_write(&mut self) {
-        *self.write = Write::Wanted;
+        *self.write = Write::Wanted(TxTarget::Connection);
+    }
+
+    /// The application has payload to write for `target`:
+    /// [`Driver::request_write_for`].
+    pub const fn request_write_for(&mut self, target: TxTarget) {
+        *self.write = Write::Wanted(target);
     }
 }
 
@@ -228,12 +234,12 @@ impl Place {
     }
 }
 
-/// Whether the application asked to write: C's
+/// Whether the application asked to write, and for which stream: C's
 /// `lws_callback_on_writable()`.  It lasts until a pull gives nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Write {
     Idle,
-    Wanted,
+    Wanted(TxTarget),
 }
 
 /// Where the peer's side is.
@@ -520,7 +526,15 @@ where
     /// The application has payload to write, which the next
     /// [`Driver::want`] pulls: C's `lws_callback_on_writable()`.
     pub const fn request_write(&mut self) {
-        self.write = Write::Wanted;
+        self.write = Write::Wanted(TxTarget::Connection);
+    }
+
+    /// The application has payload to write for `target`, one stream of
+    /// a multiplexed connection, which the next [`Driver::want`] pulls:
+    /// C's `lws_callback_on_writable()` on a child wsi.  One pull, one
+    /// stream: a host with several streams asking offers each its turn.
+    pub const fn request_write_for(&mut self, target: TxTarget) {
+        self.write = Write::Wanted(target);
     }
 
     /// Whether a pull now would have room for the application's payload:
@@ -816,9 +830,11 @@ where
         {
             return;
         }
-        if !self.conn.wants_write() && self.write == Write::Idle {
-            return;
-        }
+        let target = match self.write {
+            Write::Idle if !self.conn.wants_write() => return,
+            Write::Idle => TxTarget::Connection,
+            Write::Wanted(t) => t,
+        };
         if self.tx.is_empty() {
             self.tx = Window::default();
         } else if self.tx.end >= self.bufs.tx.as_ref().len() {
@@ -833,7 +849,7 @@ where
         if room.is_empty() {
             return;
         }
-        let n = self.conn.tx(now, room, src).min(room.len());
+        let n = self.conn.tx(now, room, src, target).min(room.len());
         self.tx.end = self.tx.end.saturating_add(n);
         self.sent = self
             .sent
@@ -1140,6 +1156,8 @@ mod tests {
                 | Event::H1Client(_)
                 | Event::Ws(_)
                 | Event::Raw(_) => Event::H1Server(H1::Body(b"")),
+                #[cfg(feature = "h2")]
+                Event::H2Server { .. } => Event::H1Server(H1::Body(b"")),
             });
             if ev == Event::H1Server(H1::Request) {
                 let RoleMut::H1Server(s) = step.conn().role_mut() else {
@@ -2000,6 +2018,8 @@ mod tls_tests {
                         | Event::H1Client(_)
                         | Event::Ws(_)
                         | Event::Raw(_) => {}
+                        #[cfg(feature = "h2")]
+                        Event::H2Server { .. } => {}
                     }
                 }
                 if ended {

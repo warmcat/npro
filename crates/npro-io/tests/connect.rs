@@ -179,6 +179,8 @@ mod connect {
                 | Event::H1Server(_)
                 | Event::Ws(_)
                 | Event::Raw(_) => {}
+                #[cfg(feature = "h2")]
+                Event::H2Server { .. } => {}
             }
         }
     }
