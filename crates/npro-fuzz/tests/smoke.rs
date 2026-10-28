@@ -232,6 +232,11 @@ fn certdist_update() {
 }
 
 #[test]
+fn h2_hpack() {
+    smoke(Target::H2Hpack, seeded).unwrap();
+}
+
+#[test]
 fn chunked() {
     smoke(Target::Chunked, seeded).unwrap();
 }
@@ -297,6 +302,7 @@ fn every_target_has_a_smoke_test() {
         "proxy",
         "cgi-head",
         "certdist-update",
+        "h2-hpack",
     ];
     assert_eq!(Target::ALL.map(Target::name), tested);
 }

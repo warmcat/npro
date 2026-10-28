@@ -143,3 +143,10 @@ path  = "fuzz_targets/certdist_update.rs"
 test  = false
 doc   = false
 bench = false
+
+[[bin]]
+name  = "h2-hpack"
+path  = "fuzz_targets/h2_hpack.rs"
+test  = false
+doc   = false
+bench = false

@@ -119,6 +119,7 @@ dependencies = [
  "npro-core",
  "npro-files",
  "npro-h1",
+ "npro-h2",
  "npro-io",
  "npro-json",
  "npro-proxy",
@@ -140,6 +141,14 @@ name = "npro-h1"
 version = "0.0.2"
 dependencies = [
  "npro-core",
+]
+
+[[package]]
+name = "npro-h2"
+version = "0.0.2"
+dependencies = [
+ "npro-core",
+ "npro-h1",
 ]
 
 [[package]]

@@ -101,6 +101,7 @@ dependencies = [
  "npro-core",
  "npro-files",
  "npro-h1",
+ "npro-h2",
  "npro-io",
  "npro-json",
  "npro-proxy",

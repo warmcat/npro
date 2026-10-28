@@ -74,6 +74,18 @@ The protocol crates' targets start from the C library's corpora
   distribution server's message: a chain and key, an unchanged pair,
   one side alone, a chain that is no PEM, and members the client does
   not know, nested.
+- `h2-hpack`: C's `fuzz/fuzz-h2/seeds`, each behind a control byte of
+  0, named as there, among them `regress-artifact-1`, which under C's
+  present prelude no longer reaches hpack, so its case is
+  `regress-zero-slot-table`: an insert into a table resized to 3;
+  `oversized-headers` is the three header blocks of C's
+  `h2-oversized-headers` transcript; `rfc7541-c4-c6` is RFC 7541's
+  Huffman-coded examples as HEADERS frames, behind a control byte
+  choosing the small tables; `regress-path-unterminated-escape` is a
+  `:path` ending in a `%`, which the model once took, and
+  `regress-path-in-oversized-block` a bad `:path` in a block past the
+  list size, which the model once refused where the decoder, with no
+  table left to decode it into, does not look.
 
 A `tight-*` seed's control byte has its top bit set, choosing the small
 table with token limits.  A seed named `regress-*` is an input the fuzzer

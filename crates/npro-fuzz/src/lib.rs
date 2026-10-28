@@ -24,6 +24,7 @@ mod certdist;
 mod cgi;
 mod files;
 mod h1;
+mod h2;
 mod json;
 mod proxy;
 mod ss;
@@ -34,6 +35,7 @@ pub use certdist::certdist_update;
 pub use cgi::cgi_head;
 pub use files::files;
 pub use h1::{chunked, h1_request, h1_response, uri};
+pub use h2::h2_hpack;
 pub use json::json;
 pub use proxy::proxy;
 pub use ss::ss_server;
@@ -89,11 +91,14 @@ pub enum Target {
     /// [`certdist_update`]: the distribution server's message, as
     /// npro-certdist parses it.
     CertdistUpdate,
+    /// [`h2_hpack`]: h2 frames carrying hpack blocks, against a model
+    /// decoder.
+    H2Hpack,
 }
 
 impl Target {
     /// Every target.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Utf8,
         Self::Sha1,
         Self::Base64,
@@ -111,6 +116,7 @@ impl Target {
         Self::Proxy,
         Self::CgiHead,
         Self::CertdistUpdate,
+        Self::H2Hpack,
     ];
 
     /// The target's name.
@@ -134,6 +140,7 @@ impl Target {
             Self::Proxy => "proxy",
             Self::CgiHead => "cgi-head",
             Self::CertdistUpdate => "certdist-update",
+            Self::H2Hpack => "h2-hpack",
         }
     }
 
@@ -162,6 +169,7 @@ impl Target {
             Self::Proxy => proxy(data),
             Self::CgiHead => cgi_head(data),
             Self::CertdistUpdate => certdist_update(data),
+            Self::H2Hpack => h2_hpack(data),
         }
     }
 }
