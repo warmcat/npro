@@ -1115,6 +1115,22 @@ window and holds the connection's read only while a held stream's DATA
 is in hand; granting the window as the application pulls is the later
 fix, and would need a transcript.
 
+**Taken (2026-10-28)**, Andy's answers: 1 to 6 as recommended.  On 1,
+a stream has no life outside the logical connection it happens in; the
+one exception is the end, where the socket may die while the logical
+connection stays until its streams are drained, which 2b's close path
+keeps in mind.  On 2, 32 KiB per connection is not affordable, so the
+storage is lent; that the Rust Secure Streams API differs from C's here
+is accepted.  On 4 and the open question, the rule for back-pressure:
+when the application does not want rx it says no at its own API and
+that refusal is felt through npro all the way to the peer, by leaving
+the bytes unread kernel-side (POLLIN off) so the TCP window closes;
+reading and parking what nobody wants is the wrong pattern, since the
+read itself invites more.  `Flow::Held` follows C's situation to start
+(a flow-controlled child caches on the network wsi, so the connection's
+read stops, `lws_rxflow_cache` in http2.c) and is revisited later.
+h2spec is approved for installation.
+
 #### Where the port follows C against the RFC, deliberately
 
 So that they are choices and not inheritance.  h2spec accepts a
