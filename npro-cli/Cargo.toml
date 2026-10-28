@@ -26,6 +26,8 @@ path = "src/main.rs"
 [dependencies]
 npro-core   = { path = "../crates/npro-core" }
 npro-h1     = { path = "../crates/npro-h1" }
+# an h2 listener's configuration, which the policy makes
+npro-h2     = { path = "../crates/npro-h2" }
 npro-json   = { path = "../crates/npro-json" }
 npro-io     = { path = "../crates/npro-io", features = ["std", "rustls"] }
 npro-ss     = { path = "../crates/npro-ss", features = ["pmd"] }

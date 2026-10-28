@@ -46,6 +46,7 @@ authority come after; nothing here stops them):
   "listeners": {
     "https": { "bind": "[::]:443",
                "tls": { "cert": "/path/fullchain.pem", "key": "/path/key.pem" },
+               "h2": "on",
                "vhosts": ["example.com"] },
     "http":  { "bind": "[::]:80", "vhosts": ["example.com-http"] }
   },
@@ -89,7 +90,13 @@ authority come after; nothing here stops them):
   `127.0.0.1:8080`, `unix:/run/npro/www.sock`), with tls if `tls`
   names a certificate chain and key (PEM, looked at again every 10s and
   reloaded when they change), and serves the named `vhosts`, at least
-  one: a request goes to the one its `Host` names, or the first.
+  one: a request goes to the one its `Host` names, or the first.  `h2`
+  says whether its connections may be h2: `"on"` takes it when the peer
+  asks, by ALPN on a tls listener and by the h2c upgrade on a plain one
+  (`curl --http2`); `"prior-knowledge"` speaks it from the first byte on
+  a plain listener (`curl --http2-prior-knowledge`); `"off"`, the
+  default, is h1 alone.  Each stream of an h2 connection is a stream of
+  its own, served as an h1 request is, and takes a slot while it lives.
 - **vhosts**: each has `routes`, C's mounts, the longest `path` that
   leads the request's winning (`exact` for one that must match whole),
   each sent `to` a service by name, with its own `headers` and, if `ws`

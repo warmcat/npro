@@ -30,7 +30,7 @@ mod certdist {
     use npro_io::tls::rustls::RustlsAny;
     use npro_ss::event::{End, Filled, Kind};
     use npro_ss::id::{ListenerId, StreamId};
-    use npro_ss::policy::{H2, Deflate, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
+    use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
     use npro_ss::ss::{ConnStorage, Slot, Ss};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::server::WebPkiClientVerifier;

@@ -19,6 +19,7 @@
 //!   "listeners": {
 //!     "https": { "bind": "[::]:443",
 //!                "tls": { "cert": "/path/fullchain.pem", "key": "/path/key.pem" },
+//!                "h2": "on",
 //!                "vhosts": ["example.com"] },
 //!     "http":  { "bind": "[::]:80", "vhosts": ["example.com-http"] }
 //!   },
@@ -60,9 +61,11 @@ use npro_certdist::valid_name;
 use npro_cgi::Script;
 use npro_files::{Cache, Intermediaries, Mount, Revalidate};
 use npro_h1::server::Config as H1Config;
+use npro_h2::server::Config as H2Config;
+use npro_h2::settings::{Id as SettingId, Settings};
 use npro_json::{Config, Event, Parser, Storage};
 use npro_proxy::Upstream;
-use npro_ss::policy::{H2, Deflate, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
+use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
 
 use crate::certdist::{DEFAULT_PKI, Server};
 use crate::front::{Append, Redirect, Service, Services};
@@ -885,7 +888,19 @@ fn listeners(
     let mut out = Vec::new();
     for (name, v) in all.members {
         let m = Members::of(all.path(name), v)?;
-        m.only(&["bind", "tls", "vhosts"])?;
+        m.only(&["bind", "tls", "h2", "vhosts"])?;
+        let h2 = match m.string("h2")? {
+            None | Some("off") => H2::Off,
+            Some("on") => H2::Negotiated(h2_config()),
+            Some("prior-knowledge") => H2::PriorKnowledge(h2_config()),
+            Some(other) => {
+                return Err(PolicyError::NoSuch {
+                    at: m.path("h2"),
+                    name: other.to_owned(),
+                    known: H2_CHOICES.iter().map(|c| (*c).to_owned()).collect(),
+                });
+            }
+        };
         let tls = match m.object("tls")? {
             None => Tls::Plain,
             Some(t) => {
@@ -917,11 +932,36 @@ fn listeners(
             bind: keep(m.required("bind")?),
             tls,
             h1: H1Config::default(),
-            h2: H2::Off,
+            h2,
             vhosts: Vec::leak(served),
         });
     }
     Ok(out)
+}
+
+/// What a listener's `h2` may say: `off`, the default; `on`, h2 when the
+/// peer asks for it, by ALPN on a tls listener or the h2c upgrade on a
+/// plain one; `prior-knowledge`, h2 from the first byte on a plain
+/// listener.
+pub const H2_CHOICES: [&str; 3] = ["off", "on", "prior-knowledge"];
+
+/// The `HEADER_TABLE_SIZE` an h2 listener advertises: the RFC's default
+/// (RFC 9113 6.5.2), which is what every slot carries for an h2
+/// connection's dynamic table.  C advertises 65536, which would be 64 KiB
+/// a slot.
+pub const H2_TABLE: u32 = 4096;
+
+/// How an h2 listener takes its connections: C's stock settings, with the
+/// dynamic table at [`H2_TABLE`].
+#[must_use]
+pub fn h2_config() -> H2Config {
+    let mut s = Settings::STOCK;
+    s.set(SettingId::HeaderTableSize, H2_TABLE);
+    // never so: only the table size differs from the stock, which the
+    // server keeps to; if it were, the stock itself
+    H2Config::new()
+        .with_settings(s)
+        .unwrap_or_else(|_| H2Config::new())
 }
 
 #[cfg(test)]
@@ -1122,6 +1162,35 @@ mod tests {
         assert_eq!(
             bad(r#"{"listeners": {"l": {"bind": "x"}}}"#),
             "listeners.l.vhosts: required, and not given"
+        );
+        assert_eq!(
+            bad(r#"{"listeners": {"l": {"bind": "x", "h2": "h3", "vhosts": ["v"]}}}"#),
+            "listeners.l.h2: no \"h3\"; there is off, on, prior-knowledge"
+        );
+    }
+
+    #[test]
+    fn a_listener_takes_h2_as_it_says() {
+        let text = br#"{
+        "listeners": {
+            "a": { "bind": "unix:/tmp/a", "vhosts": ["v"] },
+            "b": { "bind": "unix:/tmp/b", "h2": "off", "vhosts": ["v"] },
+            "c": { "bind": "unix:/tmp/c", "h2": "on", "vhosts": ["v"] },
+            "d": { "bind": "unix:/tmp/d", "h2": "prior-knowledge", "vhosts": ["v"] }
+        },
+        "vhosts": { "v": { "routes": [ { "path": "/", "to": "s" } ] } },
+        "services": { "s": { "type": "files", "root": "/" } }
+        }"#;
+        let v = parse("t", text).unwrap();
+        let p = policy(&v).unwrap();
+        let h2: Vec<&H2> = p.listeners.iter().map(|l| &l.h2).collect();
+        assert!(matches!(
+            h2[..],
+            [H2::Off, H2::Off, H2::Negotiated(_), H2::PriorKnowledge(_)]
+        ));
+        assert_eq!(
+            h2_config().settings().get(SettingId::HeaderTableSize),
+            H2_TABLE
         );
     }
 }

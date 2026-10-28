@@ -9,9 +9,10 @@
 //! privilege dropped, before anything is accepted:
 //!
 //! 1. [`bind`]: every listener bound, every tls listener's certificate and
-//!    key loaded, then every capability dropped;
-//! 2. [`Bound::serve`]: the streams made, in slots sized for tls, and
-//!    carried until stopped.
+//!    key loaded, offering h2 by ALPN where its policy says, then every
+//!    capability dropped;
+//! 2. [`Bound::serve`]: the streams made, in slots sized for tls and for
+//!    h2 where a listener takes it, and carried until stopped.
 
 use std::io;
 use std::net::SocketAddr;
@@ -19,19 +20,20 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use npro_core::time::Instant;
+use npro_h2::settings::Id as SettingId;
 use npro_io::driver::{Buffers, NetBuffers};
 use npro_io::threads::Makes;
 use npro_io::threads::{self, Jobs, Listening, Stop, Workers};
 use npro_io::tls::rustls::RustlsAny;
 use npro_ss::id::ListenerId;
-use npro_ss::policy::{Listener, Tls};
+use npro_ss::policy::{H2, Listener, Tls};
 use npro_ss::ss::{ConnStorage, NewError, Slot, Ss};
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
 
 use crate::privileges::{self, Kept};
 use crate::random::ProviderRandom;
-use crate::tls::{CertError, Certs, Presence};
+use crate::tls::{CertError, Certs, Offer, Presence};
 
 /// The streams as the runner makes them: each application's `U`, buffers
 /// of its own, the provider's random, and rustls.
@@ -163,15 +165,20 @@ pub fn bind_awaiting<'p>(
         } else {
             Presence::Required
         };
+        // prior knowledge on a tls listener is refused by Ss::new, at serve
+        let offer = match l.h2 {
+            H2::Negotiated(_) => Offer::H2,
+            H2::Off | H2::PriorKnowledge(_) => Offer::H1,
+        };
         certs.push(match l.tls {
             Tls::Plain => None,
             Tls::Server { cert, key } => Some(
-                Certs::load(Path::new(cert), Path::new(key), now, presence).map_err(|error| {
-                    RunError::Certs {
+                Certs::load(Path::new(cert), Path::new(key), now, presence, offer).map_err(
+                    |error| RunError::Certs {
                         listener: l.name.to_owned(),
                         error,
-                    }
-                })?,
+                    },
+                )?,
             ),
         });
     }
@@ -262,6 +269,15 @@ impl Bound<'_> {
             .iter()
             .any(|l| matches!(l.tls, Tls::Server { .. }));
         let records = if tls { size::RECORDS } else { 0 };
+        // the dynamic table an h2 listener advertises, which Ss::new
+        // checks every h2 listener agrees on
+        let h2_table = self
+            .listeners
+            .iter()
+            .find_map(|l| l.h2.config())
+            .map_or(0, |c| {
+                usize::try_from(c.settings().get(SettingId::HeaderTableSize)).unwrap_or(0)
+            });
         let mut storage: Vec<Slot<U, Vec<u8>, ProviderRandom, RustlsAny>> = (0..slots)
             .map(|_| {
                 Slot::new(ConnStorage {
@@ -278,7 +294,7 @@ impl Bound<'_> {
                         rx: vec![0; records],
                         tx: vec![0; records],
                     },
-                    h2: Vec::new(),
+                    h2: vec![0; h2_table],
                 })
             })
             .collect();

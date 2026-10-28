@@ -1,7 +1,8 @@
 //! The runner over real sockets: listeners bound from a policy, the
-//! capabilities dropped, h1 answered plain and over tls with aws-lc, and
-//! what it refuses.  The certificates are npro-aws-lc's test ones, written
-//! out as PEM, as a policy names them by path.
+//! capabilities dropped, h1 answered plain and over tls with aws-lc, h2
+//! by ALPN over tls and by prior knowledge plain, and what it refuses.
+//! The certificates are npro-aws-lc's test ones, written out as PEM, as a
+//! policy names them by path.
 
 #![expect(
     unused_crate_dependencies,
@@ -17,8 +18,9 @@ mod runner {
     use std::sync::Arc;
     use std::thread;
 
+    use npro_cli::policy::h2_config;
     use npro_cli::runner::{RunError, Streams, bind};
-    use npro_cli::tls::{CHECK_EVERY, CertError, Certs, Presence};
+    use npro_cli::tls::{CHECK_EVERY, CertError, Certs, Offer, Presence};
     use npro_core::time::Instant;
     use npro_h1::server::Config;
     use npro_io::threads::{Jobs, Stop, Workers};
@@ -154,7 +156,7 @@ mod runner {
         );
     }
 
-    fn tls_client() -> Arc<ClientConfig> {
+    fn tls_client_offering(alpn: &[u8]) -> Arc<ClientConfig> {
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(der("ca.der"))).unwrap();
         let mut c = ClientConfig::builder_with_provider(npro_aws_lc::provider())
@@ -162,8 +164,103 @@ mod runner {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        c.alpn_protocols = vec![b"http/1.1".to_vec()];
+        c.alpn_protocols = vec![alpn.to_vec()];
         Arc::new(c)
+    }
+
+    fn tls_client() -> Arc<ClientConfig> {
+        tls_client_offering(b"http/1.1")
+    }
+
+    /// An h2 client's preface, empty SETTINGS, and a GET for `/path` on
+    /// stream 1: `:method GET` and `:scheme http` from the static table,
+    /// `:path` and `:authority localhost` literal.
+    const H2_GET: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
+                           \x00\x00\x00\x04\x00\x00\x00\x00\x00\
+                           \x00\x00\x14\x01\x05\x00\x00\x00\x01\
+                           \x82\x86\x04\x05/path\x01\x09localhost";
+
+    /// Asks `s` for `/path` over h2 and reads until the stream ends:
+    /// what its DATA carried.
+    fn h2_answered(s: &mut (impl Read + Write)) -> Vec<u8> {
+        s.write_all(H2_GET).unwrap();
+        let mut body = Vec::new();
+        let mut buf = Vec::new();
+        loop {
+            // the next frame, read whole
+            let mut head = [0u8; 9];
+            s.read_exact(&mut head).unwrap();
+            let len = usize::from(head[2]) | usize::from(head[1]) << 8 | usize::from(head[0]) << 16;
+            buf.resize(len, 0);
+            s.read_exact(&mut buf).unwrap();
+            let sid = u32::from_be_bytes([head[5], head[6], head[7], head[8]]);
+            match (head[3], sid) {
+                // DATA on the stream, END_STREAM ending it
+                (0, 1) => {
+                    body.extend_from_slice(&buf);
+                    if head[4] & 1 != 0 {
+                        return body;
+                    }
+                }
+                // a GOAWAY or RST_STREAM is a failure to answer
+                (7 | 3, _) => panic!("frame type {} on {sid}: {buf:?}", head[3]),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets: native runs keep it")]
+    fn h2_is_served_by_alpn_over_tls_and_by_prior_knowledge_plain() {
+        let (cert, key) = pem_files("h2");
+        let listeners = [
+            Listener {
+                h2: H2::PriorKnowledge(h2_config()),
+                ..listener("plain", Tls::Plain)
+            },
+            Listener {
+                h2: H2::Negotiated(h2_config()),
+                ..listener("tls", Tls::Server { cert, key })
+            },
+        ];
+        let bound = bind(&listeners).unwrap();
+        let plain = bound.local_addr(ListenerId::new(0)).unwrap();
+        let tls = bound.local_addr(ListenerId::new(1)).unwrap();
+        let stop = Stop::new();
+        thread::scope(|scope| {
+            let server = scope.spawn(|| bound.serve(4, app, Workers::default(), &stop));
+
+            // h2 from the first byte
+            let mut c = TcpStream::connect(plain).unwrap();
+            assert_eq!(h2_answered(&mut c), b"/path");
+            drop(c);
+
+            // h2 chosen by ALPN: the stream is a stream of its own, the
+            // application the same code
+            let conn = ClientConnection::new(
+                tls_client_offering(b"h2"),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            let mut s = StreamOwned::new(conn, TcpStream::connect(tls).unwrap());
+            assert_eq!(h2_answered(&mut s), b"/path");
+            assert_eq!(s.conn.alpn_protocol(), Some(&b"h2"[..]));
+            drop(s);
+
+            // and a peer offering h1 alone is served h1
+            let h1_conn =
+                ClientConnection::new(tls_client(), ServerName::try_from("localhost").unwrap())
+                    .unwrap();
+            let mut h1 = StreamOwned::new(h1_conn, TcpStream::connect(tls).unwrap());
+            h1.write_all(GET).unwrap();
+            let mut over_tls = Vec::new();
+            h1.read_to_end(&mut over_tls).unwrap();
+            answered(&over_tls);
+            assert_eq!(h1.conn.alpn_protocol(), Some(&b"http/1.1"[..]));
+
+            stop.stop();
+            server.join().unwrap().unwrap();
+        });
     }
 
     #[test]
@@ -208,7 +305,14 @@ mod runner {
         let (cert, key) = pem_files("reload");
         let t0 = std::time::Instant::now();
         let later = |n: u32| t0.checked_add(CHECK_EVERY.checked_mul(n).unwrap()).unwrap();
-        let mut c = Certs::load(cert.as_ref(), key.as_ref(), t0, Presence::Required).unwrap();
+        let mut c = Certs::load(
+            cert.as_ref(),
+            key.as_ref(),
+            t0,
+            Presence::Required,
+            Offer::H1,
+        )
+        .unwrap();
         let first = c.config(t0).unwrap();
         let good = std::fs::read(cert).unwrap();
         // half written: kept as it was, and why said

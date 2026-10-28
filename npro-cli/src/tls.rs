@@ -23,9 +23,28 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 /// How often the files are looked at, at most.
 pub const CHECK_EVERY: Duration = Duration::from_secs(10);
 
-/// What a listener's connections are offered by ALPN: h1 alone, until npro
-/// has h2.
-const ALPN: &[u8] = b"http/1.1";
+const H1_ALPN: &[u8] = b"http/1.1";
+const H2_ALPN: &[u8] = b"h2";
+
+/// What a listener's connections are offered by ALPN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// h1 alone.
+    H1,
+    /// h2, and h1 for a peer that does not take it: a listener whose
+    /// policy says `"h2": "on"`.
+    H2,
+}
+
+impl Offer {
+    /// The protocols, in order of preference, as rustls lists them.
+    fn protocols(self) -> Vec<Vec<u8>> {
+        match self {
+            Self::H1 => vec![H1_ALPN.to_vec()],
+            Self::H2 => vec![H2_ALPN.to_vec(), H1_ALPN.to_vec()],
+        }
+    }
+}
 
 /// Why a certificate and key did not load.
 #[derive(Debug)]
@@ -123,7 +142,7 @@ pub fn identity(ca: &Path, cert: &Path, key: &Path) -> Result<Arc<ClientConfig>,
         .with_root_certificates(roots)
         .with_client_auth_cert(chain, key_der)
         .map_err(CertError::Refused)?;
-    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.alpn_protocols = Offer::H1.protocols();
     Ok(Arc::new(config))
 }
 
@@ -136,14 +155,16 @@ pub struct Certs {
     seen: (Option<Stamp>, Option<Stamp>),
     /// The config, or none while the files are awaited.
     config: Option<Arc<ServerConfig>>,
+    /// What its connections are offered by ALPN.
+    offer: Offer,
     checked: Instant,
     /// Why the files did not load, the last time they changed.
     failed: Option<CertError>,
 }
 
 /// Makes a server config from the PEM files `cert` (the chain, leaf
-/// first) and `key`.
-fn load(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, CertError> {
+/// first) and `key`, offering `offer` by ALPN.
+fn load(cert: &Path, key: &Path, offer: Offer) -> Result<Arc<ServerConfig>, CertError> {
     let read = |p: &Path| {
         fs::read(p).map_err(|error| CertError::Read {
             path: p.to_path_buf(),
@@ -164,14 +185,14 @@ fn load(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, CertError> {
         .with_no_client_auth()
         .with_single_cert(chain, key_der)
         .map_err(CertError::Refused)?;
-    config.alpn_protocols = vec![ALPN.to_vec()];
+    config.alpn_protocols = offer.protocols();
     Ok(Arc::new(config))
 }
 
 impl Certs {
-    /// Loads `cert` and `key`, at `now`; with [`Presence::Awaited`], files
-    /// not there yet are no error, and are looked for as the config is
-    /// asked for.
+    /// Loads `cert` and `key`, at `now`, for a listener offering `offer`
+    /// by ALPN; with [`Presence::Awaited`], files not there yet are no
+    /// error, and are looked for as the config is asked for.
     ///
     /// # Errors
     ///
@@ -181,9 +202,10 @@ impl Certs {
         key: &Path,
         now: Instant,
         presence: Presence,
+        offer: Offer,
     ) -> Result<Self, CertError> {
         let seen = (stamp(cert), stamp(key));
-        let config = match (load(cert, key), presence) {
+        let config = match (load(cert, key, offer), presence) {
             (Ok(c), _) => Some(c),
             (Err(CertError::Read { error, .. }), Presence::Awaited)
                 if error.kind() == io::ErrorKind::NotFound =>
@@ -194,6 +216,7 @@ impl Certs {
         };
         Ok(Self {
             config,
+            offer,
             cert: cert.to_path_buf(),
             key: key.to_path_buf(),
             seen,
@@ -218,7 +241,7 @@ impl Certs {
             let seen = (stamp(&self.cert), stamp(&self.key));
             if seen != self.seen {
                 self.seen = seen;
-                match load(&self.cert, &self.key) {
+                match load(&self.cert, &self.key, self.offer) {
                     Ok(c) => {
                         self.config = Some(c);
                         self.failed = None;
