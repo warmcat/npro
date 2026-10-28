@@ -120,7 +120,8 @@ authority come after; nothing here stops them):
     its stdout the answer: `Status`, `Location` (a 302), the headers,
     then the payload, close-delimited when the script gives no length.
     It may take `timeout` seconds (30 if not given, C's `cgi-timeout`)
-    to begin its answer.  Its stderr is this process' stderr.  Each read
+    to begin its answer, counted again from the end of the request's
+    body, while which the body's own timeout stands in.  Its stderr is this process' stderr.  Each read
     of its output occupies a worker thread while it waits, so `workers`
     should allow for the scripts expected at once.
 - **npro**: `slots`, how many streams at once; `workers`, how many

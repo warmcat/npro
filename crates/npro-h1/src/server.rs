@@ -268,7 +268,8 @@ enum Watch {
     Content(Instant),
     /// The body that came is over, and the application has as long as it
     /// takes to begin its answer: C clears the timeout there
-    /// (`lws_h1_body_timeout()`).
+    /// (`lws_h1_body_timeout()`), unless the application asked for an
+    /// allowance ([`Server::answer_within`]).
     App,
     /// The answer, begun, going on: `PENDING_TIMEOUT_HTTP_RESPONSE`.
     Response(Instant),
@@ -290,6 +291,12 @@ struct Txn {
     body: Body,
     reply: Reply,
     watch: Watch,
+    /// How long the application asked to be allowed to begin its answer
+    /// ([`Server::answer_within`]).  The body's timeout stands in for it
+    /// while the body comes; once the body is in, the allowance runs
+    /// again from there, as C's `lws_cgi_stdin_body_end()` puts a cgi's
+    /// own timeout back.
+    allowance: Option<Duration>,
     /// The application said it is done.
     completed: bool,
     head_request: bool,
@@ -888,6 +895,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             body,
             reply: Reply::Awaited,
             watch: Watch::Content(now.saturating_add(self.config.timeouts.content)),
+            allowance: None,
             completed: false,
             head_request: present(Token::HeadUri),
             keep_alive,
@@ -936,11 +944,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         };
         // C's lws_h1_body_timeout(): the body's bytes renew its timeout,
         // and its end clears it, but not under an answer begun, unless the
-        // body is being discarded after the transaction
+        // body is being discarded after the transaction.  At its end, an
+        // answer not yet begun has the application's allowance again.
         let ended = matches!(was, Body::Length(_) | Body::Chunked(_)) && t.body == Body::EndDue;
         if t.completed || !matches!(t.watch, Watch::Response(_)) {
             if ended {
-                t.watch = Watch::App;
+                t.watch = match t.allowance {
+                    Some(d) if t.reply == Reply::Awaited => Watch::Content(now.saturating_add(d)),
+                    Some(_) | None => Watch::App,
+                };
             } else if consumed > 0 {
                 t.watch = Watch::Content(now.saturating_add(self.config.timeouts.content));
             }
@@ -1051,9 +1063,14 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// script spawned for it is allowed, C's `lws_set_timeout()` with
     /// `PENDING_TIMEOUT_CGI`.  Nothing changes once the answer has begun,
     /// or with no request in hand.
+    ///
+    /// While the request's body comes, its bytes renew the body's own
+    /// timeout ([`Timeouts::content`]) instead; once it is all in, the
+    /// application has `d` again from then.
     pub fn answer_within(&mut self, now: Instant, d: Duration) {
         if let Phase::Request(mut t) = self.phase {
             if t.reply == Reply::Awaited {
+                t.allowance = Some(d);
                 t.watch = Watch::Content(now.saturating_add(d));
                 self.phase = Phase::Request(t);
             }
@@ -1672,6 +1689,41 @@ mod tests {
         assert_eq!(s.next_deadline(), None);
         assert_eq!(s.rx(at(20), b"").event, Some(Event::BodyEnd));
         assert_eq!(s.next_deadline(), None);
+    }
+
+    #[test]
+    fn an_allowance_stands_aside_for_the_body_and_runs_again_after_it() {
+        let mut s = server();
+        let head = b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n";
+        assert_eq!(s.rx(T0, head).event, Some(Event::Request));
+        // a script spawned for it: C's PENDING_TIMEOUT_CGI
+        s.answer_within(T0, Duration::from_secs(60));
+        assert_eq!(s.next_deadline(), Some(at(60)));
+        // the body's bytes renew the body's own timeout meanwhile
+        assert_eq!(s.rx(at(10), b"ab").event, Some(Event::Body(b"ab")));
+        assert_eq!(s.next_deadline(), Some(at(25)));
+        // all in: C's lws_cgi_stdin_body_end() puts the cgi's back, not
+        // the 15s of the context's timeout_secs that killed a quiet
+        // git-http-backend
+        assert_eq!(s.rx(at(20), b"cd").event, Some(Event::Body(b"cd")));
+        assert_eq!(s.next_deadline(), Some(at(80)));
+        assert_eq!(s.rx(at(20), b"").event, Some(Event::BodyEnd));
+        assert_eq!(s.next_deadline(), Some(at(80)));
+    }
+
+    #[test]
+    fn an_answer_begun_under_the_body_keeps_its_watchdog() {
+        let mut s = server();
+        let head = b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n";
+        s.rx(T0, head);
+        s.answer_within(T0, Duration::from_secs(60));
+        s.respond(OK2).unwrap();
+        let mut out = [0u8; 8];
+        s.tx(T0, &mut out, &mut Text(b""));
+        assert_eq!(s.next_deadline(), Some(at(30)));
+        // the body's end leaves the answer under the response's watchdog
+        assert_eq!(s.rx(at(5), b"abcd").event, Some(Event::Body(b"abcd")));
+        assert_eq!(s.next_deadline(), Some(at(30)));
     }
 
     #[test]
