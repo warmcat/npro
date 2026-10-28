@@ -29,8 +29,13 @@
 //! tests compare these with the edges C's test suite takes.
 //!
 //! These are the machines of the roles npro has: h1 client and server, ws,
-//! and raw sockets.  The rows, states and events of h2, h3, quic, mqtt and
-//! webtransport arrive with those roles.
+//! raw sockets, and the h2 server, whose connection and each stream of it
+//! are machines of their own: a stream is born under its connection
+//! ([`Machines::event_under`]), takes its role and side, and runs its
+//! transaction as an h1 server's runs, less the upgrade decision; ws over
+//! it is ws on the encapsulated side ([`Side::ServerEncap`]).  The rows,
+//! states and events of the h2 client, h3, quic, mqtt and webtransport
+//! arrive with those roles.
 //!
 //! ```
 //! use npro_core::state::{Event, Machines, Role, State};
@@ -75,11 +80,13 @@ pub enum Role {
     Ws,
     /// A raw socket: bytes in and out, no protocol.
     RawSkt,
+    /// http/2: a connection carrying streams, and each stream of it.
+    H2,
 }
 
 impl Role {
     /// Every role.
-    pub const ALL: [Self; 4] = [Self::None, Self::H1, Self::Ws, Self::RawSkt];
+    pub const ALL: [Self; 5] = [Self::None, Self::H1, Self::Ws, Self::RawSkt, Self::H2];
 
     /// The role's name, as C's trace writes it.
     #[must_use]
@@ -89,11 +96,14 @@ impl Role {
             Self::H1 => "h1",
             Self::Ws => "ws",
             Self::RawSkt => "raw-skt",
+            Self::H2 => "h2",
         }
     }
 }
 
-/// Which side of the connection we are.
+/// Which side of the connection we are, and whether the connection is a
+/// stream encapsulated in h2: C's side flags, which its table matches as
+/// one name, so a row for `S` is not a row for `Se`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
     /// Not decided yet: a connection just born.
@@ -102,19 +112,40 @@ pub enum Side {
     Client,
     /// The peer connected to us.
     Server,
+    /// We connected, and this is a stream of an h2 connection carrying
+    /// another protocol, ws: C's `Ce`.
+    ClientEncap,
+    /// The peer connected, and this is a stream of an h2 connection
+    /// carrying another protocol, ws: C's `Se`.
+    ServerEncap,
 }
 
 impl Side {
     /// Every side.
-    pub const ALL: [Self; 3] = [Self::Unset, Self::Client, Self::Server];
+    pub const ALL: [Self; 5] = [
+        Self::Unset,
+        Self::Client,
+        Self::Server,
+        Self::ClientEncap,
+        Self::ServerEncap,
+    ];
 
-    /// The side's letter, as C's trace writes it.
+    /// The side's name, as C's trace writes it.
+    ///
+    /// ```
+    /// use npro_core::state::Side;
+    ///
+    /// assert_eq!(Side::Server.name(), "S");
+    /// assert_eq!(Side::ServerEncap.name(), "Se");
+    /// ```
     #[must_use]
-    pub const fn letter(self) -> char {
+    pub const fn name(self) -> &'static str {
         match self {
-            Self::Unset => '-',
-            Self::Client => 'C',
-            Self::Server => 'S',
+            Self::Unset => "-",
+            Self::Client => "C",
+            Self::Server => "S",
+            Self::ClientEncap => "Ce",
+            Self::ServerEncap => "Se",
         }
     }
 }
@@ -186,6 +217,10 @@ pub enum Carrier {
     H2WaitingToSendHeaders,
     /// An h1 server deciding on an upgrade.
     H1Upgrade,
+    /// An h2 server waiting for the peer's preface.
+    H2AwaitPreface,
+    /// An h2 server waiting for the peer's SETTINGS, its ACK to go.
+    H2AwaitSettings,
     /// The handshake is done: the transaction machine has begun.
     Established,
 }
@@ -206,6 +241,13 @@ pub enum Live {
     H2WaitingToSendHeaders,
     /// An h1 server deciding on an upgrade a request asked for.
     H1Upgrade,
+    /// An h2 server waiting for the peer's preface.
+    H2AwaitPreface,
+    /// An h2 server waiting for the peer's SETTINGS, its ACK to go.
+    H2AwaitSettings,
+    /// An h2 stream's request is parsed, and its action deferred to the
+    /// connection's next turn.
+    DeferringAction,
     /// A client's request headers went, and it is sending the body.
     IssueHttpBody,
     /// A server idle between requests, or reading one's headers.
@@ -282,7 +324,10 @@ pub enum State {
     AwaitingSslAccept,
     H1Upgrade,
     WaitingServerReply,
+    H2AwaitPreface,
+    H2AwaitSettings,
     H2WaitingToSendHeaders,
+    DeferringAction,
     TxnCompleted,
     Idling,
     H1cIssueHandshake,
@@ -306,7 +351,7 @@ pub enum State {
 
 impl State {
     /// Every state.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 36] = [
         Self::Unconnected,
         Self::WaitingDns,
         Self::WaitingConnect,
@@ -320,7 +365,10 @@ impl State {
         Self::AwaitingSslAccept,
         Self::H1Upgrade,
         Self::WaitingServerReply,
+        Self::H2AwaitPreface,
+        Self::H2AwaitSettings,
         Self::H2WaitingToSendHeaders,
+        Self::DeferringAction,
         Self::TxnCompleted,
         Self::Idling,
         Self::H1cIssueHandshake,
@@ -359,7 +407,10 @@ impl State {
             Self::AwaitingSslAccept => "AWAITING_SSL_ACCEPT",
             Self::H1Upgrade => "H1_UPGRADE",
             Self::WaitingServerReply => "WAITING_SERVER_REPLY",
+            Self::H2AwaitPreface => "H2_AWAIT_PREFACE",
+            Self::H2AwaitSettings => "H2_AWAIT_SETTINGS",
             Self::H2WaitingToSendHeaders => "H2_WAITING_TO_SEND_HEADERS",
+            Self::DeferringAction => "DEFERRING_ACTION",
             Self::TxnCompleted => "TXN_COMPLETED",
             Self::Idling => "IDLING",
             Self::H1cIssueHandshake => "H1C_ISSUE_HANDSHAKE",
@@ -393,7 +444,10 @@ impl Live {
             Self::WaitingServerReply => Some(Carrier::WaitingServerReply),
             Self::H2WaitingToSendHeaders => Some(Carrier::H2WaitingToSendHeaders),
             Self::H1Upgrade => Some(Carrier::H1Upgrade),
+            Self::H2AwaitPreface => Some(Carrier::H2AwaitPreface),
+            Self::H2AwaitSettings => Some(Carrier::H2AwaitSettings),
             Self::Unconnected
+            | Self::DeferringAction
             | Self::IssueHttpBody
             | Self::Headers
             | Self::Established
@@ -416,6 +470,9 @@ impl Live {
             Self::WaitingServerReply => State::WaitingServerReply,
             Self::H2WaitingToSendHeaders => State::H2WaitingToSendHeaders,
             Self::H1Upgrade => State::H1Upgrade,
+            Self::H2AwaitPreface => State::H2AwaitPreface,
+            Self::H2AwaitSettings => State::H2AwaitSettings,
+            Self::DeferringAction => State::DeferringAction,
             Self::IssueHttpBody => State::IssueHttpBody,
             Self::Headers => State::Headers,
             Self::Established => State::Established,
@@ -461,6 +518,8 @@ impl Carrier {
             Self::WaitingServerReply => Some(State::WaitingServerReply),
             Self::H2WaitingToSendHeaders => Some(State::H2WaitingToSendHeaders),
             Self::H1Upgrade => Some(State::H1Upgrade),
+            Self::H2AwaitPreface => Some(State::H2AwaitPreface),
+            Self::H2AwaitSettings => Some(State::H2AwaitSettings),
             Self::None | Self::Established => None,
         }
     }
@@ -622,7 +681,7 @@ impl fmt::Display for Machines {
             f,
             "{}/{}:{}",
             self.role.name(),
-            self.side.letter(),
+            self.side.name(),
             self.state().name()
         )?;
         if self.transport == Transport::Failed {
@@ -752,7 +811,7 @@ impl Machines {
     /// and state, or the row it has breaks a rule of the machines.  The
     /// machines are left as they were.
     pub fn event(&mut self, ev: Event) -> Result<Edge, Refused> {
-        self.apply(ev, None)
+        self.apply(ev, None, None)
     }
 
     /// Takes an event that brings a role the site chooses: an adoption,
@@ -767,7 +826,44 @@ impl Machines {
         if role == Role::None {
             return Err(Refused::NoRow);
         }
-        self.apply(ev, Some(role))
+        self.apply(ev, Some(role), None)
+    }
+
+    /// Takes an event on a connection that is a stream of `parent`, a
+    /// multiplexed connection: a row that takes the parent's role or side
+    /// (C's `"P"`) takes them from it.  C's `lws_wsi_event()` on a wsi
+    /// with a mux parent.
+    ///
+    /// ```
+    /// use npro_core::state::{Event, Machines, Role, Side, State};
+    ///
+    /// // an h2 server connection, established
+    /// let mut conn = Machines::new();
+    /// conn.event(Event::ServerSide)?;
+    /// conn.event(Event::H2Selected)?;
+    /// conn.event(Event::H2PrefaceRx)?;
+    /// conn.event(Event::H2SettingsAcked)?;
+    /// assert_eq!((conn.role(), conn.state()), (Role::H2, State::Established));
+    ///
+    /// // a stream born under it takes its role and side, and the peer
+    /// // opens it
+    /// let mut stream = Machines::new();
+    /// stream.event(Event::ServerSide)?;
+    /// let e = stream.event_under(Event::MuxInserted, conn)?;
+    /// assert_eq!(
+    ///     e.to_string(),
+    ///     "LRS (none)/S:UNCONNECTED -> h2/S:UNCONNECTED role_transition ev=MUX_INSERTED"
+    /// );
+    /// stream.event(Event::StreamOpened)?;
+    /// assert_eq!((stream.side(), stream.state()), (Side::Server, State::Headers));
+    /// # Ok::<(), npro_core::state::Refused>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Machines::event`].
+    pub fn event_under(&mut self, ev: Event, parent: Self) -> Result<Edge, Refused> {
+        self.apply(ev, None, Some(parent))
     }
 
     /// Marks the socket usable or not, and gives the edge.
@@ -782,7 +878,12 @@ impl Machines {
         }
     }
 
-    fn apply(&mut self, ev: Event, site_role: Option<Role>) -> Result<Edge, Refused> {
+    fn apply(
+        &mut self,
+        ev: Event,
+        site_role: Option<Role>,
+        parent: Option<Self>,
+    ) -> Result<Edge, Refused> {
         let to =
             table::row(self.role, self.side, self.state(), ev, site_role).ok_or(Refused::NoRow)?;
         let mut next = *self;
@@ -809,10 +910,13 @@ impl Machines {
                 let role = match role {
                     RoleTo::Keep => self.role,
                     RoleTo::Site => site_role.unwrap_or(self.role),
+                    // as C, a stream with no parent keeps its own
+                    RoleTo::Parent => parent.map_or(self.role, |p| p.role),
                     RoleTo::Named(r) => r,
                 };
                 let side = match side {
                     SideTo::Keep => self.side,
+                    SideTo::Parent => parent.map_or(self.side, |p| p.side),
                     SideTo::Set(s) => s,
                 };
                 next.role_transition(role, side, state);

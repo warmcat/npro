@@ -5,8 +5,9 @@
 /// Code driving a connection does not choose the state it goes to; it says
 /// what happened, and the event table ([`Machines::event`]) says where that
 /// leads by role, side and state.  These are the events of the roles npro
-/// has: h1 client and server, ws, and raw sockets.  Those of h2, h3, quic,
-/// mqtt and webtransport arrive with their roles.
+/// has: h1 client and server, ws, raw sockets, and the h2 server with its
+/// streams.  Those of the h2 client, h3, quic, mqtt and webtransport arrive
+/// with their roles.
 ///
 /// [`Machines::event`]: super::Machines::event
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,11 +114,25 @@ pub enum Event {
     SocketGone,
     /// The user was told the connection closed.
     UserTold,
+    /// The connection is to be h2: tls' ALPN chose it, the peer knows it
+    /// beforehand, or the h1 request asked for the h2c upgrade.
+    H2Selected,
+    /// An h2 server read the peer's whole preface.
+    H2PrefaceRx,
+    /// An h2 server's SETTINGS ACK went: the connection is established.
+    H2SettingsAcked,
+    /// A new connection is a stream of a multiplexed one: it takes its
+    /// parent's role and side.
+    MuxInserted,
+    /// The peer opened the stream.
+    StreamOpened,
+    /// The action a stream's request deferred is run.
+    ActionDeferredRun,
 }
 
 impl Event {
     /// Every event.
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 56] = [
         Self::TransportUp,
         Self::ReqHdrsComplete,
         Self::ReqPlainHttp,
@@ -168,6 +183,12 @@ impl Event {
         Self::CloseStaged,
         Self::SocketGone,
         Self::UserTold,
+        Self::H2Selected,
+        Self::H2PrefaceRx,
+        Self::H2SettingsAcked,
+        Self::MuxInserted,
+        Self::StreamOpened,
+        Self::ActionDeferredRun,
     ];
 
     /// The event's name, as C's trace writes it after `ev=`.
@@ -230,6 +251,12 @@ impl Event {
             Self::CloseStaged => "CLOSE_STAGED",
             Self::SocketGone => "SOCKET_GONE",
             Self::UserTold => "USER_TOLD",
+            Self::H2Selected => "H2_SELECTED",
+            Self::H2PrefaceRx => "H2_PREFACE_RX",
+            Self::H2SettingsAcked => "H2_SETTINGS_ACKED",
+            Self::MuxInserted => "MUX_INSERTED",
+            Self::StreamOpened => "STREAM_OPENED",
+            Self::ActionDeferredRun => "ACTION_DEFERRED_RUN",
         }
     }
 }

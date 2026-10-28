@@ -1,15 +1,18 @@
 //! The event table: what an event does, by role, side and state.
 //!
-//! This is the stage-1 part of `lws_wsi_event_edges[]` in C's
-//! `lib/sansio/wsi-state.c`: the rows whose role and target are roles npro
-//! has.  The rows are in C's order, grouped by event, and the first that
-//! matches wins, as in C.  A row matching on `_` for a role or side is C's
-//! `"*"`, and on `_` for the state is C's `ANY`.
+//! This is the part of `lws_wsi_event_edges[]` in C's
+//! `lib/sansio/wsi-state.c` whose roles and targets are roles npro has:
+//! h1, ws, raw, and the h2 server's.  The rows are in C's order, grouped
+//! by event, and the first that matches wins, as in C.  A row matching on
+//! `_` for a role or side is C's `"*"`, and on `_` for the state is C's
+//! `ANY`.  A side is matched whole, as C matches its name: a row for
+//! `Server` is not one for `ServerEncap`.
 //!
 //! The site's role, when it gives one, is C's `ops` argument: a row that
 //! takes it (C's `"?"`) matches only when one is given, and one that names
 //! a role matches only when none is given or the site's is that role.  Every
-//! other row matches only when none is given.
+//! other row matches only when none is given, a row taking the mux
+//! parent's role or side (C's `"P"`) among them.
 
 use super::{Close, Event, Live, Role, Side, State, Transport};
 
@@ -37,6 +40,8 @@ pub(super) enum RoleTo {
     Keep,
     /// The one the site gave: C's `"?"`.
     Site,
+    /// The mux parent's: C's `"P"`.
+    Parent,
     /// This one.
     Named(Role),
 }
@@ -46,6 +51,8 @@ pub(super) enum RoleTo {
 pub(super) enum SideTo {
     /// As it was.
     Keep,
+    /// The mux parent's: C's `"P"`.
+    Parent,
     /// This one.
     Set(Side),
 }
@@ -225,6 +232,8 @@ pub(super) const fn row(
         // not complete
         Event::ReqHdrsComplete => match (role, side, from, site_role) {
             (Role::H1, Server, St::Headers | St::Established, None) => live(Live::H1Upgrade),
+            // a mux stream's action waits for the connection's next turn
+            (Role::H2, Server, St::Headers, None) => live(Live::DeferringAction),
             _ => None,
         },
         Event::ReqPlainHttp => match (role, side, from, site_role) {
@@ -235,18 +244,29 @@ pub(super) const fn row(
         // acting on the request
         Event::ActionBegin => match (role, side, from, site_role) {
             (Role::H1, Server, St::Established, None) => live(Live::DoingTransaction),
+            // from HEADERS, an h2c upgrade's stream 1
+            (Role::H2, Server, St::Headers | St::Established, None) => live(Live::DoingTransaction),
             _ => None,
         },
 
         // the request body
         Event::BodyBegin => match (role, side, from, site_role) {
             (Role::H1, Server, St::DoingTransaction, None) => live(Live::Body),
+            // DATA on a stream whose body completed with its request
+            // headers kept, a proxy leg's; and the same as h1's
+            (Role::H2, _, St::Established, None) => live(Live::Body),
+            (Role::H2, Server, St::DoingTransaction, None) => live(Live::Body),
             _ => None,
         },
         // an h1 body is complete before its answer is: the next request,
         // pipelined behind it, waits for the transaction
         Event::BodyComplete => match (role, side, from, site_role) {
             (Role::H1, Server, St::Body, None) => live(Live::DoingTransaction),
+            // an h2 stream's body ends with the peer's END_STREAM, with
+            // nothing pipelined behind it; one answered with a file
+            // before its body ended stays on the file
+            (Role::H2, Server, St::Body, None) => live(Live::Established),
+            (Role::H2, Server, St::IssuingFile, None) => live(Live::IssuingFile),
             _ => None,
         },
         // the user completed the transaction before reading the body, or
@@ -260,6 +280,17 @@ pub(super) const fn row(
                 | St::Established
                 | St::DoingTransaction
                 | St::H1Upgrade
+                | St::TxnCompleting,
+                None,
+            ) => live(Live::DiscardBody),
+            (
+                Role::H2,
+                Server,
+                St::Established
+                | St::DoingTransaction
+                | St::Body
+                | St::IssuingFile
+                | St::AwaitingFileRead
                 | St::TxnCompleting,
                 None,
             ) => live(Live::DiscardBody),
@@ -283,6 +314,22 @@ pub(super) const fn row(
                 | St::TxnCompleting,
                 None,
             ) => live(Live::TxnCompleting),
+            // from HEADERS, an h2c upgrade's stream 1 answered before its
+            // action; from TXN_COMPLETING, only an app completing twice;
+            // from AWAITING_FILE_READ, a file answer given up on
+            (
+                Role::H2,
+                Server,
+                St::Headers
+                | St::Established
+                | St::DoingTransaction
+                | St::Body
+                | St::DiscardBody
+                | St::IssuingFile
+                | St::TxnCompleting
+                | St::AwaitingFileRead,
+                None,
+            ) => live(Live::TxnCompleting),
             _ => None,
         },
         // and the connection is reused for the next request
@@ -298,6 +345,8 @@ pub(super) const fn row(
                 live(Live::IssuingFile)
             }
             (Role::H1, Server, St::H1Upgrade, None) => live(Live::IssuingFile),
+            // an h2c upgrade's stream 1, served from its head
+            (Role::H2, Server, St::Headers, None) => live(Live::IssuingFile),
             _ => None,
         },
         Event::FileReadQueued => match (side, from, site_role) {
@@ -371,6 +420,13 @@ pub(super) const fn row(
                 SideTo::Keep,
                 RoleState::Live(Live::Established),
             ),
+            // an h2 stream carrying ws (RFC 8441): ws on the encapsulated
+            // side
+            (Role::H2, Server, St::Established, None | Some(Role::Ws)) => change(
+                RoleTo::Named(Role::Ws),
+                SideTo::Set(Side::ServerEncap),
+                RoleState::Live(Live::Established),
+            ),
             _ => None,
         },
 
@@ -398,6 +454,48 @@ pub(super) const fn row(
                 SideTo::Keep,
                 RoleState::Live(Live::Established),
             ),
+            _ => None,
+        },
+
+        // ---- h2: the connection, and its streams ----
+
+        // the connection is to be h2: by ALPN once tls is up, before the
+        // h1 server took anything; by the h1 request's h2c upgrade; or by
+        // prior knowledge from a connection's birth
+        Event::H2Selected => match (role, side, from, site_role) {
+            (Role::H1, Server, St::Headers | St::H1Upgrade, None)
+            | (Role::None, Server, St::Unconnected, None) => change(
+                RoleTo::Named(Role::H2),
+                SideTo::Keep,
+                RoleState::Live(Live::H2AwaitPreface),
+            ),
+            _ => None,
+        },
+        Event::H2PrefaceRx => match (role, side, from, site_role) {
+            (Role::H2, Server, St::H2AwaitPreface, None) => live(Live::H2AwaitSettings),
+            _ => None,
+        },
+        Event::H2SettingsAcked => match (role, side, from, site_role) {
+            (Role::H2, Server, St::H2AwaitSettings, None) => live(Live::Established),
+            _ => None,
+        },
+        // a stream born under a mux connection takes its parent's role
+        // and side
+        Event::MuxInserted => match (role, from, site_role) {
+            (Role::None, St::Unconnected, None) => change(
+                RoleTo::Parent,
+                SideTo::Parent,
+                RoleState::Live(Live::Unconnected),
+            ),
+            _ => None,
+        },
+        // the peer opened the stream: its request's headers are next
+        Event::StreamOpened => match (role, side, from, site_role) {
+            (Role::H2, Server, St::Unconnected, None) => live(Live::Headers),
+            _ => None,
+        },
+        Event::ActionDeferredRun => match (role, side, from, site_role) {
+            (Role::H2, Server, St::DeferringAction, None) => live(Live::Established),
             _ => None,
         },
 

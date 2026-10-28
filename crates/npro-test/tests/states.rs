@@ -40,7 +40,11 @@ mod states {
     }
 
     /// The roles npro has, as C names them.
-    const ROLES: [&str; 4] = ["(none)", "h1", "ws", "raw-skt"];
+    const ROLES: [&str; 5] = ["(none)", "h1", "ws", "raw-skt", "h2"];
+
+    /// The sides, as C names them: unset, client, server, and each
+    /// encapsulated in h2.
+    const SIDES: [&str; 5] = ["-", "C", "S", "Ce", "Se"];
 
     // ---- C's names for the machines' phases, from private-lib-sansio.h ----
 
@@ -113,7 +117,7 @@ mod states {
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct Word {
         role: &'static str,
-        side: char,
+        side: &'static str,
         transport: &'static str,
         carrier: &'static str,
         live: &'static str,
@@ -181,7 +185,7 @@ mod states {
         }
 
         /// `lws_wsi_role_transition_ev()`.
-        fn role_transition(&mut self, role: &'static str, side: char, lrs: &'static str) {
+        fn role_transition(&mut self, role: &'static str, side: &'static str, lrs: &'static str) {
             let old = self.clone();
             let (lts, lcr) = (lts_of(lrs), lcr_of(lrs));
 
@@ -216,9 +220,9 @@ mod states {
                     r,
                     "WAITING_TO_SEND_CLOSE" | "RETURNED_CLOSE" | "AWAITING_CLOSE_ACK" | "SHUTDOWN"
                 )
-                || self.transport == "RESTARTING" && self.side != 'C'
+                || self.transport == "RESTARTING" && !self.side.starts_with('C')
                 || r == "RETURNED_CLOSE" && self.role != "ws"
-                || r == "SHUTDOWN" && (self.side == 'C' || self.role == "raw-skt"))
+                || r == "SHUTDOWN" && (self.side.starts_with('C') || self.role == "raw-skt"))
         }
     }
 
@@ -356,13 +360,13 @@ mod states {
         ops: Option<&'static str>,
     ) -> Option<&'a Row> {
         let from = w.reported();
-        let w_side = w.side.to_string();
 
+        // the side is matched whole, as C matches its name: "S" is not "Se"
         rows.iter().find(|r| {
             r.ev == ev
                 && r.from.as_deref().is_none_or(|f| f == from)
                 && (r.role == "*" || r.role == w.role)
-                && (r.side == "*" || r.side == w_side)
+                && (r.side == "*" || r.side == w.side)
                 && match (r.to_role.as_deref(), ops) {
                     (Some("?"), o) => o.is_some(),
                     (_, None) => true,
@@ -372,8 +376,15 @@ mod states {
         })
     }
 
-    /// `lws_wsi_event_x()`, with `LWS_WITH_STATE_CHECK`'s check of the result.
-    fn c_event(rows: &[Row], w: &Word, ev: &str, ops: Option<&'static str>) -> COutcome {
+    /// `lws_wsi_event_x()`, with `LWS_WITH_STATE_CHECK`'s check of the result:
+    /// `parent` is the mux parent, for a row that takes its role or side.
+    fn c_event(
+        rows: &[Row],
+        w: &Word,
+        ev: &str,
+        ops: Option<&'static str>,
+        parent: Option<&Word>,
+    ) -> COutcome {
         let Some(r) = c_row(rows, w, ev, ops) else {
             return COutcome::Refused;
         };
@@ -403,15 +414,16 @@ mod states {
                 let role = match role {
                     None => w.role,
                     Some("?") => ops.unwrap(),
+                    // a stream with no parent keeps its own, as in C
+                    Some("P") => parent.map_or(w.role, |p| p.role),
                     // a row to a role npro lacks fails here
                     Some(to_role) => named(&ROLES, to_role),
                 };
                 let side = match side {
                     None => w.side,
-                    Some(s) => {
-                        assert!(matches!(s, "C" | "S"), "row to side {s}");
-                        s.chars().next().unwrap()
-                    }
+                    Some("P") => parent.map_or(w.side, |p| p.side),
+                    // a row to a side the walk never reaches fails here
+                    Some(s) => named(&SIDES, s),
                 };
                 to.role_transition(role, side, lrs);
                 "role_transition"
@@ -440,7 +452,7 @@ mod states {
     fn word(m: Machines) -> Word {
         Word {
             role: m.role().name(),
-            side: m.side().letter(),
+            side: m.side().name(),
             transport: match m.transport() {
                 Transport::None => "NONE",
                 Transport::WaitingDns => "WAITING_DNS",
@@ -463,6 +475,8 @@ mod states {
                 Carrier::WaitingServerReply => "WAITING_SERVER_REPLY",
                 Carrier::H2WaitingToSendHeaders => "H2_WAITING_TO_SEND_HEADERS",
                 Carrier::H1Upgrade => "H1_UPGRADE",
+                Carrier::H2AwaitPreface => "H2_AWAIT_PREFACE",
+                Carrier::H2AwaitSettings => "H2_AWAIT_SETTINGS",
                 Carrier::Established => "ESTABLISHED",
             },
             live: match m.live() {
@@ -472,6 +486,9 @@ mod states {
                 Live::WaitingServerReply => "WAITING_SERVER_REPLY",
                 Live::H2WaitingToSendHeaders => "H2_WAITING_TO_SEND_HEADERS",
                 Live::H1Upgrade => "H1_UPGRADE",
+                Live::H2AwaitPreface => "H2_AWAIT_PREFACE",
+                Live::H2AwaitSettings => "H2_AWAIT_SETTINGS",
+                Live::DeferringAction => "DEFERRING_ACTION",
                 Live::IssueHttpBody => "ISSUE_HTTP_BODY",
                 Live::Headers => "HEADERS",
                 Live::Established => "ESTABLISHED",
@@ -501,8 +518,61 @@ mod states {
     }
 
     /// The roles a site can give with an event: none, or one of npro's.
+    /// Not h2, which no site gives: a connection becomes h2 by
+    /// `H2_SELECTED`, a stream by its parent.
     fn sites() -> [Option<Role>; 4] {
         [None, Some(Role::H1), Some(Role::Ws), Some(Role::RawSkt)]
+    }
+
+    /// An h2 server connection, established: the parent a stream is born
+    /// under.  The h2 client's streams arrive with phase 2c.
+    fn h2_server() -> Machines {
+        let mut m = Machines::new();
+        m.event(Event::ServerSide).unwrap();
+        m.event(Event::H2Selected).unwrap();
+        m.event(Event::H2PrefaceRx).unwrap();
+        m.event(Event::H2SettingsAcked).unwrap();
+        m
+    }
+
+    /// How an event reaches a connection: from a site, with or without a
+    /// role, or on a stream under a mux parent.
+    #[derive(Clone, Copy, Debug)]
+    enum Via {
+        Site(Option<Role>),
+        Under(Machines),
+    }
+
+    /// Every way an event can reach a connection.
+    fn ways() -> Vec<Via> {
+        let mut v: Vec<Via> = sites().into_iter().map(Via::Site).collect();
+        v.push(Via::Under(h2_server()));
+        v
+    }
+
+    /// The event on npro's machines, `via` that way.
+    fn ours(m: &mut Machines, ev: Event, via: Via) -> Result<Edge, npro_core::state::Refused> {
+        match via {
+            Via::Site(None) => m.event(ev),
+            Via::Site(Some(role)) => m.event_as(ev, role),
+            Via::Under(parent) => m.event_under(ev, parent),
+        }
+    }
+
+    /// C's `ops` argument that way.
+    fn ops_of(via: Via) -> Option<&'static str> {
+        match via {
+            Via::Site(site) => site.map(Role::name),
+            Via::Under(_) => None,
+        }
+    }
+
+    /// The mux parent that way.
+    fn parent_of(via: Via) -> Option<Word> {
+        match via {
+            Via::Site(_) => None,
+            Via::Under(parent) => Some(word(parent)),
+        }
     }
 
     /// Every state npro's machines reach from a birth, and the trace line of
@@ -521,13 +591,9 @@ mod states {
             order.push(m);
             let mut edges: Vec<Edge> = Vec::new();
             for ev in Event::ALL {
-                for site in sites() {
+                for via in ways() {
                     let mut n = m;
-                    let r = match site {
-                        None => n.event(ev),
-                        Some(role) => n.event_as(ev, role),
-                    };
-                    if let Ok(e) = r {
+                    if let Ok(e) = ours(&mut n, ev, via) {
                         edges.push(e);
                     }
                 }
@@ -564,21 +630,19 @@ mod states {
         for m in &states {
             let w = word(*m);
             for ev in Event::ALL {
-                for site in sites() {
+                for via in ways() {
                     let mut n = *m;
-                    let ours = match site {
-                        None => n.event(ev),
-                        Some(role) => n.event_as(ev, role),
-                    };
-                    let theirs = c_event(&rows, &w, ev.name(), site.map(Role::name));
+                    let mine = ours(&mut n, ev, via);
+                    let parent = parent_of(via);
+                    let theirs = c_event(&rows, &w, ev.name(), ops_of(via), parent.as_ref());
                     // C's row, by its line in wsi-state.c, if one matches
-                    let row = c_row(&rows, &w, ev.name(), site.map(Role::name)).map_or_else(
+                    let row = c_row(&rows, &w, ev.name(), ops_of(via)).map_or_else(
                         || "no row".to_owned(),
                         |r| format!("wsi-state.c:{}", r.line),
                     );
-                    let what = format!("{} ev={} site={site:?} ({row})", w.fmt(), ev.name());
+                    let what = format!("{} ev={} via={via:?} ({row})", w.fmt(), ev.name());
 
-                    match (ours, theirs) {
+                    match (mine, theirs) {
                         (Err(_), COutcome::Refused) => {}
                         (Ok(e), COutcome::Edge(to, how)) => {
                             assert_eq!(word(e.to), to, "{what}");
@@ -592,6 +656,10 @@ mod states {
                             assert_eq!(n, e.to, "{what}");
                         }
                         (Ok(e), COutcome::Refused) => panic!("{what}: npro takes {e}, C refuses"),
+                        // the h2 client's rows arrive with phase 2c: an
+                        // edge of C's onto it is not yet npro's to take
+                        (Err(_), COutcome::Edge(to, _))
+                            if to.role == "h2" && to.side.starts_with('C') => {}
                         (Err(r), COutcome::Edge(to, _)) => {
                             panic!("{what}: npro refuses ({r}), C goes to {}", to.fmt())
                         }
@@ -610,10 +678,14 @@ mod states {
         let (_, ours) = reachable();
         let text = fs::read_to_string(states_dir().join("edges.txt")).unwrap();
 
+        // the h2 client's, and the ws it carries on the encapsulated
+        // client side, arrive with phase 2c
         let ours_role = |s: &str| {
             let (role, rest) = s.split_once('/').unwrap();
             let side = rest.split(':').next().unwrap();
-            ROLES.contains(&role) && matches!(side, "-" | "C" | "S")
+            ROLES.contains(&role)
+                && matches!(side, "-" | "C" | "S" | "Se")
+                && !(role == "h2" && side == "C")
         };
 
         let mut checked = 0usize;
@@ -702,11 +774,12 @@ mod states {
         for m in &states {
             let w = word(*m);
             for ev in Event::ALL {
-                for site in sites() {
-                    let ops = site.map(Role::name);
+                for via in ways() {
+                    let ops = ops_of(via);
+                    let parent = parent_of(via);
                     if let (Some(r), COutcome::Edge(..)) = (
                         c_row(&rows, &w, ev.name(), ops),
-                        c_event(&rows, &w, ev.name(), ops),
+                        c_event(&rows, &w, ev.name(), ops, parent.as_ref()),
                     ) {
                         ours.insert((
                             r.line,
@@ -755,7 +828,7 @@ mod states {
     #[test]
     fn every_side_and_role_named() {
         // the trace's names for what npro calls them
-        assert_eq!(Side::ALL.map(Side::letter), ['-', 'C', 'S']);
+        assert_eq!(Side::ALL.map(Side::name), SIDES);
         assert_eq!(Role::ALL.map(Role::name), ROLES);
     }
 }
