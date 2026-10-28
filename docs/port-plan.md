@@ -1,6 +1,7 @@
 # npro: plan for the sansIO port
 
-Status: agreed, 2026-10-03.  Phases 0 to 1d are done.  npro is the Rust port of
+Status: agreed, 2026-10-03.  Phases 0 to 1g are done; phase 2, the h2
+server, is proposed (2026-10-28).  npro is the Rust port of
 libwebsockets' sansIO half (https://npro.rs).
 
 This plan puts into practice the C tree's porting guide
@@ -965,12 +966,383 @@ Still not in the protocol crates: the staged shutdown's
 the driver's.  (An h1 client's kept-warm `IDLING` came with Secure
 Streams' needs, 2026-10-12.)
 
+### Phase 2: the h2 server
+
+Proposed 2026-10-28, for Andy to agree, phase by phase.  The client is
+not in it: C has no h2 client transcript, and the port guide's rule
+stands, a role is ported once there are transcripts to replay against it.
+What C has for the server, as of C main-dev 648f841f:
+
+- **Six transcripts**, all server side: `h2-oversized-headers` (prior
+  knowledge, hpack's dynamic table past a full ah, 431, the connection
+  kept), `h2c-upgrade` and `h2c-upgrade-with-body` (the h1 upgrade to
+  h2c, and its refusal for a request with a body), and three ws over h2
+  (RFC 8441: `h2-ws-peer-close`, `-skint`, `-close-crossed`).  Their
+  app is C's `sansio-uri` http and the `echo` ws protocol, which
+  `npro-test` already has.
+- **`fuzz-h2`**: ten seeds, one of them `regress-artifact-1`, which
+  under today's C prelude no longer reaches hpack (it was recorded with
+  an 8-byte SETTINGS header); its case, an incremental insert into a
+  table resized to 3, under 8, is written as a test of its own.
+- **RFC 7541 Appendix C**: the sixteen hpack vectors, C.2 to C.6.  C has
+  no test using them; the port does.
+- **h2spec**, once the server is over sockets; `curl --http2-prior-knowledge`
+  and `--http2` for h2c are a client oracle with nothing to install.
+
+What C does not have is an h2 client transcript, so 2c waits.
+
+The C sources, 11.2k lines: `lib/sansio/h2/http2.c` (frames, streams,
+flow control), `hpack.c`, `minihuf.c` and `huftable.h`, `ops-h2.c` (the
+role ops, the fairness walk, settings), `private-lib-roles-h2.h`.  The
+notes below are from reading them at C 1b5bb484e (hpack at f3a0359fd):
+the numbers are C's and each is pinned by a transcript, a fuzz seed, an
+RFC vector or a unit test in the port.
+
+#### The mux: decisions for Andy
+
+These are the port's calls, each with a recommendation and the reason.
+The sans-IO rules hold throughout: no alloc in the protocol crate, time
+as a value, tx a pull, nothing parked on the heap.
+
+1. **Where a stream lives (recommended: inside the connection, a bound
+   of 8 held).**  C has a network wsi and a child wsi per stream, each
+   with an ah from the pool; the port cannot point children at a parent
+   without `Rc`, so the connection owns its streams: `npro_h2::server::
+   Server<S>` holds a fixed array of `MAX_HELD = 8` stream slots, each
+   `Option<Stream<S>>`.  Why 8: C's per-connection ah cap is 8 streams
+   holding header storage at once (`max_http_header_pool_per_mux`,
+   G-028), enforced with RST_STREAM REFUSED_STREAM, not counted against
+   the reset budget, while the advertised `MAX_CONCURRENT_STREAMS` stays
+   24 and a peer going past *that* is GOAWAY PROTOCOL_ERROR ("Another
+   stream not allowed").  The port keeps both tiers exactly: 24 is config
+   (`Config::max_concurrent_streams`, so the 36-byte SETTINGS replays), 8
+   is the type.  A stream whose RST is queued needs no slot: the pps
+   entry carries its sid, and a ring of 8 recently closed sids (C's
+   `LWS_H2_RECENT_CLOSED`) is what late HEADERS for them are matched
+   against.
+   *Alternative*: `Server<S, P>` with `P` a caller-owned container of
+   stream slots (`[Stream<S>; N]` or `Vec`), as `Buffers<B>` is.  It
+   puts the bound in the caller's hands but adds a type parameter to
+   `Conn`, `Driver`, `Ss`, `Slot` and npro-cli's `Streams` alias, for a
+   bound C itself fixes at 8 in production.  Not recommended now; it can
+   come later without changing behaviour.
+2. **Whose storage a stream's headers are in (recommended: lent by the
+   host, per stream).**  C attaches an ah to the stream at its HEADERS
+   and detaches it after dispatch.  The port: when a HEADERS frame opens
+   a new sid, `rx` takes the frame header and stops, giving `Event::
+   StreamOpened(sid)`; the host adopts it with a `npro_h1::Storage<S>`
+   (table and own-bytes buffer, as the h1 server has) or refuses it, and
+   the block is decoded either way, into the table or into nothing, so
+   the connection's dynamic table stays in step (C's `hpack_sink`).  A
+   refused stream is RST REFUSED_STREAM.  When a stream closes its
+   storage comes back through `take_closed() -> Option<(StreamId,
+   Storage<S>)>`, since `Event` is `Copy`; the host polls it as it polls
+   `take_settled()` on the h1 server.  In npro-ss each h2 stream is an
+   accepted stream in a slot of its own, as ss-design.md says, whose
+   `Link` becomes `Child { parent, sid }` and whose `ConnStorage.h1` is
+   what is lent.  Known cost: that slot's `bufs` and `net` sit idle
+   while lent; a lighter child storage is a later refinement.
+   *Alternative*: tables owned by the stream slots, 8 × `Storage<S>`
+   allocated with the connection.  Simpler, but 8 × 4 KiB per h2
+   connection whether used or not, and it duplicates what the SS slots
+   already carry.
+3. **The hpack dynamic table is the connection's**, in one caller-owned
+   byte buffer, its entries' records and their name and value text laid
+   down in it as the ah lays down fragments, so a device sizes it once.
+   Its declared size is what the connection advertises as
+   `HEADER_TABLE_SIZE`: 65536 in npro-cli, as C's stock settings have
+   it (the transcripts pin it), 4096 or less on a device, which then
+   sends different SETTINGS bytes and does not replay.  Accounting is
+   exact RFC 7541 4.1, 32 bytes plus name plus value per entry; C keeps
+   a deliberate superset (no overhead, 1024 slack, size/8 slots, 7de4016d1)
+   so that it never evicts what the peer holds, and exact accounting
+   gives the same guarantee with index-for-index agreement.  Entries
+   keep name and value text always, so a block decoded into nothing
+   still leaves usable entries (C 37996c74b), and the transcript's sid 3
+   serves with both `:authority` and `accept` from the table.
+4. **No deferred action, no body stash.**  C defers the request's action
+   to POLLOUT (`DEFERRING_ACTION`) and stashes up to 262144 bytes of
+   body meanwhile; the port guide's "do not copy" list names mux parked
+   rx.  The port gives `Request` at END_HEADERS and each `Body` piece as
+   its DATA arrives, borrowed from the input, as the h1 server does.
+   What the app does not take is held in the driver's rx buffer and
+   holds the connection's read, as for h1 (see the open question on
+   `Flow::Held` below).
+5. **Who pulls what.**  The driver pulls one `TxSource` per offer, and
+   for a mux the host names the stream it is for (`Driver::
+   request_write_for(sid)`): `Server::tx` writes the pps queue (our
+   SETTINGS and ACKs, PONG, WINDOW_UPDATEs, RST_STREAM, GOAWAY, oldest
+   first), then every stream's own composed frames (its HEADERS block, a
+   status page's DATA, a ws control frame), then pulls the named
+   stream's payload into DATA frames bounded by `min(stream credit,
+   connection credit)`, the peer's `MAX_FRAME_SIZE` and the room.
+   Fairness among streams that asked is the host's: npro-ss's
+   `poll_event` walks its slots in order, giving each its `Tx` in turn,
+   which is C's walk (new at the head, serviced to the tail, bounded by
+   the count at the start) in a different place.  Two gates:
+   - no stream frame goes before our ACK of the peer's SETTINGS has
+     been written (C's `H2_SETTINGS_ACKED`, the "third step"): every
+     transcript shows SETTINGS, ACK, then the streams', and the h2c
+     stream 1's answer follows the ACK;
+   - every DATA frame is within credit.  C does not hold back a plain
+     server write and lets `tx_cr` go negative (http2.c:1043-1048, a
+     brace missing); only files and ws are gated.  The port gates all
+     of it, which is the RFC, and the `-skint` transcript's parked close
+     answer falls out of holding a stream's own bytes until credit comes.
+6. **The shared http transaction (the twins trap).**  C's h2 stream runs
+   the same `lws_http_action` as h1; the port's `npro_h1::server::Server`
+   has the transaction (the request checks, `Response`, status pages,
+   HEAD, content-length accounting, the response watchdog) with h1's
+   framing inside it.  A second transaction in npro-h2 is G-036..G-044
+   waiting to happen.  So 2b begins by lifting what both roles need out
+   of `server.rs` into a module of npro-h1 that is framing-free (the
+   checks on a parsed head, `Response` and its header checks, the status
+   page's text and length, the transaction's body and reply states and
+   deadlines), used by `Server<S>` through its h1 composer and by the h2
+   stream through hpack.  npro-h2 depends on npro-h1, as npro-ws does.
+   Moving that module and `table`, `head`, `token`, `uri` into the
+   reserved `npro-http` crate is a later mechanical move behind
+   re-exports, not part of this phase.
+
+**Open, for Andy**: `Flow::Held` on a child stream.  Today `Held` stops
+`poll_rx` on the connection, which is TCP back-pressure for h1.  On a mux
+it would hold every stream on the connection.  The stream's own
+back-pressure in h2 is its window, but the transcripts pin C's grant:
+WINDOW_UPDATE(sid, 262144) and (0, 262144) queued at the HEADERS of a new
+stream, and `n + 65536` on both when a stream's estimate falls to that.
+Proposed for 2b: `Held` on a child stops replenishing that stream's
+window and holds the connection's read only while a held stream's DATA
+is in hand; granting the window as the application pulls is the later
+fix, and would need a transcript.
+
+#### Where the port follows C against the RFC, deliberately
+
+So that they are choices and not inheritance.  h2spec accepts a
+connection error where the RFC asks for a stream error in most cases;
+each is a unit test in the port, and a C transcript when one exists:
+
+- GOAWAY, not RST_STREAM, for: a frame the stream's state does not take
+  ("invalid rx for state"; STREAM_CLOSED when the stream is closed or
+  half-closed remote, else PROTOCOL_ERROR), DATA on a half-closed or
+  closed stream, a stream past `MAX_CONCURRENT_STREAMS`, a PRIORITY
+  not 5 bytes long, a zero WINDOW_UPDATE on a stream, DATA past the
+  request's Content-Length, and the pseudo-header checks (empty
+  `:path`, `:method` or `:scheme`, any `:status`, a `Connection`,
+  `Transfer-Encoding`, a TE other than `trailers`).
+- RST_STREAM for: Host disagreeing with `:authority` (PROTOCOL_ERROR),
+  Content-Length still owed at END_STREAM (PROTOCOL_ERROR), trailers
+  over the list size (ENHANCE_YOUR_CALM), a stream WINDOW_UPDATE past
+  2^31-1 (FLOW_CONTROL_ERROR), a refused stream (REFUSED_STREAM), and
+  the close path's NO_ERROR ("answered before the request ended"),
+  CANCEL ("answer abandoned") and, for ws, REFUSED_STREAM when the
+  upgrade was refused.
+- **The GOAWAY latch**: only the first verdict's code and reason go;
+  after it every frame is consumed and ignored, no stream is dispatched,
+  and the connection closes politely once the GOAWAY's bytes have gone
+  (`Close::Shutdown`, waiting for the peer's FIN so an RST from unread
+  rx cannot destroy it).  The port keeps that, and the verdict stops
+  the decoder at once (agent-context: a fatal verdict must stop parsing;
+  C's c806afc76).
+- **Closed with no GOAWAY**: a preface mismatch, RST_STREAM on sid 0, a
+  peer's GOAWAY (closed at once, nothing drained), a bad Content-Length
+  value.  C's deferred-body overflow is not among them: there is no
+  stash to overflow.
+- **No GOAWAY on an idle or graceful close**, ever: the keep-alive idle
+  timeout just closes.
+- The first frame need not be SETTINGS; frames are taken in
+  `H2_AWAIT_SETTINGS`.  The peer's `MAX_CONCURRENT_STREAMS` is stored
+  and not enforced on tx (the server pushes nothing and opens no
+  stream).  Priority is parsed and dropped, but a dependency on its
+  own sid is PROTOCOL_ERROR.  PUSH_PROMISE from a client is
+  PROTOCOL_ERROR.  Trailers are decoded and never delivered, and never
+  sent.
+- The header list limit counts the block's encoded bytes against
+  `MAX_HEADER_LIST_SIZE` (65536), not the RFC's decoded size plus 32 per
+  field; over it a request is 431, trailers RST ENHANCE_YOUR_CALM.
+- The SETTINGS ACK is queued at the frame header, before the payload is
+  checked, so a bad entry's GOAWAY follows the ACK.
+- hpack (C's, kept): a table size update larger than advertised is
+  clamped, except 65537 against 65536, which is COMPRESSION_ERROR (an
+  h2spec case); size 0 clears the table and keeps its capacity; a size
+  update only has to not be the block's last field line, not its first.
+  An integer takes at most four continuation bytes (COMPRESSION_ERROR
+  past 28 bits of extension).  Names are checked byte by byte (no
+  controls, no DEL, no uppercase, `:` only first) and a pseudo-header
+  after a regular field, a duplicate request pseudo-header, an unknown
+  pseudo-header, a zero-length name and CR, LF or NUL in a value are
+  PROTOCOL_ERROR.
+
+Where the port departs from C, each in its commit with a test: DATA is
+credit-gated (above); the h2c decoder table is sized from our setting,
+not the peer's `HTTP2-Settings` (C server.c:4241 sizes it from the peer's
+`HEADER_TABLE_SIZE`, which describes the peer's decoder, so a peer saying
+0 breaks its own later references); the encoder bounds each varint and
+each copy just before writing it (G-154, open in C), refuses control
+bytes in the encoder itself (G-156, open in C) and drops exactly
+`transfer-encoding`, not every prefix of it; an unknown `:foo` is refused
+however it is encoded (C refuses it only when incrementally indexed);
+repeated fields are joined one way (C puts a space after `;` for a
+literal-named repeat and none for an indexed one); a `:path` that fills
+the table while being normalised is 431 like any other overflow (C closes
+the connection); the dynamic table keeps unknown names, so a field the
+peer indexed is still seen (C loses it).
+
+#### Phase 2a: `npro-h2`, the pieces with an oracle of their own
+
+A new crate, `no_std`, no dependencies beyond npro-core and npro-h1,
+added to the workspace, `deny.toml` and docs/dependencies.md.  Modules:
+
+- **`frame`**: the 9-byte header (24-bit length, type, flags, 31-bit
+  sid with R masked off on rx and not set on tx), the ten types and
+  their flags, and the byte-at-a-time header and payload state machine
+  C has (`frame_state` 0..9, `count` through the payload), with the
+  checks C makes at the header, in C's order: an even non-zero sid,
+  unknown types ignored, length over our `MAX_FRAME_SIZE` (16384,
+  FRAME_SIZE_ERROR, even for an ignored frame), per-type length rules
+  (PRIORITY 5, RST_STREAM 4, PING 8, WINDOW_UPDATE 4, SETTINGS a
+  multiple of 6, SETTINGS ACK empty), padding (PADDED on DATA, HEADERS
+  and PUSH_PROMISE only; over the length or non-zero pad bytes
+  PROTOCOL_ERROR), the HEADERS PRIORITY preamble, CONTINUATION
+  expected on one sid and at most 64 per block (ENHANCE_YOUR_CALM).
+  Composition of every frame the server sends, each bounded just before
+  it is written.
+- **`settings`**: ids 1 to 8, C's defaults (RFC's) for the peer and
+  stock values for us (`HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH` 0,
+  `MAX_CONCURRENT_STREAMS` 24, `INITIAL_WINDOW_SIZE` 0, `MAX_FRAME_SIZE`
+  16384, `MAX_HEADER_LIST_SIZE` 65536, `ENABLE_CONNECT_PROTOCOL` 1),
+  our SETTINGS carrying only what differs from the defaults in id order
+  (36 bytes, pinned), the peer's applied an entry at a time as they
+  arrive (`ENABLE_PUSH` over 1 PROTOCOL_ERROR; `MAX_FRAME_SIZE` under
+  our own or over 2^24-1 PROTOCOL_ERROR; `INITIAL_WINDOW_SIZE` over
+  2^31-1 FLOW_CONTROL_ERROR, its delta applied to every stream's credit
+  in i64, overflow FLOW_CONTROL_ERROR; ids 0 and 9 up skipped, 7 kept),
+  and the `HTTP2-Settings` base64url form for h2c (at most 128 decoded
+  bytes).
+- **`huffman`**: the RFC 7541 Appendix B code, 257 symbols, as a
+  decoding trie built from the table at compile time (the port's own;
+  C's `huftable.h` is generated the same way), decoding a bit at a
+  time so a string may end at any byte; EOS is COMPRESSION_ERROR, as
+  is padding over 7 bits or not all ones.  No encoder: C never sends
+  huffman, and the transcripts pin that.
+- **`hpack`**: the decoder, one per connection, C's states (`TYPE`,
+  `IDX_EXT`, `HLEN`, `HLEN_EXT`, `DATA`), the static table of 61 with
+  C's token mapping into `npro_h1::token::Token`, the dynamic table
+  (decision 3), integers bounded as C bounds them, names fed through
+  the h1 lextable so a known name lands in the stream's `HeaderTable`
+  at the same byte as C's ah (the h2-oversized-headers transcript is
+  that byte), `:path` through `npro_h1::uri`'s decoding with the query
+  into `UriArgs`, repeats chained as fragments, unknown names kept as
+  the table keeps them, and decoding into nothing for a block with no
+  table.  The encoder: literal without indexing with a literal name,
+  lowercased, no huffman, `:status` first, pseudo-headers at most once
+  each, each piece bounded before it is written, split into HEADERS and
+  CONTINUATION at the peer's `MAX_FRAME_SIZE`.
+- **`StreamId`** in npro-core, as 1a reserved it.
+
+**Exit check**: the sixteen Appendix C vectors decode to their header
+lists with the dynamic table's entries and size as the RFC prints them,
+one-shot and split at every byte; the encoder's output decodes back and
+its bytes match the transcripts' blocks (`00 07 :status 03 431 ...`); a
+`cargo-fuzz` target over the frame parser and decoder seeded from C's
+ten seeds plus the zero-slot insert, with the one-shot-versus-fragmented
+oracle; the trap tests named above (a verdict stops the decoder, an
+integer past four continuation bytes, a name byte rule, the 65537 case,
+a size update last in a block, a duplicate pseudo-header, an oversized
+block leaving the table in step); and the lint, doc and MSRV gates.
+
+#### Phase 2b: the server carrier and its streams
+
+- **`npro_h2::server::Server<S>`**: the carrier (preface, our SETTINGS
+  queued when the whole preface is in, the peer's SETTINGS acked at the
+  frame header, established when our ACK has gone), the pps queue (at
+  most 50; identical WINDOW_UPDATEs for one sid coalesced to 2^31-1;
+  over the cap ENHANCE_YOUR_CALM "too many pending pps"), the stream
+  table of decision 1 with C's h2 state per stream (IDLE, OPEN,
+  HALF_CLOSED_REMOTE, HALF_CLOSED_LOCAL, CLOSED, with C's table of
+  which frame types each state takes), the sid rules (odd, rising,
+  `highest_sid_opened`, late DATA for a gone stream repairing only the
+  connection window, HEADERS for a recently closed sid decoded into
+  nothing), the request from the block (Host aliased to `:authority`,
+  the method's URI token set from `:path`, Content-Length parsed
+  strictly), the body as DATA (END_STREAM latched with the last body
+  byte; short of its length RST PROTOCOL_ERROR; over it GOAWAY), rx
+  flow control (our initial window 0; the 262144 grants at HEADERS; the
+  `n + 65536` replenish; none for h2c's stream 1), tx credit per stream
+  and connection with the connection's seeded 65535 at the preface, the
+  reset budget as a leaky bucket (200 per 10 s, `now` passed in; spent
+  by our non-NO_ERROR resets and by the peer's reset of a stream we had
+  not answered), PING answered with its payload, GOAWAY as above, and
+  the close path's RST choice.
+- **The transaction on a stream** is the module lifted from npro-h1
+  (decision 6): `respond`, `status`, `redirect`, `complete`, HEAD's
+  bodiless answer, the 431 for an oversized block, a status page as
+  HEADERS then DATA with END_STREAM then the stream closed.  Our
+  END_STREAM moves the h2 state as C does, after the write.
+- **ws over h2** (RFC 8441): an extended CONNECT with `:protocol
+  websocket` on a vhost with `ENABLE_CONNECT_PROTOCOL` goes through
+  npro-ws's handshake as the h1 upgrade does, answered `:status 200`
+  with `sec-websocket-protocol` and no END_STREAM; the stream then
+  carries a `Ws<AsServer>` whose rx is the DATA payload and whose tx is
+  pulled into DATA frames within credit, chunked at 4096 as C drains
+  parked frames; the stream is immortal (no keep-alive timeout on the
+  connection while one lives); the close answer with the peer's status
+  and END_STREAM, then RST NO_ERROR if the peer has not ended its side,
+  none if it has, CANCEL if abandoned, REFUSED_STREAM if the upgrade
+  was refused.  The three transcripts pin the crossed and skint cases.
+- **h2c** in npro-h1's server: an `Upgrade: h2c` with `HTTP2-Settings`
+  and no body is the h1 server's third upgrade outcome beside ws and
+  raw; one with a body is 400 and a shutdown (`-with-body`).  `Conn::
+  accept_h2c` makes the h2 server from the h1 one with the parsed
+  request moved to stream 1, half-closed remote, no window grant, its
+  answer after our SETTINGS ACK.  Prior knowledge: `Conn::h2_server`
+  from the start, chosen by the listener (ALPN `h2` on tls, or a
+  plaintext listener saying so).
+- **Timeouts**, each in its state: keep-alive idle 5 s on the
+  connection, renewed by every frame header and every DATA byte, not
+  while a ws stream lives; a stream's response watchdog 30 s and body
+  15 s as the h1 server has them; a ws stream's own; the validity
+  check's PING carrying `now`.  Past the idle timeout the connection
+  closes with no GOAWAY.
+- **npro-io**: `Conn` gains `H2Server`, `Event` gains `H2Server { sid,
+  event }`, `tx` carries the stream being pulled, `accept_h2c`.
+- **npro-ss**: `Link::Child`, adoption from a free slot on
+  `StreamOpened`, the storage back on close, `Txn` over either role,
+  `MAX_CONCURRENT_STREAMS` from the policy's layer defaults (24), and
+  the access log's line per stream.
+- **npro-core**: C's h2 server rows, states and events
+  (`H2_AWAIT_PREFACE`, `H2_AWAIT_SETTINGS`, `DEFERRING_ACTION` for the
+  table's sake though the port never defers; `H2_SELECTED`,
+  `H2_PREFACE_RX`, `H2_SETTINGS_ACKED`, `MUX_INSERTED`,
+  `STREAM_OPENED`, `ACTION_DEFERRED_RUN`, `WS_UPGRADED` to side `Se`),
+  so `states.rs` holds them to C's 34 fired h2 server rows and C's
+  README's list of unfired ones.
+
+**Exit check**: the six transcripts replay byte for byte through the
+role and through the driver over the in-memory adapter writing four
+bytes at a time, with C's `sansio-uri` and `echo` apps; `states.rs`
+passes with the h2 rows; npro-cli serves npro-test's files over h2 to
+`curl --http2-prior-knowledge` and over h2c to `curl --http2`, and over
+tls with ALPN `h2`; h2spec against it, every case passing or its
+exclusion written down with why (ask before installing h2spec); the
+threads adapter's h1 and ws tests still pass unchanged.
+
+#### Phase 2c: the h2 client
+
+Waits for C transcripts: at least a GET with a response body, a POST, a
+kept-warm connection joined by a second request, a redirect, and ws
+over h2 from the client side, written in C's `api-test-sansio` first as
+section 1 did for h1 bodies.  Its design follows the server's: the same
+`npro_h2` carrier with the client's preface, streams born
+`H2_WAITING_TO_SEND_HEADERS`, the kept-warm `IDLING` connection and
+npro's own rule that a joining stream is connected when the peer has
+answered (docs/ss-design.md).
+
 ### Later stages
 
-Later stages follow the port guide's order and wait for their C
-transcripts: h2 (stage 2), quic and h3 (stage 3), and mqtt (stage 4).
-The guide's "Do not copy" list stays in force: a quic frame in flight is
-not pending output; mux parked rx; the kept-warm joiner's status.
+quic and h3 (stage 3) and mqtt (stage 4) follow the port guide's order
+and wait for their C transcripts.  The guide's "Do not copy" list stays
+in force: a quic frame in flight is not pending output; mux parked rx;
+the kept-warm joiner's status.
 
 ## 4. Checks at a glance
 
