@@ -24,6 +24,8 @@
 
 mod pps;
 mod stream;
+#[cfg(feature = "ws")]
+mod ws;
 
 use core::time::Duration;
 
@@ -47,6 +49,8 @@ use stream::{Phase as StreamPhase, Stream};
 
 pub use pps::MAX_PENDING;
 pub use stream::{Closed, MIN_OUT, RespondError, State};
+#[cfg(feature = "ws")]
+pub use ws::{AcceptWsError, MAX_WS_STREAMS};
 
 /// The most streams a connection holds at once: the stock
 /// `MAX_CONCURRENT_STREAMS`, which [`Config`] may not exceed.
@@ -227,6 +231,9 @@ pub enum Event<'a> {
     /// Its body is over: C's `LWS_CALLBACK_HTTP_BODY_COMPLETION`.  Not
     /// after the application completed the transaction.
     BodyEnd,
+    /// It carries ws (RFC 8441): what the ws connection made of the DATA.
+    #[cfg(feature = "ws")]
+    Ws(npro_ws::conn::Event<'a>),
 }
 
 /// What [`Server::rx`] took.
@@ -510,6 +517,8 @@ pub struct Server<S> {
     frame: FrameState,
     decoder: Decoder<S>,
     streams: [Option<Stream<S>>; MAX_STREAMS],
+    #[cfg(feature = "ws")]
+    ws: [Option<ws::WsStream>; MAX_WS_STREAMS],
     pps: Queue,
     continuing: Option<Continuing>,
     continuations: u8,
@@ -630,6 +639,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             frame: FrameState::Header(HeaderBytes::new()),
             decoder,
             streams: [const { None }; MAX_STREAMS],
+            #[cfg(feature = "ws")]
+            ws: [const { None }; MAX_WS_STREAMS],
             pps,
             continuing: None,
             continuations: 0,
@@ -686,6 +697,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         if !matches!(self.phase, Phase::Established) {
             return false;
         }
+        #[cfg(feature = "ws")]
+        if self.ws_wants_write() {
+            return true;
+        }
         self.streams.iter().flatten().any(|s| {
             s.done.is_none()
                 && (s.has_own() || matches!(s.phase, StreamPhase::Http { end_due: true, .. }))
@@ -700,6 +715,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     #[must_use]
     pub fn rx_pending(&self) -> bool {
         if self.pending.is_some() || self.frame_whole() {
+            return true;
+        }
+        #[cfg(feature = "ws")]
+        if self.ws_rx_pending() {
             return true;
         }
         self.streams.iter().flatten().any(|s| {
@@ -729,6 +748,14 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             return None;
         }
         let mut next = self.idle_until;
+        #[cfg(feature = "ws")]
+        {
+            // the idle is held off while a ws stream lives
+            if self.immortal() {
+                next = None;
+            }
+            next = earliest(next, self.ws_next_deadline());
+        }
         for s in self.streams.iter().flatten() {
             if s.done.is_none() {
                 next = earliest(next, s.next_deadline());
@@ -746,12 +773,18 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         if let Phase::Closed(_) = self.phase {
             return;
         }
-        if self.idle_until.is_some_and(|u| now >= u) {
+        #[cfg(feature = "ws")]
+        let idle = !self.immortal();
+        #[cfg(not(feature = "ws"))]
+        let idle = true;
+        if idle && self.idle_until.is_some_and(|u| now >= u) {
             self.pps.clear();
             self.closed(Close::Shutdown);
             self.end_every_stream(now);
             return;
         }
+        #[cfg(feature = "ws")]
+        self.ws_deadline_passed(now);
         for i in 0..MAX_STREAMS {
             let due = self
                 .streams
@@ -870,6 +903,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         match s.phase {
             StreamPhase::Http { .. } => Some(&s.table),
             StreamPhase::Headers => None,
+            #[cfg(feature = "ws")]
+            StreamPhase::Ws(_) => Some(&s.table),
         }
     }
 
@@ -1125,6 +1160,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         match self.end_of_frame(now) {
             Ok(Some((sid, Event::Request))) => self.pending = Some(Pending::Request(sid)),
             Ok(Some((_, Event::StreamOpened | Event::Body(_) | Event::BodyEnd)) | None) => {}
+            #[cfg(feature = "ws")]
+            Ok(Some((_, Event::Ws(_)))) => {}
             Err(Fail::Drop) => self.fail(now),
         }
     }
@@ -1266,8 +1303,17 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         } else {
             stream::close_rst(s.we_ended, s.peer_ended, s.state, abandoned)
         };
+        #[cfg(feature = "ws")]
+        let rst = if s.ws_refused && !matches!(s.state, State::Closed) {
+            // RFC 8441 5: the peer knows the stream was never processed
+            Some(ErrorCode::RefusedStream)
+        } else {
+            rst
+        };
         s.done = Some(s.closed(by_peer));
         s.state = State::Closed;
+        #[cfg(feature = "ws")]
+        self.ws_release(slot);
         self.sid_closed(sid);
         // closing in the middle of its own header block: the rest is
         // still decoded, into nothing, since the dynamic table is the
@@ -1341,6 +1387,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// `input` is changed; `out` is for a role that inflates into it, and
     /// is not used.
     pub fn rx<'a>(&mut self, now: Instant, input: &'a mut [u8], out: &'a mut [u8]) -> Rx<'a> {
+        #[cfg(not(feature = "ws"))]
         let _ = out;
         if let Some(ev) = self.pending_event() {
             return Rx {
@@ -1359,6 +1406,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                 }
                 Ok(None) => {}
             }
+        }
+        #[cfg(feature = "ws")]
+        if self.ws_rx_pending() {
+            return self.ws_pending_rx(now, out);
         }
         let mut i = 0usize;
         while let Some(c) = input.get(i).copied() {
@@ -1389,6 +1440,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                         let available = input.len().saturating_sub(i);
                         if let Some(n) = Self::data_piece_len(&f, available) {
                             let end = i.saturating_add(n);
+                            #[cfg(feature = "ws")]
+                            if let Some((slot, w)) = self.ws_of_target(f.target) {
+                                return self.ws_piece(now, &f, input, i, end, out, slot, w);
+                            }
                             match self.data_piece(now, &f, i, end) {
                                 Err(Fail::Drop) => {
                                     self.fail(now);
@@ -1561,6 +1616,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                 // DATA before its request was whole: the state table
                 // refused it at the header
                 StreamPhase::Headers => Took::Dropped,
+                // a ws stream's DATA went to the ws connection
+                #[cfg(feature = "ws")]
+                StreamPhase::Ws(_) => Took::Dropped,
                 StreamPhase::Http { txn, budget, .. } => match txn.body() {
                     // a request whose body is over has no more of it (RFC
                     // 9113 8.1.1)
@@ -2079,6 +2137,14 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                 self.refuse_frame(ErrorCode::ProtocolError, "extra HEADERS together");
                 return None;
             }
+            // a stream that moved away from http has no table to decode
+            // into, and the block cannot be dropped, since the dynamic
+            // table is the whole connection's
+            #[cfg(feature = "ws")]
+            if self.carries_ws(i) {
+                self.refuse_frame(ErrorCode::ProtocolError, "HEADERS on non-http stream");
+                return None;
+            }
             // trailers, on a stream that was dispatched: nothing in them
             // is kept, they are decoded for the dynamic table, and their
             // END_STREAM goes on as usual (G-028)
@@ -2437,8 +2503,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             let n = self.stream_own_tx(i, room, now);
             written = written.saturating_add(n);
         }
+        let target = for_stream.and_then(|sid| self.slot_of(sid));
+        #[cfg(feature = "ws")]
+        self.ws_own_tx(out, &mut written, target, now);
         // the named stream's payload
-        if let Some(i) = for_stream.and_then(|sid| self.slot_of(sid)) {
+        if let Some(i) = target {
             let room = out.get_mut(written..).unwrap_or_default();
             let n = self.stream_payload_tx(i, room, src, now);
             written = written.saturating_add(n);
@@ -2599,6 +2668,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         };
         if s.done.is_some() || s.has_own() || s.we_ended {
             return 0;
+        }
+        #[cfg(feature = "ws")]
+        if let StreamPhase::Ws(w) = s.phase {
+            return self.ws_payload_tx(slot, w, room, src, now);
         }
         let (cap, owed) = {
             let Some(t) = s.txn() else {

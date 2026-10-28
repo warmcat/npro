@@ -14,6 +14,13 @@ repository.workspace   = true
 [dependencies]
 npro-core.workspace = true
 npro-h1.workspace   = true
+npro-ws = { workspace = true, optional = true }
+
+[features]
+# ws over h2 (RFC 8441): a stream carrying a ws connection
+ws = ["dep:npro-ws"]
+# permessage-deflate on those streams: needs alloc, as npro-ws's does
+pmd = ["ws", "npro-ws/pmd"]
 
 [lints]
 workspace = true

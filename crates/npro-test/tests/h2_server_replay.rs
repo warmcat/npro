@@ -1,18 +1,23 @@
 //! npro's h2 server replays C's server transcripts byte for byte.
 //!
-//! Each transcript here is one connection to C's `sansio-uri` or
-//! `sansio-h2` vhost, whose app is ported below as C's `api-test-sansio`
-//! has it: it answers 200 `text/plain` with the path, a newline and the
-//! urlargs.  Each `rx` is handed to npro's server at its time, the
-//! connection starting at the first, and nothing may fall due between
-//! them, as nothing did in C's run; what it writes before the next must be
-//! the transcript's `tx` bytes.  `h2c-upgrade` begins on the h1 server,
-//! which the host upgrades as C's handshake does; `h2c-upgrade-with-body`
-//! never leaves it.
+//! Each transcript here is one connection to C's `sansio-uri`, `sansio-h2`
+//! or `sansio-h2ws` vhost, whose apps are ported below as C's
+//! `api-test-sansio` has them: `callback_uri` answers 200 `text/plain`
+//! with the path, a newline and the urlargs; the ws `echo` protocol echoes
+//! whole messages, and on `Close` starts the close itself, 1001 `bye`.
+//! Each `rx` is handed to npro's server at its time, the connection
+//! starting at the first, and nothing may fall due between them, as
+//! nothing did in C's run; what it writes before the next must be the
+//! transcript's `tx` bytes, and what a ws message gave the app its
+//! `app_rx`.  `h2c-upgrade` begins on the h1 server, which the host
+//! upgrades as C's handshake does; `h2c-upgrade-with-body` never leaves
+//! it.  In `h2-ws-close-crossed` C's transport took nothing between the
+//! `Close` message and the peer's close, so that the closes crossed
+//! (C's `H2WS_CROSSED`): the replay pulls nothing there either.
 
 #![expect(
     unused_crate_dependencies,
-    reason = "an integration test sees all of its crate's dependencies; this one uses npro-test, npro-core, npro-h1 and npro-h2"
+    reason = "an integration test sees all of its crate's dependencies; this one uses npro-test, npro-core, npro-h1, npro-h2 and npro-ws"
 )]
 
 // held to clippy's rules for tests
@@ -28,23 +33,33 @@ mod h2_server_replay {
     use npro_h2::frame::StreamId;
     use npro_h2::server::{Config, Event, Server};
     use npro_test::{StepKind, Transcript, vendored};
+    use npro_ws::conn::{Event as WsEvent, Kind, Ws};
+    use npro_ws::handshake;
 
-    /// The cases this replays: every h2 server transcript that needs no
-    /// more of lws than this phase has.
-    const CASES: [&str; 3] = [
+    /// The cases this replays: every h2 server transcript.
+    const CASES: [&str; 6] = [
         "h2c-upgrade",
         "h2c-upgrade-with-body",
         "h2-oversized-headers",
+        "h2-ws-peer-close",
+        "h2-ws-peer-close-skint",
+        "h2-ws-close-crossed",
     ];
 
-    /// C's `callback_uri`: the path, a newline and the urlargs, as the
-    /// payload of a 200.
+    /// The `sansio-h2ws` vhost's ws protocols: `echo` alone.
+    const PROTOCOLS: [&[u8]; 1] = [b"echo"];
+
+    /// C's `callback_uri`, and its `echo` protocol on a ws stream.
     #[derive(Default)]
     struct UriApp {
         /// The stream being answered, and its payload still to go.
         out: Vec<u8>,
         at: usize,
         stream: Option<StreamId>,
+        /// What a ws message gave the app, for the transcript's `app_rx`.
+        app_rx: Vec<u8>,
+        /// A ws message being gathered, to echo whole.
+        msg: Vec<u8>,
     }
 
     impl TxSource for UriApp {
@@ -58,7 +73,16 @@ mod h2_server_replay {
     }
 
     impl UriApp {
-        fn request(&mut self, s: &mut Server<Vec<u8>>, sid: StreamId) {
+        fn request(&mut self, s: &mut Server<Vec<u8>>, sid: StreamId, now: Instant) {
+            if s.asks_ws(sid) {
+                // the route takes ws: C's lws_process_ws_upgrade()
+                let (index, named) =
+                    handshake::server_h2(s.request(sid).unwrap(), &PROTOCOLS, Some(0)).unwrap();
+                let protocol = named.then_some(PROTOCOLS[index]);
+                s.accept_ws(sid, Ws::server(b"", now), protocol, None, now)
+                    .unwrap();
+                return;
+            }
             let t = s.request(sid).unwrap();
             let path = t
                 .first(Token::GetUri)
@@ -84,6 +108,29 @@ mod h2_server_replay {
             self.at = 0;
             self.stream = Some(sid);
         }
+
+        /// C's `echo` protocol's `LWS_CALLBACK_RECEIVE`.
+        fn ws(&mut self, s: &mut Server<Vec<u8>>, sid: StreamId, ev: WsEvent<'_>, now: Instant) {
+            let WsEvent::Message { data, last, .. } = ev else {
+                return;
+            };
+            self.app_rx.extend_from_slice(data);
+            self.msg.extend_from_slice(data);
+            if !last {
+                return;
+            }
+            let msg = core::mem::take(&mut self.msg);
+            let ws = s.ws_mut(sid).unwrap();
+            if msg == b"Close" {
+                ws.close_with(now, 1001, b"bye");
+                return;
+            }
+            ws.send(Kind::Text, u64::try_from(msg.len()).unwrap())
+                .unwrap();
+            self.out = msg;
+            self.at = 0;
+            self.stream = Some(sid);
+        }
     }
 
     /// A stream's storage, as the host lends it.
@@ -96,7 +143,15 @@ mod h2_server_replay {
 
     /// Hands `input` to the server at `now`, with the app answering, until
     /// neither takes or writes anything more; returns what was written.
-    fn feed(s: &mut Server<Vec<u8>>, app: &mut UriApp, input: &mut [u8], now: Instant) -> Vec<u8> {
+    /// With `transport` false nothing is pulled: C's transport took
+    /// nothing.
+    fn feed(
+        s: &mut Server<Vec<u8>>,
+        app: &mut UriApp,
+        input: &mut [u8],
+        now: Instant,
+        transport: bool,
+    ) -> Vec<u8> {
         let mut wrote = Vec::new();
         let mut buf = [0u8; 4096];
         let mut at = 0usize;
@@ -106,8 +161,15 @@ mod h2_server_replay {
             at = at.checked_add(rx.consumed).unwrap();
             match rx.event {
                 Some((_, Event::StreamOpened)) => s.adopt(storage(), now).unwrap(),
-                Some((sid, Event::Request)) => app.request(s, sid),
+                Some((sid, Event::Request)) => app.request(s, sid, now),
+                Some((sid, Event::Ws(ev))) => app.ws(s, sid, ev, now),
                 Some((_, Event::Body(_) | Event::BodyEnd)) | None => {}
+            }
+            if !transport {
+                if !progress {
+                    return wrote;
+                }
+                continue;
             }
             loop {
                 let for_stream = app.stream;
@@ -115,7 +177,9 @@ mod h2_server_replay {
                 wrote.extend_from_slice(&buf[..tx.written]);
                 if let Some(sid) = app.stream {
                     if app.at == app.out.len() {
-                        s.complete(sid, now);
+                        if s.ws(sid).is_none() {
+                            s.complete(sid, now);
+                        }
                         app.stream = None;
                         progress = true;
                     }
@@ -143,10 +207,11 @@ mod h2_server_replay {
     }
 
     /// The h1 server's part: C's `sansio-uri` answers nothing here but
-    /// the upgrade, or its refusal.
-    fn feed_h1(c: &mut Conn, input: &[u8], now: Instant) -> Vec<u8> {
+    /// the upgrade, or its refusal.  Returns what was written, and whether
+    /// the input was the h1 server's, so the h2 server gets none of it.
+    fn feed_h1(c: &mut Conn, input: &[u8], now: Instant) -> (Vec<u8>, bool) {
         let Conn::H1(s) = c else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let mut wrote = Vec::new();
         let mut buf = [0u8; 4096];
@@ -167,7 +232,7 @@ mod h2_server_replay {
             )
             .unwrap();
             *c = Conn::H2(Box::new(h2));
-            return wrote;
+            return (wrote, true);
         }
         loop {
             let tx = s.tx(now, &mut buf, &mut NoPayload);
@@ -179,7 +244,7 @@ mod h2_server_replay {
         if s.close() == Some(Close::Shutdown) {
             *c = Conn::Closed;
         }
-        wrote
+        (wrote, true)
     }
 
     fn replay(t: &Transcript) {
@@ -200,17 +265,18 @@ mod h2_server_replay {
             let StepKind::Rx(rx) = &step.kind else {
                 panic!("{}: {:?} with no rx before it", t.case, step.kind);
             };
-            let mut want = Vec::new();
+            let (mut want, mut want_app) = (Vec::new(), Vec::new());
             while let Some(next) = steps.peek() {
                 match &next.kind {
                     StepKind::Tx(b) => want.extend_from_slice(b),
+                    StepKind::AppRx(b) => want_app.extend_from_slice(b),
                     StepKind::Rx(_) => break,
-                    k @ (StepKind::AppRx(_) | StepKind::Close) => {
-                        panic!("{}: {k:?} is not in this replay", t.case)
-                    }
+                    StepKind::Close => panic!("{}: a close is not in this replay", t.case),
                 }
                 steps.next();
             }
+            // C's transport took nothing while the closes crossed
+            let transport = !(t.case == "h2-ws-close-crossed" && want.is_empty());
             // C's run had nothing fall due: nor may npro's
             let now = time(step.t_us);
             let deadline = match &conn {
@@ -225,18 +291,25 @@ mod h2_server_replay {
                 step.t_us
             );
             let mut input = rx.clone();
-            let mut got = feed_h1(&mut conn, &input, now);
+            let (mut got, taken) = feed_h1(&mut conn, &input, now);
+            app.app_rx.clear();
             if let Conn::H2(s) = &mut conn {
-                // the 101 goes before the preface comes
-                got.extend(feed(s, &mut app, &mut [], now));
-                if !t.case.starts_with("h2c") || !got.starts_with(b"HTTP/1.1 101") {
-                    got.extend(feed(s, &mut app, &mut input, now));
-                }
+                // the input goes in before anything is pulled: the 101
+                // of an upgrade is written before the preface comes
+                let rest: &mut [u8] = if taken { &mut [] } else { &mut input };
+                got.extend(feed(s, &mut app, rest, now, transport));
             }
             assert_eq!(
                 got.escape_ascii().to_string(),
                 want.escape_ascii().to_string(),
                 "{} at {}us",
+                t.case,
+                step.t_us
+            );
+            assert_eq!(
+                app.app_rx.escape_ascii().to_string(),
+                want_app.escape_ascii().to_string(),
+                "{} at {}us: app_rx",
                 t.case,
                 step.t_us
             );

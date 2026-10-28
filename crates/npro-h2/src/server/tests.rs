@@ -142,6 +142,9 @@ fn feed(s: &mut Server<Vec<u8>>, input: &[u8]) -> Vec<(StreamId, Owned)> {
             Some((id, Event::Request)) => events.push((id, Owned::Request)),
             Some((id, Event::Body(b))) => events.push((id, Owned::Body(b.to_vec()))),
             Some((id, Event::BodyEnd)) => events.push((id, Owned::BodyEnd)),
+            // the ws tests read the ws events themselves
+            #[cfg(feature = "ws")]
+            Some((_, Event::Ws(_))) => {}
             None => {
                 if rx.consumed == 0 {
                     return events;
@@ -1005,4 +1008,163 @@ fn an_h2c_upgrade_with_bad_settings_is_refused() {
         T0,
     );
     assert!(matches!(bad, Err(NewError::Http2Settings(_))));
+}
+
+#[cfg(feature = "ws")]
+mod ws_over_h2 {
+    use super::*;
+    use npro_ws::conn::{Event as WsEvent, Kind, Ws};
+    use npro_ws::handshake;
+
+    /// An extended CONNECT for `/echo` asking for the `echo` protocol,
+    /// as the transcripts have it.
+    fn connect(stream: u32, version: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 256];
+        let mut e = hpack::Encoder::new(&mut buf);
+        e.header(b":method", b"CONNECT").unwrap();
+        e.header(b":protocol", b"websocket").unwrap();
+        e.header(b":scheme", b"http").unwrap();
+        e.header(b":path", b"/echo").unwrap();
+        e.header(b":authority", b"sansio-h2ws").unwrap();
+        e.header(b"sec-websocket-version", version).unwrap();
+        e.header(b"sec-websocket-protocol", b"echo").unwrap();
+        let n = e.len();
+        frame(FrameType::Headers, Flags::END_HEADERS, stream, &buf[..n])
+    }
+
+    /// A connection carrying ws on stream 1, its answer written.
+    fn ws_stream() -> Server<Vec<u8>> {
+        let mut s = established();
+        assert_eq!(
+            feed(&mut s, &connect(1, b"13")),
+            [(SID1, Owned::Opened), (SID1, Owned::Request)]
+        );
+        assert!(s.asks_ws(SID1));
+        let (index, named) =
+            handshake::server_h2(s.request(SID1).unwrap(), &[b"echo"], Some(0)).unwrap();
+        assert_eq!((index, named), (0, true));
+        s.accept_ws(SID1, Ws::server(b"", T0), Some(b"echo"), None, T0)
+            .unwrap();
+        let f = frames(&drain(&mut s, &mut NoPayload, None));
+        // the transcripts' 42-byte :status 200 with the protocol, no
+        // END_STREAM
+        assert_eq!((f[2].0, f[2].1, f[2].3.len()), (1, 4, 42));
+        assert!(!s.asks_ws(SID1));
+        s
+    }
+
+    /// A masked text frame with `text`, zero key.
+    fn text(text: &[u8]) -> Vec<u8> {
+        let mut f = vec![0x81, 0x80 | u8::try_from(text.len()).unwrap(), 0, 0, 0, 0];
+        f.extend_from_slice(text);
+        f
+    }
+
+    #[test]
+    fn a_message_is_echoed_and_the_idle_held_off() {
+        let mut s = ws_stream();
+        // the keep-alive idle, 5s, is held off: the ws validity check's
+        // deadline is the connection's
+        let idle = T0.saturating_add(Duration::from_secs(5));
+        assert!(s.next_deadline().is_some_and(|d| d > idle));
+        let mut input = frame(FrameType::Data, Flags::NONE, 1, &text(b"hi"));
+        let rx = s.rx(T0, &mut input, &mut []);
+        assert_eq!(
+            rx.event,
+            Some((
+                SID1,
+                Event::Ws(WsEvent::Message {
+                    kind: Kind::Text,
+                    data: b"hi",
+                    first: true,
+                    last: true
+                })
+            ))
+        );
+        assert_eq!(rx.consumed, input.len());
+        s.ws_mut(SID1).unwrap().send(Kind::Text, 2).unwrap();
+        let f = frames(&drain(&mut s, &mut Text(b"hi"), Some(SID1)));
+        assert_eq!(f, [(0, 0, 1, b"\x81\x02hi".to_vec())]);
+        assert_eq!(s.close(), None);
+        assert!(s.take_closed().is_none());
+    }
+
+    #[test]
+    fn the_apps_close_ends_the_stream_and_resets_it_if_the_peer_had_not_ended() {
+        let mut s = ws_stream();
+        s.ws_mut(SID1).unwrap().close_with(T0, 1001, b"bye");
+        let f = frames(&drain(&mut s, &mut NoPayload, None));
+        // our close goes, then the ack is awaited: nothing ends yet
+        assert_eq!(f, [(0, 0, 1, b"\x88\x05\x03\xe9bye".to_vec())]);
+        assert!(s.take_closed().is_none());
+        // the peer's answer, its side not ended
+        let mut input = frame(FrameType::Data, Flags::NONE, 1, b"\x88\x82\0\0\0\0\x03\xe9");
+        s.rx(T0, &mut input, &mut []);
+        let after = frames(&drain(&mut s, &mut NoPayload, None));
+        assert_eq!(after, [(0, 1, 1, Vec::new()), rst(1, ErrorCode::NoError)]);
+        assert_eq!(s.take_closed().map(|(c, _)| c.answered), Some(Some(200)));
+        assert_eq!(s.close(), None);
+    }
+
+    #[test]
+    fn a_refused_connect_gets_the_page_then_refused_stream() {
+        let mut s = established();
+        feed(&mut s, &connect(1, b"12"));
+        assert!(s.asks_ws(SID1));
+        let r = handshake::server_h2(s.request(SID1).unwrap(), &[b"echo"], Some(0)).unwrap_err();
+        s.refuse_ws(SID1, T0, r.status(), r.header()).unwrap();
+        let f = frames(&drain(&mut s, &mut NoPayload, None));
+        assert!(f[2].3.starts_with(b"\x00\x07:status\x03426"));
+        assert_eq!((f[3].0, f[3].1), (0, 1));
+        assert_eq!(f[4], rst(1, ErrorCode::RefusedStream));
+        assert!(s.take_closed().is_some());
+    }
+
+    #[test]
+    fn past_the_ws_table_a_connect_is_refused() {
+        let mut s = established();
+        for i in 0..=MAX_WS_STREAMS {
+            let stream = u32::try_from(2 * i + 1).unwrap();
+            feed(&mut s, &connect(stream, b"13"));
+            let r = s.accept_ws(sid(stream), Ws::server(b"", T0), None, None, T0);
+            let f = frames(&drain(&mut s, &mut NoPayload, None));
+            if i < MAX_WS_STREAMS {
+                assert!(r.is_ok());
+                assert_eq!((f[2].0, f[2].1), (1, 4));
+            } else {
+                assert_eq!(r, Err(AcceptWsError::Full));
+                assert_eq!(f.last().unwrap(), &rst(stream, ErrorCode::RefusedStream));
+            }
+        }
+    }
+
+    #[test]
+    fn headers_on_a_ws_stream_are_a_connection_error() {
+        let mut s = ws_stream();
+        // trailers, as far as the frame header knows: refused for the
+        // stream's role before anything of the block is taken
+        feed(
+            &mut s,
+            &frame(
+                FrameType::Headers,
+                Flags::END_HEADERS | Flags::END_STREAM,
+                1,
+                &block(b"GET", b"/", &[]),
+            ),
+        );
+        let f = frames(&drain(&mut s, &mut NoPayload, None));
+        assert_eq!(&f.last().unwrap().3[8..], b"HEADERS on non-http stream");
+    }
+
+    #[test]
+    fn a_ws_stream_past_its_close_deadline_is_abandoned() {
+        let mut s = ws_stream();
+        s.ws_mut(SID1).unwrap().close_with(T0, 1000, b"");
+        drain(&mut s, &mut NoPayload, None);
+        let due = s.next_deadline().unwrap();
+        s.deadline_passed(due);
+        let f = frames(&drain(&mut s, &mut NoPayload, None));
+        assert_eq!(f, [rst(1, ErrorCode::Cancel)]);
+        assert!(s.take_closed().is_some());
+    }
 }

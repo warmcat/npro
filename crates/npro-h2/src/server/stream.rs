@@ -89,6 +89,10 @@ pub(super) enum Phase {
         budget: u64,
         end_due: bool,
     },
+    /// It carries ws (RFC 8441), in the connection's ws table at this
+    /// index.
+    #[cfg(feature = "ws")]
+    Ws(usize),
 }
 
 /// How the stream ended: [`crate::server::Server::take_closed`].
@@ -111,7 +115,7 @@ pub struct Closed {
 #[derive(Clone, Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "C's per-stream flags, each a fact of its own that no state implies: the peer's END_STREAM, the block's END_HEADERS, our END_STREAM, our RST_STREAM, the request told"
+    reason = "C's per-stream flags, each a fact of its own that no state implies: the peer's END_STREAM, the block's END_HEADERS, our END_STREAM, our RST_STREAM, the request told, a ws handshake refused"
 )]
 pub(super) struct Stream<S> {
     pub(super) sid: StreamId,
@@ -143,6 +147,11 @@ pub(super) struct Stream<S> {
     /// The request was given to the application.
     pub(super) told: bool,
     pub(super) peer_rst: Option<u32>,
+    /// Its extended CONNECT was refused, or could not be carried: the
+    /// close path resets it with `REFUSED_STREAM`, as C's does for a ws
+    /// handshake that failed.
+    #[cfg(feature = "ws")]
+    pub(super) ws_refused: bool,
     /// It is over, and its storage is to be taken.
     pub(super) done: Option<Closed>,
 }
@@ -175,6 +184,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
             answered: None,
             told: false,
             peer_rst: None,
+            #[cfg(feature = "ws")]
+            ws_refused: false,
             done: None,
         }
     }
@@ -198,6 +209,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         match &self.phase {
             Phase::Http { txn, .. } => Some(txn),
             Phase::Headers => None,
+            #[cfg(feature = "ws")]
+            Phase::Ws(_) => None,
         }
     }
 
@@ -205,6 +218,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         match &mut self.phase {
             Phase::Http { txn, .. } => Some(txn),
             Phase::Headers => None,
+            #[cfg(feature = "ws")]
+            Phase::Ws(_) => None,
         }
     }
 
@@ -426,6 +441,31 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         Ok(())
     }
 
+    /// Composes the HEADERS of a ws stream's answer, `:status 200`, the
+    /// subprotocol if one was agreed and the extensions if any, with no
+    /// `END_STREAM`: C's `lws_h2_ws_handshake()`.
+    #[cfg(feature = "ws")]
+    pub(super) fn ws_accepted(
+        &mut self,
+        protocol: Option<&[u8]>,
+        extensions: Option<&[u8]>,
+        max_frame: u32,
+    ) -> Result<(), RespondError> {
+        self.compose(max_frame, false, |e| {
+            e.status(200)?;
+            if let Some(p) = protocol {
+                e.header(b"sec-websocket-protocol", p)?;
+            }
+            if let Some(x) = extensions {
+                e.header(b"sec-websocket-extensions", x)?;
+            }
+            Ok(())
+        })?;
+        self.answered = Some(200);
+        self.told = true;
+        Ok(())
+    }
+
     /// Whether the transaction is over and the stream has nothing more of
     /// its own to write: see [`Settlement`].
     pub(super) const fn settlement(&self) -> Settlement {
@@ -434,6 +474,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
             Phase::Http { end_due: true, .. } => Settlement::NotYet,
             Phase::Http { txn, .. } if !self.has_own() => txn.answer_settlement(),
             Phase::Http { .. } | Phase::Headers => Settlement::NotYet,
+            // a ws stream settles by its close
+            #[cfg(feature = "ws")]
+            Phase::Ws(_) => Settlement::NotYet,
         }
     }
 

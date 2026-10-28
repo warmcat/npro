@@ -12,7 +12,7 @@ repository.workspace   = true
 [dev-dependencies]
 npro-core = { path = "../npro-core", features = ["replay"] }
 npro-h1   = { path = "../npro-h1" }
-npro-h2   = { path = "../npro-h2" }
+npro-h2   = { path = "../npro-h2", features = ["ws"] }
 npro-ws   = { path = "../npro-ws", features = ["pmd"] }
 npro-io   = { path = "../npro-io", features = ["pmd"] }
 npro-ss   = { path = "../npro-ss", features = ["pmd"] }
