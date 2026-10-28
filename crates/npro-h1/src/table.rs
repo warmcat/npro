@@ -814,8 +814,26 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
 #[derive(Clone, Debug)]
 pub struct Fragments<'a> {
     data: &'a [u8],
-    frags: &'a [Frag; Token::COUNT],
+    frags: &'a [Frag],
     next: Option<FragId>,
+}
+
+impl Fragments<'_> {
+    /// No pieces: the value of a token of a request there is none of.
+    ///
+    /// ```
+    /// use npro_h1::table::Fragments;
+    ///
+    /// assert_eq!(Fragments::none().count(), 0);
+    /// ```
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            data: &[],
+            frags: &[],
+            next: None,
+        }
+    }
 }
 
 impl<'a> Iterator for Fragments<'a> {

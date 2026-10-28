@@ -23,9 +23,14 @@
 //! What C checks between a head and the application is checked here, in
 //! C's order: Content-Length with Transfer-Encoding, a second Host, an
 //! Expect other than `100-continue`, a Transfer-Encoding other than a lone
-//! `chunked`, a second or malformed Content-Length, one past the body limit.
-//! A refused request is answered with C's status page and the connection
+//! `chunked`, a second or malformed Content-Length, one past the body
+//! limit, and an upgrade to ws or h2c asked by a request with a body.  A
+//! refused request is answered with C's status page and the connection
 //! shut down, as a head the parser refused is.
+//!
+//! The transaction itself, what the connection does between the request
+//! and the end of its answer, is [`crate::transaction`]'s, shared with an
+//! h2 stream; this is its h1 framing.
 
 use core::time::Duration;
 
@@ -35,50 +40,14 @@ use crate::Storage;
 use crate::chunked::{Chunk, Dechunk};
 use crate::fields::{content_length, transfer_encoding_is_chunked};
 use crate::head::{self, Answer, Head, Progress, Refused, Side, Version};
-use crate::own::{Own, check_header, decimal};
+use crate::own::Own;
 use crate::table::{CapacityTooLarge, HeaderTable};
 use crate::token::Token;
+use crate::transaction::{
+    Body, RESERVED, Settlement, StatusPage, Transaction, check_header, reason,
+};
 
-/// The most a request body may be unless configured: C's default
-/// `max_http_body_size`.
-pub const DEFAULT_MAX_BODY: u64 = 100 * 1024 * 1024;
-
-/// How long a server waits on each part of a connection's life: C's
-/// pending timeouts for an h1 server, with C's defaults.
-///
-/// Past `head`, `content` or `response`, the connection is dropped with
-/// nothing more written, as C's timeouts mark the socket unusable; past
-/// `keepalive`, it is shut down in good order, as C closes an idle
-/// keep-alive connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Timeouts {
-    /// A request's head must be whole within this of the connection's
-    /// start, or of its first byte after an idle connection's: C's
-    /// `PENDING_TIMEOUT_HOLDING_AH`, the vhost's `timeout_secs_ah_idle`,
-    /// 10s.  A deadline, not renewed as bytes come.
-    pub head: Duration,
-    /// The request's body may pause this long, and the application take
-    /// this long to begin its answer to a request without one: C's
-    /// `PENDING_TIMEOUT_HTTP_CONTENT`, the context's `timeout_secs`, 15s.
-    pub content: Duration,
-    /// The answer, once begun, may stall this long: C's
-    /// `PENDING_TIMEOUT_HTTP_RESPONSE`, `timeout_secs` but at least 30s.
-    pub response: Duration,
-    /// A kept-alive connection may sit idle between requests this long,
-    /// or for ever with `None`: C's `PENDING_TIMEOUT_HTTP_KEEPALIVE_IDLE`,
-    /// the vhost's `keepalive_timeout`, 5s, where 0 is `None`.
-    pub keepalive: Option<Duration>,
-}
-
-impl Timeouts {
-    /// C's defaults.
-    pub const DEFAULT: Self = Self {
-        head: Duration::from_secs(10),
-        content: Duration::from_secs(15),
-        response: Duration::from_secs(30),
-        keepalive: Some(Duration::from_secs(5)),
-    };
-}
+pub use crate::transaction::{DEFAULT_MAX_BODY, HeaderRefused, RespondError, Response, Timeouts};
 
 /// How a server takes its requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +87,24 @@ impl Config {
     pub const fn with_max_body(mut self, max: u64) -> Self {
         self.max_body = max;
         self
+    }
+
+    /// How the heads are parsed.
+    #[must_use]
+    pub const fn head(&self) -> &head::Config {
+        &self.head
+    }
+
+    /// The timeouts.
+    #[must_use]
+    pub const fn timeouts(&self) -> &Timeouts {
+        &self.timeouts
+    }
+
+    /// The most a body may be.
+    #[must_use]
+    pub const fn max_body(&self) -> u64 {
+        self.max_body
     }
 }
 
@@ -179,43 +166,9 @@ impl TxSource for NoPayload {
     }
 }
 
-/// The application's answer to a request: C's
-/// `lws_add_http_common_headers()`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Response<'a> {
-    /// The status code.
-    pub status: u16,
-    /// The `content-type`, if any.
-    pub content_type: Option<&'a [u8]>,
-    /// The payload's length.  Without one the connection closes after it,
-    /// and says so.
-    pub content_length: Option<u64>,
-    /// The application's own headers, names and values, after the
-    /// server's: C's `lws_add_http_header_by_name()` after
-    /// `lws_add_http_common_headers()`.  A name must be a token, and a
-    /// value must have no CR, LF or NUL, so neither can end its line
-    /// early; the headers the server writes itself are refused here
-    /// ([`HeaderRefused`]).
-    pub headers: &'a [(&'a [u8], &'a [u8])],
-}
-
-pub use crate::own::{HeaderRefused, RespondError};
-
 /// The least [`Storage::out`] a server may have: room for C's status
 /// pages, which the server writes itself to refuse a request.
 pub const MIN_OUT: usize = 512;
-
-/// The headers the server writes itself, which the application may not:
-/// `Content-Type`, given as [`Response::content_type`], and those the
-/// response's framing and the connection's fate depend on,
-/// `Content-Length`, `Transfer-Encoding`, `Connection` and `Upgrade`.
-const RESERVED: [&[u8]; 5] = [
-    b"content-type",
-    b"content-length",
-    b"transfer-encoding",
-    b"connection",
-    b"upgrade",
-];
 
 /// Why a server cannot be made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,44 +190,6 @@ impl core::fmt::Display for NewError {
 
 impl core::error::Error for NewError {}
 
-/// How the request's body is framed, and how far it has come.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Body {
-    /// This much of a Content-Length body is still to come.
-    Length(u64),
-    /// A chunked body.
-    Chunked(Dechunk),
-    /// It is over, and its end is yet to be told.
-    EndDue,
-    /// It is over.
-    Over,
-}
-
-/// The answer, and how far it has gone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reply {
-    /// None yet.
-    Awaited,
-    /// This much payload is still owed, or no length was given.
-    Payload(Option<u64>),
-}
-
-/// What the transaction in hand is waiting on, and until when: C's
-/// pending timeout while it lasts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Watch {
-    /// The body's next bytes, or the answer's start:
-    /// `PENDING_TIMEOUT_HTTP_CONTENT`.
-    Content(Instant),
-    /// The body that came is over, and the application has as long as it
-    /// takes to begin its answer: C clears the timeout there
-    /// (`lws_h1_body_timeout()`), unless the application asked for an
-    /// allowance ([`Server::answer_within`]).
-    App,
-    /// The answer, begun, going on: `PENDING_TIMEOUT_HTTP_RESPONSE`.
-    Response(Instant),
-}
-
 /// What an idle connection waits for, and until when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wait {
@@ -285,21 +200,11 @@ enum Wait {
     Head(Instant),
 }
 
-/// The transaction in hand.
+/// The transaction in hand, with what h1 adds to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Txn {
-    body: Body,
-    reply: Reply,
-    watch: Watch,
-    /// How long the application asked to be allowed to begin its answer
-    /// ([`Server::answer_within`]).  The body's timeout stands in for it
-    /// while the body comes; once the body is in, the allowance runs
-    /// again from there, as C's `lws_cgi_stdin_body_end()` puts a cgi's
-    /// own timeout back.
-    allowance: Option<Duration>,
-    /// The application said it is done.
-    completed: bool,
-    head_request: bool,
+    /// The transaction, its body chunked when the carrier frames it.
+    t: Transaction<Dechunk>,
     keep_alive: bool,
 }
 
@@ -422,6 +327,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         }
     }
 
+    /// The connection done with, its request's table as parsed and its
+    /// `out` storage: for a carrier taking the request over, as the h2c
+    /// upgrade makes the request stream 1 of the h2 connection, which C
+    /// does by moving the ah.
+    #[must_use]
+    pub fn into_request(self) -> (HeaderTable<S>, S) {
+        (self.head.into_table(), self.own.into_storage())
+    }
+
     /// The request in hand's headers.
     #[must_use]
     pub const fn request(&self) -> &HeaderTable<S> {
@@ -466,13 +380,14 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// carrying it changes role.
     #[must_use]
     pub const fn is_awaiting_answer(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Request(Txn {
-                reply: Reply::Awaited,
-                ..
-            })
-        )
+        match self.phase {
+            Phase::Request(t) => t.t.is_awaiting_answer(),
+            Phase::Head(_)
+            | Phase::Refusing(_)
+            | Phase::Switching(_)
+            | Phase::Switched
+            | Phase::Closed(_) => false,
+        }
     }
 
     /// Whether the connection answered its request's upgrade with a 101
@@ -483,6 +398,30 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         matches!(self.phase, Phase::Switched)
     }
 
+    /// The `HTTP2-Settings` of a request in hand asking to upgrade to h2c,
+    /// unanswered, with no body: what C's handshake takes the h2c path
+    /// for.  One asking without the field is no upgrade C makes: it drops
+    /// the connection, as the host should ([`Server::abort`]).  Whether to
+    /// upgrade is the host's: a server without h2 serves the request as
+    /// plain http, as C built without h2 does.
+    #[must_use]
+    pub fn h2c_asked(&self) -> Option<Option<&[u8]>> {
+        let Phase::Request(t) = self.phase else {
+            return None;
+        };
+        if !t.t.is_awaiting_answer() || !t.t.body().is_over() {
+            return None;
+        }
+        let table = self.head.table();
+        let mut up = [0u8; 8];
+        let asks = table
+            .copy(Token::Upgrade, &mut up)
+            .ok()
+            .and_then(|n| up.get(..n))
+            .is_some_and(|u| u.eq_ignore_ascii_case(b"h2c"));
+        asks.then(|| table.first(Token::Http2Settings))
+    }
+
     /// Whether [`Server::rx`] has something to give without more input:
     /// the end of a request's body that came with the bytes already
     /// taken, or of one there was none of.  A caller that hands in input
@@ -490,13 +429,14 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// holds.
     #[must_use]
     pub const fn rx_pending(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Request(Txn {
-                body: Body::EndDue,
-                ..
-            })
-        )
+        match self.phase {
+            Phase::Request(t) => matches!(t.t.body(), Body::EndDue),
+            Phase::Head(_)
+            | Phase::Refusing(_)
+            | Phase::Switching(_)
+            | Phase::Switched
+            | Phase::Closed(_) => false,
+        }
     }
 
     /// Whether the connection has something to write.
@@ -527,10 +467,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             Phase::Head(Wait::Head(until)) | Phase::Refusing(until) | Phase::Switching(until) => {
                 Some(until)
             }
-            Phase::Request(t) => match t.watch {
-                Watch::Content(until) | Watch::Response(until) => Some(until),
-                Watch::App => None,
-            },
+            Phase::Request(t) => t.t.next_deadline(),
             Phase::Closed(_) | Phase::Switched => None,
         }
     }
@@ -706,19 +643,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         code: u16,
         extra: Option<(&[u8], &[u8])>,
     ) -> Result<(), RespondError> {
-        match self.phase {
-            Phase::Request(Txn {
-                reply: Reply::Awaited,
-                ..
-            }) => {}
-            Phase::Request(_)
-            | Phase::Head(_)
-            | Phase::Refusing(_)
-            | Phase::Switching(_)
-            | Phase::Switched
-            | Phase::Closed(_) => {
-                return Err(RespondError::NotNow);
-            }
+        if !self.is_awaiting_answer() {
+            return Err(RespondError::NotNow);
         }
         let one;
         let headers: &[(&[u8], &[u8])] = match extra {
@@ -756,11 +682,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         let Phase::Request(mut t) = self.phase else {
             return Err(RespondError::NotNow);
         };
-        if t.reply != Reply::Awaited {
+        if !t.t.is_awaiting_answer() {
             return Err(RespondError::NotNow);
         }
         let version = self.version;
-        let page = if t.head_request {
+        let page = if t.t.is_head() {
             Page::HeadOnly
         } else {
             Page::Whole
@@ -769,8 +695,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             .compose(|o| status_page(o, version, code, b"", headers, page))?;
         self.answered = Some(code);
         // the page is the connection's own bytes: nothing is owed
-        t.reply = Reply::Payload(Some(0));
-        t.completed = true;
+        t.t.answered_whole()?;
         self.phase = Phase::Request(t);
         self.settle(now);
         Ok(())
@@ -798,7 +723,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         let Phase::Request(mut t) = self.phase else {
             return Err(RespondError::NotNow);
         };
-        if t.reply != Reply::Awaited {
+        if !t.t.is_awaiting_answer() {
             return Err(RespondError::NotNow);
         }
         check_header(b"location", location, &[]).map_err(RespondError::Header)?;
@@ -812,8 +737,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             own.push(b"\r\n")
         })?;
         self.answered = Some(code);
-        t.reply = Reply::Payload(Some(0));
-        t.completed = true;
+        t.t.answered_whole()?;
         self.phase = Phase::Request(t);
         self.settle(now);
         Ok(())
@@ -861,7 +785,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             return None;
         }
         let body = if present(Token::TransferEncoding) {
-            Body::Chunked(Dechunk::new())
+            Body::Framed(Dechunk::new())
         } else if present(Token::ContentLength) {
             let mut f = t.fragments(Token::ContentLength);
             let len = match (f.next(), f.next()) {
@@ -889,40 +813,44 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         } else {
             Body::Over
         };
+        // What follows the head of an upgrade is the new protocol's: a
+        // request with a body of its own cannot be upgraded, since its
+        // body would be read as that protocol where anything in front of
+        // us saw it as this request's body.  C's handshake refuses it
+        // before any upgrade is confirmed, for ws and h2c alike.
+        if matches!(body, Body::Length(_)) && asks_upgrade_to_known(t) {
+            self.refuse(now, version, 400, b"");
+            return None;
+        }
         // C's lws_http_action(): content is due, or the answer
         self.answered = None;
         self.phase = Phase::Request(Txn {
-            body,
-            reply: Reply::Awaited,
-            watch: Watch::Content(now.saturating_add(self.config.timeouts.content)),
-            allowance: None,
-            completed: false,
-            head_request: present(Token::HeadUri),
+            t: Transaction::new(body, present(Token::HeadUri), now, &self.config.timeouts),
             keep_alive,
         });
         Some(Event::Request)
     }
 
     fn rx_body<'a>(&mut self, now: Instant, mut t: Txn, input: &'a [u8]) -> Rx<'a> {
-        let was = t.body;
-        let (consumed, event) = match t.body {
-            Body::Over => (0, None),
+        let (consumed, event, body) = match t.t.body() {
+            Body::Over => (0, None, Body::Over),
             Body::EndDue => {
-                t.body = Body::Over;
-                (0, (!t.completed).then_some(Event::BodyEnd))
+                let told = t.t.end_due();
+                (0, told.then_some(Event::BodyEnd), Body::Over)
             }
             Body::Length(left) => {
                 let n = usize::try_from(left).unwrap_or(usize::MAX).min(input.len());
                 let rest = left.saturating_sub(u64::try_from(n).unwrap_or(left));
-                t.body = if rest == 0 {
+                let body = if rest == 0 {
                     Body::EndDue
                 } else {
                     Body::Length(rest)
                 };
                 let piece = input.get(..n).unwrap_or_default();
-                (n, (n > 0 && !t.completed).then_some(Event::Body(piece)))
+                let event = (n > 0 && t.t.gives_body()).then_some(Event::Body(piece));
+                (n, event, body)
             }
-            Body::Chunked(mut d) => {
+            Body::Framed(mut d) => {
                 let Ok(s) = d.step(input) else {
                     // the connection is out of step with its peer
                     self.phase = Phase::Closed(Close::Shutdown);
@@ -931,32 +859,18 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                         event: None,
                     };
                 };
-                t.body = match s.chunk {
+                let body = match s.chunk {
                     Chunk::End => Body::EndDue,
-                    Chunk::Data(_) | Chunk::More => Body::Chunked(d),
+                    Chunk::Data(_) | Chunk::More => Body::Framed(d),
                 };
                 let event = match s.chunk {
-                    Chunk::Data(b) if !t.completed => Some(Event::Body(b)),
+                    Chunk::Data(b) if t.t.gives_body() => Some(Event::Body(b)),
                     Chunk::Data(_) | Chunk::More | Chunk::End => None,
                 };
-                (s.consumed, event)
+                (s.consumed, event, body)
             }
         };
-        // C's lws_h1_body_timeout(): the body's bytes renew its timeout,
-        // and its end clears it, but not under an answer begun, unless the
-        // body is being discarded after the transaction.  At its end, an
-        // answer not yet begun has the application's allowance again.
-        let ended = matches!(was, Body::Length(_) | Body::Chunked(_)) && t.body == Body::EndDue;
-        if t.completed || !matches!(t.watch, Watch::Response(_)) {
-            if ended {
-                t.watch = match t.allowance {
-                    Some(d) if t.reply == Reply::Awaited => Watch::Content(now.saturating_add(d)),
-                    Some(_) | None => Watch::App,
-                };
-            } else if consumed > 0 {
-                t.watch = Watch::Content(now.saturating_add(self.config.timeouts.content));
-            }
-        }
+        t.t.body_taken(body, consumed > 0, now, &self.config.timeouts);
         self.phase = Phase::Request(t);
         self.settle(now);
         Rx { consumed, event }
@@ -973,13 +887,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         let Phase::Request(mut t) = self.phase else {
             return Err(RespondError::NotNow);
         };
-        if t.reply != Reply::Awaited {
+        if !t.t.is_awaiting_answer() {
             return Err(RespondError::NotNow);
         }
         let version = self.version;
-        // a 1xx, 204 or 304 has no payload, whatever its length says
-        // (RFC 9110 6.4.1), as a HEAD's answer has none
-        let bodiless = matches!(r.status, 100..=199 | 204 | 304);
+        let bodiless = r.is_bodiless();
         self.own.compose(|own| {
             status_line(own, version, r.status)?;
             if let Some(ct) = r.content_type {
@@ -1002,11 +914,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         if r.content_length.is_none() && !bodiless {
             t.keep_alive = false;
         }
-        t.reply = Reply::Payload(if t.head_request || bodiless {
-            Some(0)
-        } else {
-            r.content_length
-        });
+        t.t.respond(&r)?;
         self.phase = Phase::Request(t);
         Ok(())
     }
@@ -1037,8 +945,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         };
         let asked = self.version == Version::Http11
             && self.head.table().is_present(Token::Upgrade)
-            && t.reply == Reply::Awaited
-            && matches!(t.body, Body::Over | Body::EndDue);
+            && t.t.is_awaiting_answer()
+            && t.t.body().is_over();
         if !asked {
             return Err(RespondError::NotNow);
         }
@@ -1069,11 +977,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// application has `d` again from then.
     pub fn answer_within(&mut self, now: Instant, d: Duration) {
         if let Phase::Request(mut t) = self.phase {
-            if t.reply == Reply::Awaited {
-                t.allowance = Some(d);
-                t.watch = Watch::Content(now.saturating_add(d));
-                self.phase = Phase::Request(t);
-            }
+            t.t.answer_within(now, d);
+            self.phase = Phase::Request(t);
         }
     }
 
@@ -1084,7 +989,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// or the request did not keep the connection, shuts down.
     pub fn complete(&mut self, now: Instant) {
         if let Phase::Request(mut t) = self.phase {
-            t.completed = true;
+            t.t.complete();
             self.phase = Phase::Request(t);
             self.settle(now);
         }
@@ -1097,20 +1002,17 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     pub fn tx(&mut self, now: Instant, out: &mut [u8], src: &mut dyn TxSource) -> Tx {
         let mut written = self.own.drain(out);
         if let Phase::Request(mut t) = self.phase {
-            if !self.own.pending() {
-                if let Reply::Payload(owed) = t.reply {
-                    let room = out.get_mut(written..).unwrap_or_default();
-                    let cap = owed.map_or(room.len(), |o| {
-                        usize::try_from(o).unwrap_or(usize::MAX).min(room.len())
-                    });
-                    let n = src.fill(room.get_mut(..cap).unwrap_or_default()).min(cap);
-                    written = written.saturating_add(n);
-                    let n64 = u64::try_from(n).unwrap_or(u64::MAX);
-                    t.reply = Reply::Payload(owed.map(|o| o.saturating_sub(n64)));
-                }
+            let mut payload = 0usize;
+            if !self.own.pending() && t.t.is_answered() {
+                // asked even with no room for it, a HEAD's answer say, so
+                // the source can say it has given its last
+                let room = out.get_mut(written..).unwrap_or_default();
+                let cap = t.t.payload_cap(room.len());
+                payload = src.fill(room.get_mut(..cap).unwrap_or_default()).min(cap);
+                written = written.saturating_add(payload);
             }
-            if written > 0 && matches!(t.reply, Reply::Payload(_)) {
-                t.watch = Watch::Response(now.saturating_add(self.config.timeouts.response));
+            if written > 0 {
+                t.t.sent(payload, now, &self.config.timeouts);
             }
             self.phase = Phase::Request(t);
             self.settle(now);
@@ -1137,24 +1039,24 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         let Phase::Request(t) = self.phase else {
             return;
         };
-        if !t.completed || self.own.pending() {
+        if self.own.pending() {
             return;
         }
-        let Reply::Payload(owed) = t.reply else {
-            // completed with no answer: C closes
-            self.phase = Phase::Closed(Close::Shutdown);
-            self.settled();
-            return;
-        };
-        // with no length, the close ends it; short of its length, the peer
-        // would take what comes next as the rest of it
-        if owed.is_none_or(|o| o > 0) || !t.keep_alive {
-            self.phase = Phase::Closed(Close::Shutdown);
-            self.settled();
-            return;
-        }
-        match t.body {
-            Body::Over | Body::EndDue => {
+        match t.t.settlement() {
+            Settlement::NotYet => {}
+            // completed with no answer: C closes.  With no length, the
+            // close ends it; short of its length, the peer would take what
+            // comes next as the rest of it
+            Settlement::Unanswered | Settlement::Short => {
+                self.phase = Phase::Closed(Close::Shutdown);
+                self.settled();
+            }
+            Settlement::Done => {
+                if !t.keep_alive {
+                    self.phase = Phase::Closed(Close::Shutdown);
+                    self.settled();
+                    return;
+                }
                 self.head.reset();
                 // C's PENDING_TIMEOUT_HTTP_KEEPALIVE_IDLE
                 let until = self
@@ -1165,7 +1067,6 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                 self.phase = Phase::Head(Wait::Idle(until));
                 self.settled();
             }
-            Body::Length(_) | Body::Chunked(_) => {}
         }
     }
 }
@@ -1186,6 +1087,16 @@ fn keep_alive<S: AsRef<[u8]> + AsMut<[u8]>>(t: &HeaderTable<S>, v: Version) -> b
     }
 }
 
+/// Whether the request asks to upgrade to a protocol C's handshake knows,
+/// `websocket` or `h2c`, any case: the ones it refuses with a body.
+fn asks_upgrade_to_known<S: AsRef<[u8]> + AsMut<[u8]>>(t: &HeaderTable<S>) -> bool {
+    let mut up = [0u8; 16];
+    t.copy(Token::Upgrade, &mut up)
+        .ok()
+        .and_then(|n| up.get(..n))
+        .is_some_and(|u| u.eq_ignore_ascii_case(b"websocket") || u.eq_ignore_ascii_case(b"h2c"))
+}
+
 /// Whether a request's Expect is exactly one `100-continue`: C's
 /// `lws_http_expect_is_continue()`.
 fn expect_is_continue<S: AsRef<[u8]> + AsMut<[u8]>>(t: &HeaderTable<S>) -> bool {
@@ -1204,55 +1115,6 @@ fn expect_is_continue<S: AsRef<[u8]> + AsMut<[u8]>>(t: &HeaderTable<S>) -> bool 
         .map_or(0, |n| n.saturating_add(1));
     v.get(start..end)
         .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue"))
-}
-
-/// C's reason phrases.
-fn reason(code: u16) -> &'static [u8] {
-    const E400: [&[u8]; 18] = [
-        b"Bad Request",
-        b"Unauthorized",
-        b"Payment Required",
-        b"Forbidden",
-        b"Not Found",
-        b"Method Not Allowed",
-        b"Not Acceptable",
-        b"Proxy Auth Required",
-        b"Request Timeout",
-        b"Conflict",
-        b"Gone",
-        b"Length Required",
-        b"Precondition Failed",
-        b"Request Entity Too Large",
-        b"Request URI too Long",
-        b"Unsupported Media Type",
-        b"Requested Range Not Satisfiable",
-        b"Expectation Failed",
-    ];
-    const E500: [&[u8]; 6] = [
-        b"Internal Server Error",
-        b"Not Implemented",
-        b"Bad Gateway",
-        b"Service Unavailable",
-        b"Gateway Timeout",
-        b"HTTP Version Not Supported",
-    ];
-    match code {
-        100 => b"Continue",
-        200 => b"OK",
-        304 => b"Not Modified",
-        300..=399 => b"Redirect",
-        400..=417 => E400
-            .get(usize::from(code.saturating_sub(400)))
-            .copied()
-            .unwrap_or_default(),
-        426 => b"Upgrade Required",
-        431 => b"Request Header Fields Too Large",
-        500..=505 => E500
-            .get(usize::from(code.saturating_sub(500)))
-            .copied()
-            .unwrap_or_default(),
-        _ => b"",
-    }
 }
 
 fn status_line<S: AsRef<[u8]> + AsMut<[u8]>>(
@@ -1289,16 +1151,8 @@ fn status_page<S: AsRef<[u8]> + AsMut<[u8]>>(
     headers: &[(&[u8], &[u8])],
     page: Page,
 ) -> Result<(), RespondError> {
-    const PRE: &[u8] = b"<html><head><meta charset=utf-8 http-equiv=\"Content-Language\" \
-content=\"en\"/><link rel=\"stylesheet\" type=\"text/css\" href=\"/error.css\"/>\
-</head><body><h1>";
-    const POST: &[u8] = b"</body></html>";
-    let mut d = [0u8; 20];
-    let code_text = decimal(u64::from(code), &mut d);
-    let body_len = [PRE.len(), code_text.len(), 5, text.len(), POST.len()]
-        .iter()
-        .try_fold(0usize, |a, n| a.checked_add(*n))
-        .ok_or(RespondError::TooLong)?;
+    let body = StatusPage::new(code, text);
+    let body_len = body.len().ok_or(RespondError::TooLong)?;
     status_line(own, v, code)?;
     own.push(b"content-type: text/html\r\n")?;
     // C adds the extra headers here, before the length
@@ -1310,11 +1164,10 @@ content=\"en\"/><link rel=\"stylesheet\" type=\"text/css\" href=\"/error.css\"/>
         Page::Whole => {}
         Page::HeadOnly => return Ok(()),
     }
-    own.push(PRE)?;
-    own.push(code_text)?;
-    own.push(b"</h1>")?;
-    own.push(text)?;
-    own.push(POST)
+    for piece in body.pieces() {
+        own.push(piece)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1504,6 +1357,40 @@ mod tests {
             Err(RespondError::Header(_))
         ));
         assert!(other.is_awaiting_answer());
+    }
+
+    #[test]
+    fn the_source_is_asked_even_with_no_room_so_it_can_say_it_is_done() {
+        /// A source that counts how it was asked.
+        struct Counting {
+            asked: usize,
+            room: usize,
+        }
+        impl TxSource for Counting {
+            fn fill(&mut self, buf: &mut [u8]) -> usize {
+                self.asked += 1;
+                self.room = buf.len();
+                0
+            }
+        }
+        // a HEAD's answer owes nothing: npro-ss completes the transaction
+        // from the source saying its last, which it can only say if asked
+        let mut s = server_with(MIN_OUT, b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n");
+        s.respond(Response {
+            content_length: Some(10),
+            ..OK2
+        })
+        .unwrap();
+        let mut src = Counting { asked: 0, room: 1 };
+        let mut out = [0u8; 256];
+        let tx = s.tx(T0, &mut out, &mut src);
+        assert!(out[..tx.written].ends_with(b"content-length: 10\r\n\r\n"));
+        assert_eq!((src.asked, src.room), (1, 0));
+        // not before the answer, though
+        let mut unanswered = server_out(MIN_OUT);
+        let mut never = Counting { asked: 0, room: 1 };
+        assert_eq!(unanswered.tx(T0, &mut out, &mut never).written, 0);
+        assert_eq!(never.asked, 0);
     }
 
     #[test]
@@ -2012,6 +1899,42 @@ mod tests {
         // its peer's close is the upgraded protocol's to hear
         s.rx_closed();
         assert_eq!(s.close(), None);
+    }
+
+    #[test]
+    fn an_upgrade_to_ws_or_h2c_with_a_body_is_refused_as_c_refuses_it() {
+        for head in [
+            &b"POST / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: upgrade\r\nContent-Length: 3\r\n\r\nabc"[..],
+            b"POST /x HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\
+              HTTP2-Settings: AAMAAABk\r\nContent-Length: 3\r\n\r\nabc",
+        ] {
+            let out = refused(head);
+            assert!(
+                out.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+                "{}",
+                out.escape_ascii()
+            );
+        }
+        // one with no body is a request, asking
+        let mut s = server();
+        let asking = b"GET /x HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, HTTP2-Settings\r\n\
+                       Upgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n";
+        assert_eq!(s.rx(T0, asking).event, Some(Event::Request));
+        assert_eq!(s.h2c_asked(), Some(Some(&b"AAMAAABk"[..])));
+        // without the settings, it asks, with none to give
+        let mut n = server();
+        assert_eq!(
+            n.rx(T0, b"GET / HTTP/1.1\r\nUpgrade: h2c\r\n\r\n").event,
+            Some(Event::Request)
+        );
+        assert_eq!(n.h2c_asked(), Some(None));
+        // a ws upgrade, or none, does not
+        let mut w = server();
+        w.rx(T0, UPGRADE);
+        assert_eq!(w.h2c_asked(), None);
+        // nor one answered
+        s.respond(OK2).unwrap();
+        assert_eq!(s.h2c_asked(), None);
     }
 
     #[test]

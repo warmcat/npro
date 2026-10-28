@@ -64,8 +64,9 @@ use crate::Storage;
 use crate::chunked::{self, Chunk, Dechunk};
 use crate::fields::{content_length, transfer_encoding_is_chunked};
 use crate::head::{self, Head, Progress, Refused, Side};
-pub use crate::own::{HeaderRefused, RespondError};
-use crate::own::{Own, check_header};
+use crate::own::Own;
+use crate::transaction::check_header;
+pub use crate::transaction::{HeaderRefused, RespondError};
 
 /// The headers the client writes itself, which the application may not:
 /// `Host`, `Connection`, `Upgrade`, `Content-Length` and

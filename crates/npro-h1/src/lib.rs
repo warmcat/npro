@@ -10,6 +10,8 @@
 //! - [`chunked`]: the chunked transfer coding's framing, shared by client
 //!   and server;
 //! - [`fields`]: what a few header values mean, as C reads them;
+//! - [`transaction`]: the http transaction an h1 server and an h2 stream
+//!   share, apart from its framing;
 //! - [`server`]: an h1 server connection's transactions;
 //! - [`client`]: an h1 client connection's transaction;
 //! - [`uri`]: a URL a client connects to, and a reference resolved
@@ -30,6 +32,7 @@ mod own;
 pub mod server;
 pub mod table;
 pub mod token;
+pub mod transaction;
 pub mod uri;
 
 pub use own::Storage;

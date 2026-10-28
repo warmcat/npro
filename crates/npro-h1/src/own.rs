@@ -1,6 +1,8 @@
 //! Bytes a connection writes itself, a status line and headers, held until
 //! they have gone.
 
+use crate::transaction::{RespondError, check_header, decimal};
+
 /// The storage an h1 connection works in, the caller's: where the peer's
 /// head is parsed, and where the head the connection writes is composed.
 ///
@@ -17,98 +19,6 @@ pub struct Storage<S> {
     /// The head the connection writes, held until it has gone.
     pub out: S,
 }
-
-/// Why one of the application's headers is refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HeaderRefused {
-    /// Its name is empty or not an RFC 9110 token.
-    Name,
-    /// Its value has a CR, LF or NUL.
-    Value,
-    /// It is one the connection writes itself, those the message's
-    /// framing and the connection's fate depend on.  Sent by the
-    /// application as well, the peer could read the message's framing
-    /// differently from how it is sent.
-    Reserved,
-}
-
-impl core::fmt::Display for HeaderRefused {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::Name => "a header name is not a token",
-            Self::Value => "a header value has a CR, LF or NUL",
-            Self::Reserved => "a header the connection writes itself",
-        })
-    }
-}
-
-impl core::error::Error for HeaderRefused {}
-
-/// Whether `c` may be in an RFC 9110 token: `tchar`.
-const fn is_tchar(c: u8) -> bool {
-    c.is_ascii_alphanumeric()
-        || matches!(
-            c,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
-}
-
-/// Checks one of the application's headers: a token for a name, a value
-/// that cannot end its line early, and none of `reserved`, the ones the
-/// connection writes itself.
-pub(crate) fn check_header(
-    name: &[u8],
-    value: &[u8],
-    reserved: &[&[u8]],
-) -> Result<(), HeaderRefused> {
-    if name.is_empty() || !name.iter().all(|c| is_tchar(*c)) {
-        return Err(HeaderRefused::Name);
-    }
-    if value.iter().any(|c| matches!(c, b'\r' | b'\n' | b'\0')) {
-        return Err(HeaderRefused::Value);
-    }
-    if reserved.iter().any(|r| name.eq_ignore_ascii_case(r)) {
-        return Err(HeaderRefused::Reserved);
-    }
-    Ok(())
-}
-
-/// Why a head cannot be composed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RespondError {
-    /// It is not the time for one: there is nothing to answer, or it is
-    /// answered already.
-    NotNow,
-    /// The head does not fit in [`Storage::out`].
-    TooLong,
-    /// One of the application's headers is refused.
-    Header(HeaderRefused),
-}
-
-impl core::fmt::Display for RespondError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::NotNow => f.write_str("not the time for a head"),
-            Self::TooLong => f.write_str("the head is too long"),
-            Self::Header(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-impl core::error::Error for RespondError {}
 
 /// Bytes the connection writes itself, in the caller's storage, and how
 /// many of them have gone.
@@ -208,24 +118,6 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Own<S> {
     }
 }
 
-/// `v` in decimal, written into the end of `d`.
-pub(crate) fn decimal(v: u64, d: &mut [u8; 20]) -> &[u8] {
-    let mut n = d.len();
-    let mut v = v;
-    loop {
-        n = n.saturating_sub(1);
-        if let Some(slot) = d.get_mut(n) {
-            // v % 10 < 10
-            *slot = b'0'.saturating_add(u8::try_from(v % 10).unwrap_or(0));
-        }
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    d.get(n..).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,12 +137,5 @@ mod tests {
         assert!(!o.pending());
         let mut out = [0u8; 8];
         assert_eq!(o.drain(&mut out), 0);
-    }
-
-    #[test]
-    fn decimals_are_cs() {
-        let mut d = [0u8; 20];
-        assert_eq!(decimal(0, &mut d), b"0");
-        assert_eq!(decimal(u64::MAX, &mut d), b"18446744073709551615");
     }
 }
