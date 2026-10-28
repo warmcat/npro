@@ -283,6 +283,18 @@ impl ServerAccepted {
     pub fn header_lines(&self) -> &[u8] {
         self.line.get(..self.len).unwrap_or_default()
     }
+
+    /// The value of that header alone, for a response that is not h1's
+    /// lines: the `sec-websocket-extensions` of a ws stream over h2.
+    #[must_use]
+    pub fn value(&self) -> &[u8] {
+        let line = self.header_lines();
+        let after_name = line.iter().position(|c| *c == b':').map_or(line, |i| {
+            line.get(i.saturating_add(1)..).unwrap_or_default()
+        });
+        let value = after_name.strip_prefix(b" ").unwrap_or(after_name);
+        value.strip_suffix(b"\r\n").unwrap_or(value)
+    }
 }
 
 /// Why a server will not answer an offer: C drops the connection.

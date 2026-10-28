@@ -201,6 +201,54 @@ pub fn server<S: AsRef<[u8]> + AsMut<[u8]>>(
         .and_then(|n| key.get(..n))
         .ok_or(Refusal::KeyOrHost)?;
 
+    let (protocol, named) = version_and_protocol(t, protocols, default)?;
+    let accept = accept_of(key).ok_or(Refusal::KeyOrHost)?;
+    Ok(Accepted {
+        protocol,
+        named,
+        accept,
+    })
+}
+
+/// Checks an extended CONNECT over h2 asking for ws (RFC 8441 5) against
+/// a server having the subprotocols `protocols`, and `default` for a
+/// request naming none: the version and the protocol, as for h1, with no
+/// key to answer and no `Connection` to check.  The stream's `:method
+/// CONNECT` and `:protocol websocket` are the h2 server's to see.
+/// Returns the subprotocol's index, and whether the request named it.
+///
+/// ```
+/// use npro_h1::table::HeaderTable;
+/// use npro_h1::token::Token;
+/// use npro_ws::handshake::server_h2;
+///
+/// let mut t = HeaderTable::new([0u8; 256]).map_err(|(e, _)| e)?;
+/// t.create(Token::WsVersion, b"13")?;
+/// t.create(Token::WsProtocol, b"echo")?;
+/// assert_eq!(server_h2(&t, &[b"chat", b"echo"], None), Ok((1, true)));
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// The [`Refusal`], whose status C answers with before resetting the
+/// stream.
+pub fn server_h2<S: AsRef<[u8]> + AsMut<[u8]>>(
+    t: &HeaderTable<S>,
+    protocols: &[&[u8]],
+    default: Option<usize>,
+) -> Result<(usize, bool), Refusal> {
+    version_and_protocol(t, protocols, default)
+}
+
+/// The version and subprotocol checks both handshakes share: the index
+/// of the protocol agreed, and whether the request named it.
+fn version_and_protocol<S: AsRef<[u8]> + AsMut<[u8]>>(
+    t: &HeaderTable<S>,
+    protocols: &[&[u8]],
+    default: Option<usize>,
+) -> Result<(usize, bool), Refusal> {
+    let mut buf = [0u8; MAX_KEY];
     match t.copy(Token::WsVersion, &mut buf) {
         Ok(0) => return Err(Refusal::NoVersion),
         Ok(2) if buf.get(..2) == Some(b"13".as_slice()) => {}
@@ -235,13 +283,7 @@ pub fn server<S: AsRef<[u8]> + AsMut<[u8]>>(
         }
         (found.ok_or(Refusal::NoProtocol)?, true)
     };
-
-    let accept = accept_of(key).ok_or(Refusal::KeyOrHost)?;
-    Ok(Accepted {
-        protocol,
-        named,
-        accept,
-    })
+    Ok((protocol, named))
 }
 
 /// The accept a key makes: base64 of the SHA-1 of the key and the GUID.

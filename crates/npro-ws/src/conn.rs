@@ -1333,12 +1333,16 @@ impl<P: Role> Ws<P> {
             // the app's last goes
             Closing::Returned { .. } | Closing::Flushing { .. } | Closing::Closed(_) => None,
             // the answer to ours: done
-            Closing::AwaitingAck { .. } | Closing::WaitingToSend { .. } => {
+            Closing::AwaitingAck { .. } => {
                 self.closing = Closing::Closed(self.role.side().polite_close());
                 self.parse = Parse::Stopped;
                 None
             }
-            Closing::None => {
+            // one of ours still waiting to go is no close the peer saw:
+            // the closes crossed, ours is dropped, and the peer's is
+            // answered with its own, as C answers it
+            // (lws_ws_peer_close_answerable() takes WAITING_TO_SEND_CLOSE)
+            Closing::None | Closing::WaitingToSend { .. } => {
                 if self.ctl.len >= 2 {
                     let code = u16::from_be_bytes([
                         self.ctl.buf.first().copied().unwrap_or(0),
@@ -1518,6 +1522,30 @@ impl<P: Role> Ws<P> {
             }),
         };
         Some(0)
+    }
+
+    /// The application closes the connection, at `now`, with `code` and
+    /// `reason`: C's `lws_close_reason()` and the close that follows the
+    /// user returning -1.  Our close goes within [`CLOSE_TIMEOUT`], and
+    /// the peer's answer must come within as long again, or the
+    /// connection is dropped.  A close already under way stands, and a
+    /// reason that does not fit a control frame with its code is left
+    /// out.
+    ///
+    /// ```
+    /// use npro_core::time::Instant;
+    /// use npro_h1::server::NoPayload;
+    /// use npro_ws::conn::Ws;
+    ///
+    /// let now = Instant::from_micros(1_000_000);
+    /// let mut ws = Ws::server(b"", now);
+    /// ws.close_with(now, 1001, b"bye");
+    /// let mut out = [0u8; 16];
+    /// let n = ws.tx(now, &mut out, &mut NoPayload);
+    /// assert_eq!(&out[..n], b"\x88\x05\x03\xe9bye");
+    /// ```
+    pub fn close_with(&mut self, now: Instant, code: u16, reason: &[u8]) {
+        self.begin_close(now, code, reason);
     }
 
     /// The application is done, at `now`: the connection closes once what
@@ -1751,6 +1779,22 @@ mod tests {
         let mut out = [0u8; 64];
         let n = ws.tx(T0, &mut out, &mut Nothing);
         (out, n)
+    }
+
+    #[test]
+    fn a_peer_close_while_ours_waits_is_answered_with_the_peers_and_ours_dropped() {
+        let mut ws = Ws::server(b"", T0);
+        ws.close_with(T0, 1001, b"bye");
+        assert!(ws.wants_write());
+        // the transport took nothing: the peer's close arrives first,
+        // and the closes crossed (C's api-test-sansio, H2WS_CROSSED)
+        let mut frame = *b"\x88\x82\0\0\0\0\x03\xe8";
+        let rx = ws.rx(T0, &mut frame, &mut []);
+        assert!(matches!(rx.event, Some(Event::PeerClose(_))));
+        let mut out = [0u8; 16];
+        let n = ws.tx(T0, &mut out, &mut Nothing);
+        assert_eq!(&out[..n], b"\x88\x02\x03\xe8");
+        assert_eq!(ws.close(), Some(Close::Shutdown));
     }
 
     #[test]
