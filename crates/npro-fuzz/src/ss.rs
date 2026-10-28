@@ -11,7 +11,7 @@ use npro_io::tls::NoTls;
 use npro_ss::access::{MAX_LINE, Record};
 use npro_ss::event::{End, Ended, Filled, Kind, Resp, Response, Tx, Txn};
 use npro_ss::id::{ConnId, ListenerId, StreamId};
-use npro_ss::policy::{Deflate, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
+use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
 use npro_ss::ss::{AcceptError, CallError, ConnStorage, ConnectError, Slot, Ss};
 
 use crate::targets::{control, finding};
@@ -95,6 +95,7 @@ fn listeners() -> [Listener<'static>; 2] {
             bind: "unix:/h1",
             tls: Tls::Plain,
             h1: Config::default(),
+            h2: H2::Off,
             vhosts: &H1_VHOSTS,
         },
         Listener {
@@ -102,6 +103,7 @@ fn listeners() -> [Listener<'static>; 2] {
             bind: "unix:/ws",
             tls: Tls::Plain,
             h1: Config::default(),
+            h2: H2::Off,
             vhosts: &WS_VHOSTS,
         },
     ]
@@ -123,6 +125,7 @@ fn slot() -> Slot<(), Vec<u8>, SeededRandom> {
             rx: Vec::new(),
             tx: Vec::new(),
         },
+        h2: Vec::new(),
     })
 }
 

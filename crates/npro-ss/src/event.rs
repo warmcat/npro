@@ -12,11 +12,13 @@ use core::time::Duration;
 use npro_core::random::Random;
 use npro_core::time::Instant;
 use npro_h1::client::Client;
-use npro_h1::head::Version;
+use npro_h1::head;
 use npro_h1::server::{self, Response as H1Response, Server, TxSource};
 use npro_h1::table::{Fragments, HeaderTable};
 use npro_h1::token::{Lookup, Token, lookup};
-use npro_io::conn::RoleMut;
+use npro_h2::frame::StreamId as Sid;
+use npro_h2::server::{self as h2, Server as H2Server};
+use npro_io::conn::{RoleMut, TxTarget};
 use npro_io::driver::Driver;
 use npro_io::tls::RecordLayer;
 use npro_ws::conn::Kind as WsKind;
@@ -284,10 +286,35 @@ impl core::fmt::Display for RespondError {
 
 impl core::error::Error for RespondError {}
 
-/// A request in hand: [`Kind::ServerTxn`].
+/// The role a request is in hand on.
+#[derive(Debug)]
+pub(crate) enum On<'a, S> {
+    /// The h1 server, whose one request it is.
+    H1(&'a mut Server<S>),
+    /// An h2 server, on this stream of its.
+    H2 {
+        server: &'a mut H2Server<S>,
+        sid: Sid,
+    },
+}
+
+/// The protocol a request came in on: [`Txn::version`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version {
+    /// HTTP/1.0.
+    Http10,
+    /// HTTP/1.1, which a later 1.x is answered as (RFC 9110 2.5).
+    Http11,
+    /// HTTP/2, on a stream of an h2 connection.
+    Http2,
+}
+
+/// A request in hand: [`Kind::ServerTxn`].  The same whichever protocol
+/// carries it: h1's one request at a time, or a stream of an h2
+/// connection, each stream a stream of npro-ss's own.
 #[derive(Debug)]
 pub struct Txn<'a, S> {
-    pub(crate) server: &'a mut Server<S>,
+    pub(crate) on: On<'a, S>,
     pub(crate) listener: &'a Listener<'a>,
     /// The vhost, among the listener's.
     pub(crate) vhost: usize,
@@ -328,15 +355,20 @@ const METHODS: [(Token, &[u8]); 8] = [
 const MAX_NAME: usize = 64;
 
 impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
-    const fn table(&self) -> &HeaderTable<S> {
-        self.server.request()
+    /// The request's headers.  `None` only if the stream went while the
+    /// request was in hand, which an h2 server's peer can do with a
+    /// `RST_STREAM` the server took before the handle was made: then
+    /// there is nothing to read, and nothing answers.
+    fn table(&self) -> Option<&HeaderTable<S>> {
+        match &self.on {
+            On::H1(s) => Some(s.request()),
+            On::H2 { server, sid } => server.request(*sid),
+        }
     }
 
     fn method_token(&self) -> Option<(Token, &'static [u8])> {
-        METHODS
-            .iter()
-            .copied()
-            .find(|(t, _)| self.table().is_present(*t))
+        let t = self.table()?;
+        METHODS.iter().copied().find(|(tok, _)| t.is_present(*tok))
     }
 
     /// The request's method, uppercase.
@@ -351,7 +383,7 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
     /// reaches a stream: npro-ss refuses it, [`Kind::UpgradeRefused`].)
     #[must_use]
     pub fn path(&self) -> Option<&[u8]> {
-        request_path(self.table())
+        request_path(self.table()?)
     }
 
     /// The listener the request came in on.
@@ -367,17 +399,26 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
         self.peer
     }
 
-    /// The version the request asked in.
+    /// The protocol the request came in on, for the access log's line.
     #[must_use]
     pub const fn version(&self) -> Version {
-        self.server.version()
+        match &self.on {
+            On::H1(s) => match s.version() {
+                head::Version::Http10 => Version::Http10,
+                head::Version::Http11 => Version::Http11,
+            },
+            On::H2 { .. } => Version::Http2,
+        }
     }
 
     /// The stream may take `d` from now to begin its answer, instead of
     /// the connection's content timeout: for a script spawned to answer,
     /// C's `cgi-timeout`.
     pub fn answer_within(&mut self, d: Duration) {
-        self.server.answer_within(self.now, d);
+        match &mut self.on {
+            On::H1(s) => s.answer_within(self.now, d),
+            On::H2 { server, sid } => server.answer_within(*sid, self.now, d),
+        }
     }
 
     /// The vhost the request is for: the one its `Host` named, or the
@@ -412,7 +453,8 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
     /// `&`.
     #[must_use]
     pub fn args(&self) -> Fragments<'_> {
-        self.table().fragments(Token::UriArgs)
+        self.table()
+            .map_or(Fragments::none(), |t| t.fragments(Token::UriArgs))
     }
 
     /// The request's arguments put back together as a query, `?a=1&b=2`,
@@ -433,7 +475,7 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
     /// as C's custom headers are.
     #[must_use]
     pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
-        header(self.table(), name)
+        header(self.table()?, name)
     }
 
     /// Answers the request: the vhost's headers, then the route's, then
@@ -446,7 +488,8 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
     ///
     /// [`RespondError`], and the request is still unanswered.
     pub fn respond(&mut self, r: Response<'_>) -> Result<(), RespondError> {
-        respond(self.server, self.own_headers(), r)
+        let own = self.own_headers();
+        respond(&mut self.on, own, r)
     }
 
     /// Answers the request with C's status page for `code`, under the
@@ -475,9 +518,15 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
         let own = self.own_headers();
         let mut all: [(&[u8], &[u8]); MAX_HEADERS] = [(&[], &[]); MAX_HEADERS];
         let n = gather(&mut all, own, &[])?;
-        self.server
-            .status(self.now, code, all.get(..n).unwrap_or_default())
-            .map_err(RespondError::Refused)
+        let headers = all.get(..n).unwrap_or_default();
+        match &mut self.on {
+            On::H1(s) => s
+                .status(self.now, code, headers)
+                .map_err(RespondError::Refused),
+            On::H2 { server, sid } => server
+                .status(*sid, self.now, code, headers)
+                .map_err(|e| RespondError::Refused(as_h1(e))),
+        }
     }
 
     /// Answers the request with a redirect to `location`, with `code`
@@ -491,9 +540,15 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
         let own = self.own_headers();
         let mut all: [(&[u8], &[u8]); MAX_HEADERS] = [(&[], &[]); MAX_HEADERS];
         let n = gather(&mut all, own, &[])?;
-        self.server
-            .redirect(self.now, code, location, all.get(..n).unwrap_or_default())
-            .map_err(RespondError::Refused)
+        let headers = all.get(..n).unwrap_or_default();
+        match &mut self.on {
+            On::H1(s) => s
+                .redirect(self.now, code, location, headers)
+                .map_err(RespondError::Refused),
+            On::H2 { server, sid } => server
+                .redirect(*sid, self.now, code, location, headers)
+                .map_err(|e| RespondError::Refused(as_h1(e))),
+        }
     }
 
     /// The vhost's headers and the route's.
@@ -551,22 +606,37 @@ fn gather<'a>(
     Ok(n)
 }
 
-/// Answers `server`'s request with `r`, after its `own` headers.
+/// Answers the request in hand `on` with `r`, after its `own` headers.
 pub(crate) fn respond<S: AsRef<[u8]> + AsMut<[u8]>>(
-    server: &mut Server<S>,
+    on: &mut On<'_, S>,
     own: Own<'_>,
     r: Response<'_>,
 ) -> Result<(), RespondError> {
     let mut all: [(&[u8], &[u8]); MAX_HEADERS] = [(&[], &[]); MAX_HEADERS];
     let n = gather(&mut all, own, r.headers)?;
-    server
-        .respond(H1Response {
-            status: r.status,
-            content_type: r.content_type,
-            content_length: r.content_length,
-            headers: all.get(..n).unwrap_or_default(),
-        })
-        .map_err(RespondError::Refused)
+    let r = H1Response {
+        status: r.status,
+        content_type: r.content_type,
+        content_length: r.content_length,
+        headers: all.get(..n).unwrap_or_default(),
+    };
+    match on {
+        On::H1(s) => s.respond(r).map_err(RespondError::Refused),
+        On::H2 { server, sid } => server
+            .respond(*sid, &r)
+            .map_err(|e| RespondError::Refused(as_h1(e))),
+    }
+}
+
+/// An h2 stream's refusal of a response, which says what the h1 server's
+/// says, as the h1 server's: one error for the application, whichever
+/// carries the request.
+const fn as_h1(e: h2::RespondError) -> server::RespondError {
+    match e {
+        h2::RespondError::NotNow => server::RespondError::NotNow,
+        h2::RespondError::TooLong => server::RespondError::TooLong,
+        h2::RespondError::Header(h) => server::RespondError::Header(h),
+    }
 }
 
 /// How much of its payload a stream gave, and whether that was the last.
@@ -596,6 +666,8 @@ pub struct Tx<'a, S, R, T> {
     pub(crate) want: &'a mut TxWant,
     pub(crate) payload: Payload,
     pub(crate) now: Instant,
+    /// Which stream of the connection's the payload is for.
+    pub(crate) target: TxTarget,
 }
 
 /// The stream's payload, pulled by the connection through `f`.
@@ -649,6 +721,7 @@ where
             want,
             payload,
             now,
+            target,
         } = self;
         if let TxWant::Message(len) = *want {
             let kind = match payload {
@@ -656,10 +729,14 @@ where
                 Payload::Binary => WsKind::Binary,
             };
             // busy with the one going: it goes on, this one waits
-            let begun = match driver.conn().role_mut() {
-                RoleMut::WsServer(ws) => ws.send(kind, len).is_ok(),
-                RoleMut::WsClient(ws) => ws.send(kind, len).is_ok(),
-                RoleMut::H1Server(_) | RoleMut::H1Client(_) | RoleMut::Raw(_) => false,
+            let begun = match (driver.conn().role_mut(), target) {
+                (RoleMut::WsServer(ws), _) => ws.send(kind, len).is_ok(),
+                (RoleMut::WsClient(ws), _) => ws.send(kind, len).is_ok(),
+                (RoleMut::H2Server(s), TxTarget::Stream(sid)) => {
+                    s.ws_mut(sid).is_some_and(|ws| ws.send(kind, len).is_ok())
+                }
+                (RoleMut::H1Server(_) | RoleMut::H1Client(_) | RoleMut::Raw(_), _)
+                | (RoleMut::H2Server(_), TxTarget::Connection) => false,
             };
             if begun {
                 *want = TxWant::Wanted;
@@ -671,12 +748,21 @@ where
             last: false,
             total: 0,
         };
-        driver.request_write();
+        driver.request_write_for(target);
         // what it wants of the adapter is the adapter's to ask
         let _ = driver.want(now, &mut pull);
         if pull.last {
-            if let RoleMut::H1Server(s) = driver.conn().role_mut() {
-                s.complete(now);
+            match (driver.conn().role_mut(), target) {
+                (RoleMut::H1Server(s), _) => s.complete(now),
+                (RoleMut::H2Server(s), TxTarget::Stream(sid)) => s.complete(sid, now),
+                (
+                    RoleMut::H1Client(_)
+                    | RoleMut::WsServer(_)
+                    | RoleMut::WsClient(_)
+                    | RoleMut::Raw(_),
+                    _,
+                )
+                | (RoleMut::H2Server(_), TxTarget::Connection) => {}
             }
             *want = TxWant::Idle;
         } else if pull.asked && pull.total == 0 {

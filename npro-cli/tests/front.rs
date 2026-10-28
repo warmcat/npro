@@ -27,7 +27,7 @@ mod front {
     use npro_io::threads::{Stop, Workers};
     use npro_proxy::Upstream;
     use npro_ss::id::ListenerId;
-    use npro_ss::policy::{Listener, Match, Route, Tls, Vhost, Ws};
+    use npro_ss::policy::{H2, Listener, Match, Route, Tls, Vhost, Ws};
 
     /// A directory of files to serve, `name`'s own: its path, leaked for
     /// the policy.
@@ -173,6 +173,7 @@ mod front {
                 bind: "127.0.0.1:0",
                 tls: Tls::Plain,
                 h1: Config::default(),
+                h2: H2::Off,
                 vhosts,
             },
         )
@@ -617,6 +618,7 @@ mod front {
                 bind: "127.0.0.1:0",
                 tls: Tls::Plain,
                 h1: Config::default(),
+                h2: H2::Off,
                 vhosts,
             },
         )

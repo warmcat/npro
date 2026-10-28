@@ -37,6 +37,7 @@ allow = [
 	"npro-certdist",
 	"npro-core",
 	"npro-h1",
+	"npro-h2",
 	"npro-json",
 	"npro-ws",
 	"npro-io",

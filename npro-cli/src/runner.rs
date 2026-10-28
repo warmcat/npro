@@ -278,6 +278,7 @@ impl Bound<'_> {
                         rx: vec![0; records],
                         tx: vec![0; records],
                     },
+                    h2: Vec::new(),
                 })
             })
             .collect();

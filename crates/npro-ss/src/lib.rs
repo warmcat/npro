@@ -22,7 +22,8 @@
 //! So far it is the server's half: listeners, each with its vhosts and
 //! their routes, the streams accepted on them, a request's head in, routed
 //! to its vhost and route, and its response out, and ws taken on as the
-//! route says.  Client streams come next.
+//! route says; over h1, or over h2 where the listener takes it, each h2
+//! stream a stream of its own.  Client streams come next.
 //!
 //! ```
 //! use npro_core::random::SeededRandom;
@@ -32,7 +33,7 @@
 //! use npro_io::driver::{Buffers, NetBuffers, Want};
 //! use npro_ss::event::{Filled, Kind, Response};
 //! use npro_ss::id::ListenerId;
-//! use npro_ss::policy::{Listener, Match, Route, Tls, Vhost, Ws};
+//! use npro_ss::policy::{H2, Listener, Match, Route, Tls, Vhost, Ws};
 //! use npro_ss::ss::{ConnStorage, Slot, Ss};
 //!
 //! let listeners = [Listener {
@@ -40,6 +41,7 @@
 //!     bind: "[::]:8080",
 //!     tls: Tls::Plain,
 //!     h1: Config::default(),
+//!     h2: H2::Off,
 //!     vhosts: &[Vhost {
 //!         name: "example.com",
 //!         routes: &[Route {
@@ -57,6 +59,7 @@
 //!     h1: Storage { table: vec![0u8; 1024], out: vec![0u8; 512] },
 //!     bufs: Buffers { rx: vec![0u8; 1024], tx: vec![0u8; 1024], inflate: Vec::new() },
 //!     net: NetBuffers { rx: Vec::new(), tx: Vec::new() },
+//!     h2: Vec::new(),
 //! };
 //! let mut slots: Vec<Slot<(), Vec<u8>, SeededRandom>> = (0..4).map(|_| Slot::new(storage())).collect();
 //! let mut ss = Ss::new(&listeners, &mut slots)?;

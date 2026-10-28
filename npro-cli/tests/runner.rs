@@ -24,7 +24,7 @@ mod runner {
     use npro_io::threads::{Jobs, Stop, Workers};
     use npro_ss::event::{Filled, Kind, Response};
     use npro_ss::id::ListenerId;
-    use npro_ss::policy::{Listener, Match, Route, Tls, Vhost, Ws};
+    use npro_ss::policy::{H2, Listener, Match, Route, Tls, Vhost, Ws};
     use rustls::pki_types::{CertificateDer, ServerName};
     use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
@@ -82,6 +82,7 @@ mod runner {
             bind: "127.0.0.1:0",
             tls,
             h1: Config::default(),
+            h2: H2::Off,
             vhosts: &VHOSTS,
         }
     }

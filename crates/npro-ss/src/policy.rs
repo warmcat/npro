@@ -1,8 +1,9 @@
 //! What the policy gives npro-ss, as Rust types.
 //!
 //! So far, a server's: its listeners, each with where it binds, whether
-//! it is tls and with what, how its h1 takes requests, and the vhosts it
-//! serves; each vhost with the routes a request's path is matched
+//! it is tls and with what, how its h1 takes requests, whether its
+//! connections may be h2 and how, and the vhosts it serves; each vhost
+//! with the routes a request's path is matched
 //! against, and the headers every response carries; each route with what
 //! serves it, by name, and whether a request for ws on it is taken.  JSON
 //! (`npro-json`) is one way to make them, Rust code another; npro-ss sees
@@ -14,6 +15,7 @@
 //! route by the longest path that matches.
 
 use npro_h1::server::Config as H1Config;
+use npro_h2::server::Config as H2Config;
 
 /// The most vhosts a listener serves.
 pub const MAX_VHOSTS: usize = 256;
@@ -26,13 +28,14 @@ pub const MAX_ROUTES: usize = 1024;
 ///
 /// ```
 /// use npro_h1::server::Config;
-/// use npro_ss::policy::{Listener, Match, Route, Tls, Vhost, Ws};
+/// use npro_ss::policy::{H2, Listener, Match, Route, Tls, Vhost, Ws};
 ///
 /// let l = Listener {
 ///     name: "www",
 ///     bind: "[::]:8080",
 ///     tls: Tls::Plain,
 ///     h1: Config::default(),
+///     h2: H2::Off,
 ///     vhosts: &[Vhost {
 ///         name: "example.com",
 ///         routes: &[Route {
@@ -60,9 +63,48 @@ pub struct Listener<'p> {
     /// How its h1 takes requests: header limits, timeouts, the most a body
     /// may be.
     pub h1: H1Config,
+    /// Whether its connections may be h2, and how.
+    pub h2: H2,
     /// The vhosts it serves, at least one and at most [`MAX_VHOSTS`]: a
     /// request goes to the one its `Host` names, or to the first.
     pub vhosts: &'p [Vhost<'p>],
+}
+
+/// Whether a listener's connections may be h2, and how: C's vhost with
+/// h2 built in, its ALPN offering `h2`, and its
+/// `LWS_SERVER_OPTION_H2_PRIOR_KNOWLEDGE`.
+///
+/// ```
+/// use npro_h2::server::Config;
+/// use npro_ss::policy::H2;
+///
+/// assert!(H2::Off.config().is_none());
+/// assert_eq!(H2::Negotiated(Config::new()).config(), Some(&Config::new()));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum H2 {
+    /// They are not: h1, and ws from it.
+    Off,
+    /// They are when the peer asks for it: by ALPN on a tls listener,
+    /// by the h2c upgrade (RFC 7540 3.2) on a plain one.  The connection
+    /// starts as h1 and becomes h2, under this configuration.
+    Negotiated(H2Config),
+    /// They are from the first byte, on a plain listener: the peer knows
+    /// beforehand (RFC 9113 3.3), as `curl --http2-prior-knowledge` does.
+    /// Not on a tls listener, where ALPN decides: [`crate::ss::Ss::new`]
+    /// refuses that.
+    PriorKnowledge(H2Config),
+}
+
+impl H2 {
+    /// The h2 configuration, if h2 is taken at all.
+    #[must_use]
+    pub const fn config(&self) -> Option<&H2Config> {
+        match self {
+            Self::Off => None,
+            Self::Negotiated(c) | Self::PriorKnowledge(c) => Some(c),
+        }
+    }
 }
 
 /// Whether a listener's connections are tls.

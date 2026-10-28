@@ -19,7 +19,7 @@ mod ss_client_replay {
     use npro_io::driver::{Buffers, NetBuffers, Want};
     use npro_ss::event::{End, Kind};
     use npro_ss::id::{ConnId, StreamId};
-    use npro_ss::policy::{Listener, Tls, Vhost};
+    use npro_ss::policy::{H2, Listener, Tls, Vhost};
     use npro_ss::ss::{ConnStorage, Slot, Ss};
     use npro_test::{StepKind, Transcript, vendored};
 
@@ -70,6 +70,7 @@ mod ss_client_replay {
                 rx: Vec::new(),
                 tx: Vec::new(),
             },
+            h2: Vec::new(),
         })]
     }
 
@@ -150,6 +151,7 @@ mod ss_client_replay {
             bind: "unix:/none",
             tls: Tls::Plain,
             h1: Config::default(),
+            h2: H2::Off,
             vhosts: &VHOSTS,
         }];
         let mut slots = slots();

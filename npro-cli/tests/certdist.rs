@@ -30,7 +30,7 @@ mod certdist {
     use npro_io::tls::rustls::RustlsAny;
     use npro_ss::event::{End, Filled, Kind};
     use npro_ss::id::{ListenerId, StreamId};
-    use npro_ss::policy::{Deflate, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
+    use npro_ss::policy::{H2, Deflate, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
     use npro_ss::ss::{ConnStorage, Slot, Ss};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::server::WebPkiClientVerifier;
@@ -118,6 +118,7 @@ mod certdist {
                 key: "made in the test",
             },
             h1: Config::default(),
+            h2: H2::Off,
             vhosts: &VHOSTS,
         }
     }
@@ -151,6 +152,7 @@ mod certdist {
                         rx: vec![0; 20480],
                         tx: vec![0; 20480],
                     },
+                    h2: Vec::new(),
                 })
             })
             .collect()
@@ -274,6 +276,7 @@ mod certdist {
             bind: "127.0.0.1:0",
             tls: Tls::Server { cert, key },
             h1: Config::default(),
+            h2: H2::Off,
             vhosts: &VHOSTS,
         }];
         let mut identities = Identities::new();

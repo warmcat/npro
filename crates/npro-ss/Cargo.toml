@@ -15,7 +15,10 @@ repository.workspace   = true
 npro-core.workspace = true
 npro-h1.workspace   = true
 npro-ws.workspace   = true
-npro-io.workspace   = true
+# the h2 server's config and stream ids reach the policy and the events
+npro-h2             = { workspace = true, features = ["ws"] }
+# h2 is always on: a stream is served the same whichever carries it
+npro-io             = { workspace = true, features = ["h2"] }
 
 [dev-dependencies]
 npro-core = { workspace = true, features = ["replay"] }

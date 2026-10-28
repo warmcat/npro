@@ -9,8 +9,14 @@
 //! The applications are C's, written against SS2's events and calls: the
 //! `sansio` vhost, answering `sansio ok` to h1 and echoing ws messages,
 //! destroying its stream once `Bye` has gone, its ws handshake done by
-//! npro-ss as the listener says; and the `sansio-uri` vhost, answering
-//! with the request's path and arguments.
+//! npro-ss as the listener says; the `sansio-uri` vhost, answering with
+//! the request's path and arguments, over h1, h2c or h2; and the
+//! `sansio-h2ws` vhost, echoing ws messages over h2 and closing with
+//! 1001 `bye` on `Close`.  An h2 stream is a stream of its own slot, told
+//! and answered as an h1 one is.  In `h2-ws-close-crossed` C's transport
+//! took nothing between the `Close` message and the peer's close, so that
+//! the closes crossed: the replay asks the streams for nothing there, and
+//! the next step's bytes go in before it asks again.
 
 #![expect(
     unused_crate_dependencies,
@@ -28,10 +34,11 @@ mod ss_server_replay {
     use npro_h1::server::Config;
     use npro_h1::table::DEFAULT_CAPACITY;
     use npro_h1::token::Token;
+    use npro_h2::server::Config as H2Config;
     use npro_io::driver::{Buffers, NetBuffers, Want};
     use npro_ss::event::{End, Filled, Kind, Response, Txn};
     use npro_ss::id::{ConnId, ListenerId};
-    use npro_ss::policy::{Deflate, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
+    use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
     use npro_ss::ss::{ConnStorage, Slot, Ss};
     use npro_test::{StepKind, Transcript, vendored};
     use npro_ws::pmd;
@@ -44,6 +51,9 @@ mod ss_server_replay {
     /// The `sansio` vhost's ws subprotocols, the first taken by default.
     const PROTOCOLS: [&[u8]; 2] = [b"http", b"echo"];
 
+    /// The `sansio-h2ws` vhost's: `echo` alone.
+    const H2WS_PROTOCOLS: [&[u8]; 1] = [b"echo"];
+
     /// Which of C's applications a stream is.
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
     enum Is {
@@ -52,6 +62,8 @@ mod ss_server_replay {
         Sansio,
         /// The `sansio-uri` vhost.
         Uri,
+        /// The `sansio-h2ws` vhost.
+        H2Ws,
     }
 
     /// What an h1 transaction waits on.
@@ -126,10 +138,10 @@ mod ss_server_replay {
         }
     }
 
-    fn listener(is: Is, deflate: Deflate) -> Listener<'static> {
+    fn listener(is: Is, deflate: Deflate, h2: H2) -> Listener<'static> {
         // the sansio-uri vhost's context limits
         let h1 = match is {
-            Is::Sansio => head::Config::new(),
+            Is::Sansio | Is::H2Ws => head::Config::new(),
             Is::Uri => head::Config::new()
                 .with_limit(Token::GetUri, NonZeroU16::new(33).unwrap())
                 .with_limit(Token::UserAgent, NonZeroU16::new(16).unwrap()),
@@ -142,6 +154,12 @@ mod ss_server_replay {
             ws: match is {
                 Is::Sansio => Ws::Taken(WsServer {
                     protocols: &PROTOCOLS,
+                    default: Some(0),
+                    payload: Payload::Text,
+                    deflate,
+                }),
+                Is::H2Ws => Ws::Taken(WsServer {
+                    protocols: &H2WS_PROTOCOLS,
                     default: Some(0),
                     payload: Payload::Text,
                     deflate,
@@ -163,6 +181,7 @@ mod ss_server_replay {
             bind: "unix:/sansio",
             tls: Tls::Plain,
             h1: Config::new(h1),
+            h2,
             vhosts,
         }
     }
@@ -184,6 +203,9 @@ mod ss_server_replay {
                         rx: Vec::new(),
                         tx: Vec::new(),
                     },
+                    // the stock HEADER_TABLE_SIZE, which the transcripts'
+                    // SETTINGS pin
+                    h2: vec![0; 65536],
                 })
             })
             .collect()
@@ -198,6 +220,8 @@ mod ss_server_replay {
         Respond(u64),
         RequestTx,
         RequestTxLen(u64),
+        /// Close the ws with 1001 `bye`: C's `echo` on `Close`.
+        Close,
         Destroy,
     }
 
@@ -213,7 +237,8 @@ mod ss_server_replay {
                 Kind::ServerTxn(mut txn) => {
                     let answered = match user.is {
                         Is::Uri => user.uri(&mut txn),
-                        Is::Sansio => {
+                        // the h2ws vhost serves nothing but ws
+                        Is::Sansio | Is::H2Ws => {
                             user.answer(&mut txn, 10, b"sansio ok\n");
                             true
                         }
@@ -227,7 +252,7 @@ mod ss_server_replay {
                 Kind::Rx { data, end } => {
                     // C's transcripts record what a ws message gave its
                     // application, not a request's body
-                    if user.is == Is::Sansio {
+                    if matches!(user.is, Is::Sansio | Is::H2Ws) {
                         app_rx.extend_from_slice(data);
                     }
                     user.msg.extend_from_slice(data);
@@ -237,13 +262,17 @@ mod ss_server_replay {
                         user.out = b"ok\n".to_vec();
                         user.at = 0;
                         Then::Respond(3)
-                    } else if end == End::Last && user.is == Is::Sansio {
+                    } else if end == End::Last && matches!(user.is, Is::Sansio | Is::H2Ws) {
                         let msg = core::mem::take(&mut user.msg);
-                        user.bye = msg == b"Bye";
-                        let len = u64::try_from(msg.len()).unwrap();
-                        user.out = msg;
-                        user.at = 0;
-                        Then::RequestTxLen(len)
+                        if user.is == Is::H2Ws && msg == b"Close" {
+                            Then::Close
+                        } else {
+                            user.bye = msg == b"Bye";
+                            let len = u64::try_from(msg.len()).unwrap();
+                            user.out = msg;
+                            user.at = 0;
+                            Then::RequestTxLen(len)
+                        }
                     } else {
                         Then::Nothing
                     }
@@ -288,6 +317,7 @@ mod ss_server_replay {
                 }
                 Then::RequestTx => ss.request_tx(stream).unwrap(),
                 Then::RequestTxLen(len) => ss.request_tx_len(stream, len).unwrap(),
+                Then::Close => ss.close(now, stream, 1001, b"bye").unwrap(),
                 Then::Destroy => ss.destroy(now, stream).unwrap(),
             }
         }
@@ -296,7 +326,9 @@ mod ss_server_replay {
 
     /// Reads `input` in and answers what comes, writing the connection's
     /// output a few bytes at a time, until nothing moves; returns what was
-    /// written.
+    /// written.  With `transport` false the connection is not asked what
+    /// it wants, so nothing is pulled or written, and the input is copied
+    /// in as read elsewhere: C's transport took nothing.
     fn pump(
         ss: &mut S<'_>,
         conn: ConnId,
@@ -304,11 +336,16 @@ mod ss_server_replay {
         mut input: &[u8],
         now: Instant,
         app_rx: &mut Vec<u8>,
+        transport: bool,
     ) -> Vec<u8> {
         let mut wrote = Vec::new();
         for _ in 0..100_000 {
             let mut progress = false;
-            if !input.is_empty() {
+            if !input.is_empty() && !transport {
+                let n = ss.received(now, conn, input).unwrap();
+                input = &input[n..];
+                progress |= n > 0;
+            } else if !input.is_empty() {
                 if let Ok(Want::Io(io)) = ss.want(now, conn) {
                     if let Some(room) = io.read {
                         let n = room.len().min(input.len());
@@ -320,6 +357,12 @@ mod ss_server_replay {
                 }
             }
             progress |= events(ss, now, is, app_rx);
+            if !transport {
+                if !progress {
+                    return wrote;
+                }
+                continue;
+            }
             if let Ok(Want::Io(io)) = ss.want(now, conn) {
                 if let Some(w) = io.write {
                     let n = w.len().min(TX_LIMIT);
@@ -335,8 +378,8 @@ mod ss_server_replay {
         panic!("the streams never stop moving");
     }
 
-    fn replay(t: &Transcript, is: Is, deflate: Deflate) {
-        let listeners = [listener(is, deflate)];
+    fn replay(t: &Transcript, is: Is, deflate: Deflate, h2: H2) {
+        let listeners = [listener(is, deflate, h2)];
         let mut slots = slots();
         let mut ss = Ss::new(&listeners, &mut slots).unwrap();
         let time = |t_us: u64| Instant::from_micros(t.t0_us.checked_add(t_us).unwrap());
@@ -344,6 +387,9 @@ mod ss_server_replay {
         let conn = ss
             .accepted(time(start), ListenerId::new(0), None, None)
             .unwrap();
+        // whether the step before took nothing: then this one's bytes go
+        // in before the connection is asked anything, as C's did
+        let mut withheld = false;
         let mut steps = t.steps.iter().peekable();
         while let Some(step) = steps.next() {
             let StepKind::Rx(rx) = &step.kind else {
@@ -359,9 +405,21 @@ mod ss_server_replay {
                 }
                 steps.next();
             }
-            // C's run had nothing fall due: nor may npro's
+            // C's transport took nothing while the closes crossed
+            let transport = !(t.case == "h2-ws-close-crossed" && want.is_empty());
+            // C's run had nothing fall due: nor may npro's; asking the
+            // connection pulls, which a step after one that withheld the
+            // transport may not do before its bytes are in: the driver's
+            // replay of that case checks it
             let now = time(step.t_us);
-            if let Ok(Want::Io(io)) = ss.want(now, conn) {
+            if withheld {
+                assert_eq!(
+                    ss.received(now, conn, rx).unwrap(),
+                    rx.len(),
+                    "{}: no room",
+                    t.case
+                );
+            } else if let Ok(Want::Io(io)) = ss.want(now, conn) {
                 assert!(
                     io.until.is_none_or(|u| u > now),
                     "{} at {}us: a deadline passed",
@@ -369,8 +427,10 @@ mod ss_server_replay {
                     step.t_us
                 );
             }
+            let input: &[u8] = if withheld { &[] } else { rx };
+            withheld = !transport;
             let mut app_rx = Vec::new();
-            let got = pump(&mut ss, conn, is, rx, now, &mut app_rx);
+            let got = pump(&mut ss, conn, is, input, now, &mut app_rx, transport);
             assert_eq!(
                 got.escape_ascii().to_string(),
                 want.escape_ascii().to_string(),
@@ -412,13 +472,14 @@ mod ss_server_replay {
             "ws-server-close-when-flushed",
             "ws-server-huge-frame",
         ] {
-            replay(&transcript(&all, case), Is::Sansio, Deflate::Off);
+            replay(&transcript(&all, case), Is::Sansio, Deflate::Off, H2::Off);
         }
         // the vhost that takes permessage-deflate
         replay(
             &transcript(&all, "ws-server-pmd-rsv1-continuation"),
             Is::Sansio,
             Deflate::Offered,
+            H2::Off,
         );
     }
 
@@ -447,7 +508,7 @@ mod ss_server_replay {
             "h1-short-answer",
             "h1-body-done",
         ] {
-            replay(&transcript(&all, case), Is::Uri, Deflate::Off);
+            replay(&transcript(&all, case), Is::Uri, Deflate::Off, H2::Off);
         }
     }
 
@@ -456,7 +517,44 @@ mod ss_server_replay {
     fn cs_connect_transcripts_replay_through_a_stream() {
         let all = vendored().unwrap();
         for case in ["h1-connect-unmounted", "h1-connect-other-target"] {
-            replay(&transcript(&all, case), Is::Uri, Deflate::Off);
+            replay(&transcript(&all, case), Is::Uri, Deflate::Off, H2::Off);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "reads the transcripts: native runs keep it")]
+    fn cs_h2_server_transcripts_replay_through_a_stream() {
+        let all = vendored().unwrap();
+        // C's stock h2 configuration, which the transcripts' SETTINGS pin
+        let stock = H2Config::new();
+        // the sansio-uri vhost taking the h2c upgrade on h1
+        for case in ["h2c-upgrade", "h2c-upgrade-with-body"] {
+            replay(
+                &transcript(&all, case),
+                Is::Uri,
+                Deflate::Off,
+                H2::Negotiated(stock),
+            );
+        }
+        // and h2 from the first byte
+        replay(
+            &transcript(&all, "h2-oversized-headers"),
+            Is::Uri,
+            Deflate::Off,
+            H2::PriorKnowledge(stock),
+        );
+        // the sansio-h2ws vhost
+        for case in [
+            "h2-ws-peer-close",
+            "h2-ws-peer-close-skint",
+            "h2-ws-close-crossed",
+        ] {
+            replay(
+                &transcript(&all, case),
+                Is::H2Ws,
+                Deflate::Off,
+                H2::PriorKnowledge(stock),
+            );
         }
     }
 }

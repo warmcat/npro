@@ -13,7 +13,7 @@ mod env {
     use npro_io::driver::{Buffers, NetBuffers, Want};
     use npro_ss::event::Kind;
     use npro_ss::id::ListenerId;
-    use npro_ss::policy::{Listener, Match, Route, Tls, Vhost, Ws};
+    use npro_ss::policy::{H2, Listener, Match, Route, Tls, Vhost, Ws};
     use npro_ss::ss::{ConnStorage, Slot, Ss};
 
     const T0: Instant = Instant::from_micros(1_000_000);
@@ -58,6 +58,7 @@ mod env {
                 rx: Vec::new(),
                 tx: Vec::new(),
             },
+            h2: Vec::new(),
         })
     }
 
@@ -91,6 +92,7 @@ mod env {
             bind: "unix:/www",
             tls,
             h1: Config::default(),
+            h2: H2::Off,
             vhosts: &VHOSTS,
         }];
         let mut slots = vec![slot()];

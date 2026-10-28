@@ -304,8 +304,10 @@ mod driver_replay {
                     Event::H1Server(H1s::Body(_) | H1s::BodyEnd)
                     | Event::H1Client(H1c::BodyEnd)
                     | Event::Ws(WsEvent::Pong(_) | WsEvent::PeerClose(_))
-                    // no transcript has the raw role
-                    | Event::Raw(_) => {}
+                    // no transcript here has the raw role, and the h2
+                    // ones replay in h2_driver_replay
+                    | Event::Raw(_)
+                    | Event::H2Server { .. } => {}
                 }
             }
             if let Want::Io(io) = d.want(now, app) {

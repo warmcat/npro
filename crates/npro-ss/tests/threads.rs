@@ -25,7 +25,7 @@ mod threads {
     use npro_io::threads::{Jobs, Listening, Stop, Workers, bind, serve};
     use npro_ss::event::{End, Filled, Kind, Response};
     use npro_ss::id::{ListenerId, StreamId};
-    use npro_ss::policy::{Deflate, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
+    use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
     use npro_ss::ss::{ConnStorage, Slot, Ss};
 
     /// A stream's own state: what it has to send.
@@ -76,6 +76,7 @@ mod threads {
             bind,
             tls: Tls::Plain,
             h1: Config::default(),
+            h2: H2::Off,
             vhosts: &VHOSTS,
         }
     }
@@ -97,6 +98,7 @@ mod threads {
                         rx: Vec::new(),
                         tx: Vec::new(),
                     },
+                    h2: Vec::new(),
                 })
             })
             .collect()

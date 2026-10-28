@@ -38,9 +38,8 @@ use core::fmt::{self, Write};
 use core::net::IpAddr;
 
 use npro_core::time::Civil;
-use npro_h1::head::Version;
 
-use crate::event::{Ended, Txn};
+use crate::event::{Ended, Txn, Version};
 
 /// The longest peer: an IPv6 address written with an IPv4 tail.
 const PEER_MAX: usize = 45;
@@ -296,6 +295,7 @@ impl Cursor<'_> {
         self.bytes(match txn.version() {
             Version::Http10 => b" HTTP/1.0\"",
             Version::Http11 => b" HTTP/1.1\"",
+            Version::Http2 => b" HTTP/2\"",
         });
     }
 }

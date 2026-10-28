@@ -15,7 +15,7 @@ mod proxy {
     };
     use npro_ss::event::{Filled, Kind};
     use npro_ss::id::{ConnId, ListenerId, StreamId};
-    use npro_ss::policy::{Listener, Match, Route, Tls, Vhost, Ws};
+    use npro_ss::policy::{H2, Listener, Match, Route, Tls, Vhost, Ws};
     use npro_ss::ss::{ConnStorage, Slot, Ss};
 
     const T0: Instant = Instant::from_micros(1_000_000);
@@ -93,6 +93,7 @@ mod proxy {
                         rx: Vec::new(),
                         tx: Vec::new(),
                     },
+                    h2: Vec::new(),
                 })
             })
             .collect()
@@ -336,6 +337,7 @@ mod proxy {
             bind: "unix:/test",
             tls: Tls::Plain,
             h1: Config::default(),
+            h2: H2::Off,
             vhosts: &VHOSTS,
         }];
         let mut sl = slots(scripts.len().max(1).saturating_add(1));

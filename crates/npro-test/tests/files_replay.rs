@@ -19,7 +19,7 @@ mod files_replay {
     use npro_io::driver::{Buffers, NetBuffers, Want};
     use npro_ss::event::{Filled, Kind};
     use npro_ss::id::{ConnId, ListenerId};
-    use npro_ss::policy::{Listener, Match, Route, Tls, Vhost, Ws};
+    use npro_ss::policy::{H2, Listener, Match, Route, Tls, Vhost, Ws};
     use npro_ss::ss::{ConnStorage, Slot, Ss};
     use npro_test::{StepKind, Transcript, vendored};
 
@@ -108,6 +108,7 @@ mod files_replay {
                 rx: Vec::new(),
                 tx: Vec::new(),
             },
+            h2: Vec::new(),
         })]
     }
 
@@ -192,6 +193,7 @@ mod files_replay {
             bind: "unix:/sansio",
             tls: Tls::Plain,
             h1: Config::default(),
+            h2: H2::Off,
             vhosts: &VHOSTS,
         }];
         let mut slots = slots();

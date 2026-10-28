@@ -62,7 +62,7 @@ use npro_files::{Cache, Intermediaries, Mount, Revalidate};
 use npro_h1::server::Config as H1Config;
 use npro_json::{Config, Event, Parser, Storage};
 use npro_proxy::Upstream;
-use npro_ss::policy::{Deflate, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
+use npro_ss::policy::{H2, Deflate, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
 
 use crate::certdist::{DEFAULT_PKI, Server};
 use crate::front::{Append, Redirect, Service, Services};
@@ -917,6 +917,7 @@ fn listeners(
             bind: keep(m.required("bind")?),
             tls,
             h1: H1Config::default(),
+            h2: H2::Off,
             vhosts: Vec::leak(served),
         });
     }
