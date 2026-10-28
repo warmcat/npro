@@ -27,6 +27,11 @@ mod h1_client_replay {
 
     /// The h1 client transcripts that need no more of lws than this phase
     /// has: not the digest retry, which needs the digest and lws' random.
+    /// Nor `h1-client-fin-before-pull`, whose `close` comes of the peer's
+    /// FIN, which a transcript does not record: what it holds C's
+    /// service loop to, a FIN heard while the app has not pulled the body
+    /// leaving that body and its end to the pull, is npro-io's, where
+    /// `the_fin_comes_after_what_came_before_it` is the case.
     const CASES: [&str; 7] = [
         "h1-client-get",
         "h1-client-cl-junk",

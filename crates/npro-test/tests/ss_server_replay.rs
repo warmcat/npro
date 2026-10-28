@@ -399,6 +399,7 @@ mod ss_server_replay {
     #[cfg_attr(miri, ignore = "reads the transcripts: native runs keep it")]
     fn cs_ws_server_transcripts_replay_through_a_stream() {
         let all = vendored().unwrap();
+        // not ws-server-auth: npro has no mount basic auth
         for case in [
             "h1-ws-server",
             "ws-server-version-8",

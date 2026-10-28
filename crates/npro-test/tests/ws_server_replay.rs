@@ -34,7 +34,8 @@ mod ws_server_replay {
     use npro_ws::handshake::{self, MAX_101};
     use npro_ws::pmd;
 
-    /// The ws server transcripts.
+    /// The ws server transcripts: not `ws-server-auth`, whose upgrade
+    /// meets its mount's basic auth, which npro does not have.
     const CASES: [&str; 11] = [
         "h1-ws-server",
         "ws-server-version-8",

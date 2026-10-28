@@ -181,9 +181,15 @@ mod h1_heads {
                 "h1-client-head-chunked" => assert!(transfer_encoding_is_chunked(tb)),
                 "h1-client-head-cl" => assert_eq!(content_length(cl[0]), Ok(10)),
                 "h1-client-304-cl" => assert_eq!(status, b"304 Not Modified"),
+                // neither length nor chunking: the body runs to the close
+                "h1-client-fin-before-pull" => {
+                    assert_eq!(status, b"200 OK");
+                    assert_eq!(cl.len(), 0);
+                    assert!(!tb.is_present(Token::TransferEncoding));
+                }
                 _ => panic!("{c}: a new client case: say what its head is"),
             }
         }
-        assert_eq!(seen, 7, "the h1 client cases");
+        assert_eq!(seen, 8, "the h1 client cases");
     }
 }
