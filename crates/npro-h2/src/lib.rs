@@ -1,0 +1,22 @@
+//! npro-h2: HTTP/2 for npro, sans-IO.
+//!
+//! The port of C libwebsockets' h2 role (`lib/sansio/h2`), as
+//! docs/port-plan.md's phase 2 lays it out:
+//!
+//! - [`frame`]: the frames (RFC 9113 4): their header, types, flags and
+//!   error codes, and the fixed-size payloads, read from and written into
+//!   the caller's bytes;
+//! - [`settings`]: the SETTINGS parameters, ours and the peer's, with C's
+//!   stock values and its checks on what the peer sends, and the
+//!   `HTTP2-Settings` of an h2c upgrade.
+//!
+//! What follows in the plan, hpack and the server, comes module by module.
+//! Nothing here owns a socket or reads a clock: bytes come in as the
+//! caller's slices, output goes into the caller's buffer, and time is a
+//! value passed in.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+pub mod frame;
+pub mod settings;

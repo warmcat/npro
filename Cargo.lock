@@ -117,6 +117,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "npro-h2"
+version = "0.0.2"
+dependencies = [
+ "npro-core",
+]
+
+[[package]]
 name = "npro-io"
 version = "0.0.2"
 dependencies = [

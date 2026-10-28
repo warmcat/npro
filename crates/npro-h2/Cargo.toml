@@ -1,0 +1,18 @@
+[package]
+name        = "npro-h2"
+description = "The sans-IO HTTP/2 of npro: frames, settings, hpack and the server"
+readme      = "../../README.md"
+keywords    = ["http2", "hpack", "sans-io", "no-std"]
+categories  = ["network-programming", "web-programming::http-server", "no-std"]
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+homepage.workspace     = true
+repository.workspace   = true
+
+[dependencies]
+npro-core.workspace = true
+
+[lints]
+workspace = true
