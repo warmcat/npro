@@ -1131,6 +1131,61 @@ read itself invites more.  `Flow::Held` follows C's situation to start
 read stops, `lws_rxflow_cache` in http2.c) and is revisited later.
 h2spec is approved for installation.
 
+**Refined before building (2026-10-28)**, from reading C again and
+measuring npro's types; these correct the text Andy approved, and the
+report says so:
+
+- *Decision 1's bound.*  C's 8 (`max_http_header_pool_per_mux`,
+  `lws_mux_ah_cap_reached()` in parsers.c) is not a bound on streams
+  holding header storage: it counts the streams that hold an ah *while
+  still waiting on the peer* (a request whose body is to come), and a
+  new such stream past it is RST REFUSED_STREAM.  A stream whose
+  request arrived whole is bounded only by `MAX_CONCURRENT_STREAMS`
+  (24) and the ah pool.  A bound of 8 on all streams would refuse the
+  9th of a page's assets, which a browser retries on a new connection.
+  So the stream table is `MAX_STREAMS = 24` slots, the stock
+  `MAX_CONCURRENT_STREAMS`, which the config may not exceed; C's two
+  tiers are kept exactly (past 24 GOAWAY PROTOCOL_ERROR "Another stream
+  not allowed"; a 9th body-pending stream RST REFUSED_STREAM, not
+  counted on the reset budget).  What a slot costs is small, since it
+  holds the stream's h2 state and the handle of its lent storage, not a
+  role: about 170 bytes, 4 KiB for 24, which only a build with h2
+  pays (below).  Measured today: `Ws<AsServer>` 784 bytes, the h1
+  server 1440, `Conn` 1440, an npro-ss `Slot` 2136.
+- *What lending costs.*  npro gives a stream's storage back at
+  `take_closed()`, where C releases the ah after dispatch: 24 concurrent
+  GETs hold 24 npro-ss slots for the life of their answers, where C
+  holds about none.  That is the price of decisions 1 and 2 together,
+  and the slot count in the policy is sized for it.
+- *ws over h2* streams carry a `Ws<AsServer>` each, 784 bytes, so they
+  are not in the stream table: a separate array of `MAX_WS_STREAMS = 4`
+  behind npro-h2's `ws` feature (which brings npro-ws in), and an
+  extended CONNECT past it is RST REFUSED_STREAM, which RFC 8441 5
+  allows and tells the client to retry elsewhere.
+- *A feature for h2* in npro-io (`h2`, off by default, as AGENTS.md
+  has default features the minimum that builds something useful) gates
+  the `H2Server` role, so an h1-only build's `Conn` does not grow by the
+  stream table; npro-ss forwards it, npro-cli turns it on.
+- *The dynamic table's buffer* is a field of npro-ss's `ConnStorage`
+  (`h2`), sized for the largest `HEADER_TABLE_SIZE` any h2 listener
+  advertises and empty when none does: nothing else can own it under
+  decision 3.
+- *`Flow::Held` on a child*, following C: npro-ss stops polling the
+  parent connection's driver while any of its children is held, so the
+  rx buffer fills and the read stops, as C caches a flow-controlled
+  child's bytes on the network wsi.  The h2 server itself knows nothing
+  of it.
+- *An Upgrade with a body* is 400 and a shutdown in C's h1 handshake
+  for ws and h2c alike (server.c, "upgrade with a body"), before any
+  upgrade is confirmed; npro-h1's server gains that check, which the
+  h2c-upgrade-with-body transcript pins and a ws case tests.
+- *Response frames are composed whole* into the stream's lent `out`
+  at respond time, HEADERS and any CONTINUATION, as C composes a frame
+  whole before IO takes it; tx drains them at any split.  A status
+  page's body text is kept after them and goes as DATA within credit:
+  the one DATA the port composes itself, since C writes it past the
+  window and the port does not.
+
 #### Where the port follows C against the RFC, deliberately
 
 So that they are choices and not inheritance.  h2spec accepts a
