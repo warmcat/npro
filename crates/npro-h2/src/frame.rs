@@ -776,6 +776,69 @@ pub fn write_goaway(
     )
 }
 
+/// Writes a header `block` for `stream` as a HEADERS frame and the
+/// CONTINUATION frames it needs, none longer than `max_frame`, the
+/// peer's `MAX_FRAME_SIZE`: `END_HEADERS` on the last, `END_STREAM` on
+/// the first if `end_stream`.  C sends one HEADERS whatever its length;
+/// the port splits at the peer's size, as the RFC requires.
+///
+/// ```
+/// use npro_h2::frame::{write_header_block, StreamId};
+///
+/// let mut out = [0; 64];
+/// let n = write_header_block(&mut out, StreamId::new(1).unwrap(), &[1, 2, 3, 4, 5], 2, false)?;
+/// // 2 + 2 + 1 bytes, in three frames
+/// assert_eq!(n, 3 * 9 + 5);
+/// assert_eq!(&out[..11], [0, 0, 2, 1, 0, 0, 0, 0, 1, 1, 2]);
+/// assert_eq!(&out[22..], [0, 0, 1, 9, 4, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+/// # Ok::<(), npro_h2::frame::TooSmall>(())
+/// ```
+///
+/// # Errors
+///
+/// [`TooSmall`] if `out` cannot hold every frame, or `max_frame` is 0;
+/// what was written is scratch then.
+pub fn write_header_block(
+    out: &mut [u8],
+    stream: StreamId,
+    block: &[u8],
+    max_frame: u32,
+    end_stream: bool,
+) -> Result<usize, TooSmall> {
+    let max = usize::try_from(max_frame).map_err(|_| TooSmall)?;
+    if max == 0 {
+        return Err(TooSmall);
+    }
+    let mut at = 0usize;
+    let mut first = true;
+    let mut rest = block;
+    loop {
+        let take = rest.len().min(max);
+        let (piece, after) = rest.split_at(take);
+        let last = after.is_empty();
+        let kind = if first {
+            FrameType::Headers
+        } else {
+            FrameType::Continuation
+        };
+        let mut flags = Flags::NONE;
+        if first && end_stream {
+            flags = flags | Flags::END_STREAM;
+        }
+        if last {
+            flags = flags | Flags::END_HEADERS;
+        }
+        let room = out.get_mut(at..).ok_or(TooSmall)?;
+        let n = write_frame(room, kind, flags, stream, piece)?;
+        at = at.checked_add(n).ok_or(TooSmall)?;
+        if last {
+            return Ok(at);
+        }
+        first = false;
+        rest = after;
+    }
+}
+
 /// Two four-byte arrays as one of eight.
 trait ConcatArrays {
     fn concat_arrays(&self) -> [u8; 8];
@@ -907,6 +970,35 @@ mod tests {
         assert_eq!(padded_body(0, 0), None);
         assert_eq!(padded_body(1, 0), Some(0));
         assert_eq!(padded_body(1, 1), None);
+    }
+
+    #[test]
+    fn a_header_block_is_split_at_the_peers_frame_size() {
+        let sid = StreamId::new(3).unwrap();
+        let mut out = [0; 128];
+        // whole in one HEADERS, with END_STREAM and END_HEADERS
+        let n = write_header_block(&mut out, sid, &[7; 10], 16384, true).unwrap();
+        assert_eq!(n, 19);
+        assert_eq!(&out[..9], [0, 0, 10, 1, 0x05, 0, 0, 0, 3]);
+        // an empty block is one empty HEADERS
+        let empty = write_header_block(&mut out, sid, &[], 16384, false).unwrap();
+        assert_eq!(&out[..empty], [0, 0, 0, 1, 0x04, 0, 0, 0, 3]);
+        // exactly the frame size: one frame, not an empty CONTINUATION
+        let exact = write_header_block(&mut out, sid, &[7; 16], 16, false).unwrap();
+        assert_eq!(exact, 25);
+        // one over: two
+        let split = write_header_block(&mut out, sid, &[7; 17], 16, true).unwrap();
+        assert_eq!(split, 9 + 16 + 9 + 1);
+        assert_eq!(&out[..9], [0, 0, 16, 1, 0x01, 0, 0, 0, 3]);
+        assert_eq!(&out[25..34], [0, 0, 1, 9, 0x04, 0, 0, 0, 3]);
+        assert_eq!(
+            write_header_block(&mut out[..30], sid, &[7; 17], 16, true),
+            Err(TooSmall)
+        );
+        assert_eq!(
+            write_header_block(&mut out, sid, &[7; 17], 0, true),
+            Err(TooSmall)
+        );
     }
 
     #[test]

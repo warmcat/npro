@@ -13,6 +13,7 @@ repository.workspace   = true
 
 [dependencies]
 npro-core.workspace = true
+npro-h1.workspace   = true
 
 [lints]
 workspace = true

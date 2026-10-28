@@ -9,7 +9,9 @@
 //! - [`settings`]: the SETTINGS parameters, ours and the peer's, with C's
 //!   stock values and its checks on what the peer sends, and the
 //!   `HTTP2-Settings` of an h2c upgrade;
-//! - [`huffman`]: hpack's Huffman decoding (RFC 7541 Appendix B).
+//! - [`huffman`]: hpack's Huffman decoding (RFC 7541 Appendix B);
+//! - [`hpack`]: the decoder into a stream's header table, its dynamic
+//!   table in the caller's storage, and the encoder.
 //!
 //! What follows in the plan, hpack and the server, comes module by module.
 //! Nothing here owns a socket or reads a clock: bytes come in as the
@@ -20,5 +22,24 @@
 #![forbid(unsafe_code)]
 
 pub mod frame;
+pub mod hpack;
 pub mod huffman;
 pub mod settings;
+
+/// A connection error: the GOAWAY's code and the reason C sends as its
+/// debug data, which the protocol's verdicts carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnError {
+    /// The code.
+    pub code: frame::ErrorCode,
+    /// The reason.
+    pub reason: &'static str,
+}
+
+impl core::fmt::Display for ConnError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}: {}", self.code, self.reason)
+    }
+}
+
+impl core::error::Error for ConnError {}

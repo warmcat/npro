@@ -9,6 +9,7 @@
 
 use npro_core::base64::{self, Alphabet};
 
+use crate::ConnError;
 use crate::frame::{self, ErrorCode, Fixed, Flags, FrameType, StreamId, TooSmall};
 
 /// The parameters' ids.
@@ -198,26 +199,26 @@ impl Settings {
     /// assert_eq!(peer.get(Id::InitialWindowSize), 65536);
     /// assert_eq!(peer.apply(Entry { id: 99, value: 1 }, &Settings::STOCK)?, Applied::Ignored);
     /// assert!(peer.apply(Entry { id: 2, value: 2 }, &Settings::STOCK).is_err());
-    /// # Ok::<(), npro_h2::settings::Refused>(())
+    /// # Ok::<(), npro_h2::ConnError>(())
     /// ```
     ///
     /// # Errors
     ///
-    /// [`Refused`], the connection error to answer with; the entry is not
+    /// [`ConnError`], the connection error to answer with; the entry is not
     /// kept.
-    pub fn apply(&mut self, e: Entry, ours: &Self) -> Result<Applied, Refused> {
+    pub fn apply(&mut self, e: Entry, ours: &Self) -> Result<Applied, ConnError> {
         let Some(id) = Id::from_u16(e.id) else {
             return Ok(Applied::Ignored);
         };
         let applied = match id {
             Id::EnablePush if e.value > 1 => {
-                return Err(Refused {
+                return Err(ConnError {
                     code: ErrorCode::ProtocolError,
                     reason: "ENABLE_PUSH invalid",
                 });
             }
             Id::InitialWindowSize if e.value > 0x7fff_ffff => {
-                return Err(Refused {
+                return Err(ConnError {
                     code: ErrorCode::FlowControlError,
                     reason: "Initial Window beyond max",
                 });
@@ -227,13 +228,13 @@ impl Settings {
                 Applied::InitialWindowDelta(delta)
             }
             Id::MaxFrameSize if e.value < ours.get(Id::MaxFrameSize) => {
-                return Err(Refused {
+                return Err(ConnError {
                     code: ErrorCode::ProtocolError,
                     reason: "Frame size < initial",
                 });
             }
             Id::MaxFrameSize if e.value > frame::MAX_LENGTH => {
-                return Err(Refused {
+                return Err(ConnError {
                     code: ErrorCode::ProtocolError,
                     reason: "Settings Frame size above max",
                 });
@@ -263,24 +264,6 @@ pub enum Applied {
     /// leaves i32 as `FLOW_CONTROL_ERROR`.
     InitialWindowDelta(i64),
 }
-
-/// A connection error: the GOAWAY's code and the reason C sends as its
-/// debug data.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Refused {
-    /// The code.
-    pub code: ErrorCode,
-    /// The reason.
-    pub reason: &'static str,
-}
-
-impl core::fmt::Display for Refused {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}: {}", self.code, self.reason)
-    }
-}
-
-impl core::error::Error for Refused {}
 
 /// The most entries our `SETTINGS` frame carries.
 const MAX_ENTRIES: usize = 8;
@@ -335,7 +318,7 @@ pub enum Http2SettingsError {
     /// Not a whole number of entries.
     Length,
     /// An entry C refuses, with the verdict it would give.
-    Entry(Refused),
+    Entry(ConnError),
 }
 
 impl core::fmt::Display for Http2SettingsError {
@@ -445,7 +428,7 @@ mod tests {
         assert_eq!(apply(&mut peer, 2, 1), Ok(Applied::Stored));
         assert_eq!(
             apply(&mut peer, 2, 2),
-            Err(Refused {
+            Err(ConnError {
                 code: ErrorCode::ProtocolError,
                 reason: "ENABLE_PUSH invalid"
             })
@@ -511,7 +494,7 @@ mod tests {
         // ENABLE_PUSH 2: refused with C's verdict
         assert!(matches!(
             http2_settings(b"AAIAAAAC", &mut peer, &Settings::STOCK),
-            Err(Http2SettingsError::Entry(Refused {
+            Err(Http2SettingsError::Entry(ConnError {
                 code: ErrorCode::ProtocolError,
                 ..
             }))
