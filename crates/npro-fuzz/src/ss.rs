@@ -591,7 +591,7 @@ impl Run<'_> {
                     let _ = self.ss.half_closed(self.now, c);
                 }
                 Ok(Want::Release(_)) => {
-                    if self.ss.released(c).is_err() {
+                    if self.ss.released(self.now, c).is_err() {
                         finding(TARGET, format_args!("{c} not released"));
                     }
                     if self.ss.want(self.now, c).is_ok() {

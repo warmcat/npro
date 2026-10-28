@@ -267,7 +267,7 @@ pub fn files(data: &[u8]) {
                 moved = true;
             }
             Ok(Want::Release(_)) => {
-                let _ = ss.released(conn);
+                let _ = ss.released(T0, conn);
                 events(&mut ss, &mut answered);
                 break;
             }

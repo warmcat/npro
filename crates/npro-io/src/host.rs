@@ -134,13 +134,13 @@ pub trait Host {
     /// [`Gone`].
     fn hangup(&mut self, now: Instant, conn: Self::Conn) -> Result<(), Gone>;
 
-    /// The adapter closed the socket, as [`Want::Release`] asked: the id
-    /// is refused from here.
+    /// The adapter closed the socket, as [`Want::Release`] asked, at
+    /// `now`: the id is refused from here.
     ///
     /// # Errors
     ///
     /// [`Gone`].
-    fn released(&mut self, conn: Self::Conn) -> Result<(), Gone>;
+    fn released(&mut self, now: Instant, conn: Self::Conn) -> Result<(), Gone>;
 
     /// A connection the host wants made, if there is one: the adapter
     /// takes it, connects off its loop, and says how it went.  Asked

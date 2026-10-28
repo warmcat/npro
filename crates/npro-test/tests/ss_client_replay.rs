@@ -239,7 +239,7 @@ mod ss_client_replay {
         }
         if released {
             // the connection goes, and the stream is told
-            ss.released(conn).unwrap();
+            ss.released(time(0), conn).unwrap();
             events(&mut ss, time(0), stream);
             assert!(ss.user(stream).is_err(), "{}: still there", t.case);
         } else {

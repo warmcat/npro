@@ -312,7 +312,7 @@ mod proxy {
                 moved = true;
             }
             Ok(Want::Release(_)) => {
-                ss.released(oc).unwrap();
+                ss.released(T0, oc).unwrap();
                 origin.conn = None;
                 moved = true;
             }

@@ -107,7 +107,7 @@ mod connect {
             Ok(())
         }
 
-        fn released(&mut self, (): ()) -> Result<(), Gone> {
+        fn released(&mut self, _now: Instant, (): ()) -> Result<(), Gone> {
             self.driver.take().map(|_| ()).ok_or(Gone)
         }
 

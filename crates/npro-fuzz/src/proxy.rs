@@ -207,7 +207,7 @@ fn settle(ss: &mut S<'_>, c: ConnId) -> bool {
             false
         }
         Ok(Want::Release(_)) => {
-            let _ = ss.released(c);
+            let _ = ss.released(T0, c);
             true
         }
         Ok(Want::Io(_)) => false,

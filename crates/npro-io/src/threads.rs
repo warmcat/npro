@@ -906,7 +906,7 @@ where
         match next {
             Next::Gone => return,
             Next::Release => {
-                if s.host.released(conn).is_ok() {
+                if s.host.released(now, conn).is_ok() {
                     shared.acted(&mut s, now);
                 }
                 drop(s);

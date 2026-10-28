@@ -1100,14 +1100,14 @@ where
         Ok(())
     }
 
-    /// The adapter closed the socket, as [`Want::Release`] asked: the
-    /// connection is gone, its id refused from here, its storage ready for
-    /// the next, and its stream is told so.
+    /// The adapter closed the socket, as [`Want::Release`] asked, at
+    /// `now`: the connection is gone, its id refused from here, its
+    /// storage ready for the next, and its stream is told so.
     ///
     /// # Errors
     ///
     /// [`Gone`], if the connection is.
-    pub fn released(&mut self, id: ConnId) -> Result<(), Gone> {
+    pub fn released(&mut self, _now: Instant, id: ConnId) -> Result<(), Gone> {
         self.live(id)?;
         let slot = self
             .slots
@@ -1575,8 +1575,8 @@ where
         Ss::hangup(self, now, conn)
     }
 
-    fn released(&mut self, conn: ConnId) -> Result<(), Gone> {
-        Ss::released(self, conn)
+    fn released(&mut self, now: Instant, conn: ConnId) -> Result<(), Gone> {
+        Ss::released(self, now, conn)
     }
 
     fn next_connect(&mut self) -> Option<(ConnId, Connect<'_>)> {
@@ -2204,7 +2204,7 @@ mod tests {
             ss.want(T0, conn),
             Ok(Want::Release(npro_io::driver::Outcome::Delivered))
         ));
-        ss.released(conn).unwrap();
+        ss.released(T0, conn).unwrap();
         // the request, unanswered, is over first; then the stream is gone
         {
             let over = ss.poll_event(T0).unwrap();
@@ -2229,7 +2229,7 @@ mod tests {
         assert_eq!(serve(&mut ss, true), []);
         assert!(ss.user(stream).is_err());
         assert!(ss.want(T0, conn).is_err());
-        assert_eq!(ss.released(conn), Err(Gone));
+        assert_eq!(ss.released(T0, conn), Err(Gone));
         // the slot carries the next, under new ids
         let next = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
         assert_ne!(next, conn);
@@ -2281,7 +2281,7 @@ mod tests {
             Err(AcceptError::Full)
         );
         assert!(matches!(ss.want(T0, a), Ok(Want::Release(_))));
-        ss.released(a).unwrap();
+        ss.released(T0, a).unwrap();
         ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
     }
 
@@ -2303,7 +2303,7 @@ mod tests {
             ss.want(T0, conn),
             Ok(Want::Release(npro_io::driver::Outcome::Dropped))
         ));
-        ss.released(conn).unwrap();
+        ss.released(T0, conn).unwrap();
         assert_eq!(serve(&mut ss, true), []);
     }
 
@@ -2740,7 +2740,7 @@ mod tests {
             }
         }
         assert!(released);
-        ss.released(conn).unwrap();
+        ss.released(T0, conn).unwrap();
         let mut told = 0_usize;
         while let Some(ev) = ss.poll_event(T0) {
             assert!(matches!(ev.kind, Kind::Disconnected));
@@ -2840,7 +2840,7 @@ mod tests {
         assert_eq!(ss.destroy(T0, stream), Err(CallError::Gone));
         ss.connected(T0, conn, None).unwrap();
         assert!(matches!(ss.want(T0, conn), Ok(Want::Release(_))));
-        ss.released(conn).unwrap();
+        ss.released(T0, conn).unwrap();
         assert!(ss.poll_event(T0).is_none());
         assert!(ss.connect("unix:/again", None, get_x(), Vec::new()).is_ok());
     }
@@ -3053,7 +3053,7 @@ mod tests {
         };
         ss.hangup(T0, conn).unwrap();
         assert!(matches!(ss.want(T0, conn), Ok(Want::Release(_))));
-        ss.released(conn).unwrap();
+        ss.released(T0, conn).unwrap();
         // unanswered: no status, nothing sent, as C logs 0
         assert_eq!(
             serve(&mut ss, true),
@@ -3069,7 +3069,7 @@ mod tests {
         drop(written(&mut ss, next));
         ss.hangup(T0, next).unwrap();
         assert!(matches!(ss.want(T0, next), Ok(Want::Release(_))));
-        ss.released(next).unwrap();
+        ss.released(T0, next).unwrap();
         assert_eq!(serve(&mut ss, true), []);
     }
 
@@ -3104,7 +3104,7 @@ mod tests {
         drop(written(&mut ss, conn));
         ss.hangup(T0, conn).unwrap();
         assert!(matches!(ss.want(T0, conn), Ok(Want::Release(_))));
-        ss.released(conn).unwrap();
+        ss.released(T0, conn).unwrap();
         let closed = serve(&mut ss, true);
         let Some(Seen::End(Some(101), sent)) = closed.first() else {
             panic!("{closed:?}");
@@ -3467,7 +3467,7 @@ mod tests {
         // and the stream is told it is gone
         assert_eq!(serve(&mut ss, true), []);
         assert!(matches!(ss.want(T0, conn), Ok(Want::Release(_))));
-        ss.released(conn).unwrap();
+        ss.released(T0, conn).unwrap();
         assert_eq!(serve(&mut ss, true), [Seen::Disconnected(stream)]);
         // a 101 whose accept is wrong is no better
         let stream2 = ss
@@ -3494,7 +3494,7 @@ mod tests {
         assert_eq!(serve(&mut ss, true), [Seen::NotUpgraded(101)]);
         assert_eq!(serve(&mut ss, true), []);
         assert!(matches!(ss.want(T0, conn2), Ok(Want::Release(_))));
-        ss.released(conn2).unwrap();
+        ss.released(T0, conn2).unwrap();
         assert_eq!(serve(&mut ss, true), [Seen::Disconnected(stream2)]);
     }
 
