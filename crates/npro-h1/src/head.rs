@@ -394,9 +394,8 @@ pub struct Head<S> {
     side: Side,
     config: Config,
     state: State,
-    esc: Esc,
-    path: Path,
-    arg: Arg,
+    /// The request line's target being decoded.
+    target: Target,
     /// The limit of the value being filled: C's `current_token_limit`.
     limit: Option<u16>,
     empty_lines: u8,
@@ -425,9 +424,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
             side,
             config,
             state: State::Name(Name::Start),
-            esc: Esc::Idle,
-            path: Path::Idle,
-            arg: Arg::Name,
+            target: Target::new(),
             limit: None,
             empty_lines: 0,
         }
@@ -457,9 +454,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
 
     const fn restart(&mut self) {
         self.state = State::Name(Name::Start);
-        self.esc = Esc::Idle;
-        self.path = Path::Idle;
-        self.arg = Arg::Name;
+        self.target = Target::new();
         self.limit = None;
         self.empty_lines = 0;
     }
@@ -623,7 +618,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
                 Ok(Flow::More)
             }
             State::SkippingSawCr => {
-                if self.esc != Esc::Idle {
+                if self.target.is_mid_escape() {
                     return Err(Cause::Uri(UriFault::UnfinishedEscape));
                 }
                 if c == LF {
@@ -674,11 +669,13 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
             if c == SP {
                 return self.end_of_target();
             }
-            match self.urldecode(c)? {
-                Decoded::Swallow => return Ok(Flow::More),
-                Decoded::Byte(d) => c = d,
-            }
-        } else {
+            // decoded as it comes
+            self.target
+                .byte(c, &mut self.table, self.limit)
+                .map_err(Cause::from)?;
+            return Ok(Flow::More);
+        }
+        {
             // the OWS before a header's value is not part of it (RFC 9110
             // 5.5): swallowed while the piece has nothing of the value's
             // own, a repeated header's only the SP joining it to the one
@@ -692,7 +689,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
         }
         // the end of the line
         if t != Token::Challenge && (c == CR || c == LF) {
-            if self.esc != Esc::Idle {
+            if self.target.is_mid_escape() {
                 return Err(Cause::Uri(UriFault::UnfinishedEscape));
             }
             if t == Token::Http && self.side == Side::Server {
@@ -727,16 +724,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
 
     /// The SP ending a request target.
     fn end_of_target(&mut self) -> Result<Flow, Cause> {
-        // a target starts with a /, but only while it is the path: after
-        // a ?, an empty query stays empty
-        if !self.table.is_present(Token::UriArgs) && self.table.current_len() == 0 {
-            self.issue(b'/', Token::GetUri)?;
-        }
-        if self.path == Path::SlashDotDot {
-            self.table.back_up_a_segment();
-        }
-        self.issue(0, Token::GetUri)?;
-        self.table.uncount();
+        self.target
+            .end(&mut self.table, self.limit)
+            .map_err(Cause::from)?;
         // the version, under the target's limit, as C has it
         self.state = State::Value(Token::Http);
         self.start_fragment(Token::Http)
@@ -904,7 +894,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
             t
         };
         self.state = State::Value(t);
-        self.path = Path::Idle;
+        self.target = Target::new();
         self.limit = self.config.limit(t);
         if t == Token::Challenge {
             return self.complete();
@@ -924,7 +914,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
 
     /// The empty line ending the head.
     fn complete(&mut self) -> Result<Flow, Cause> {
-        if self.esc != Esc::Idle {
+        if self.target.is_mid_escape() {
             return Err(Cause::Uri(UriFault::UnfinishedEscape));
         }
         // a server's head starts with its request line
@@ -933,11 +923,155 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
         }
         Ok(Flow::Complete)
     }
+}
+
+/// A request target decoded into a [`HeaderTable`]'s current fragment as
+/// its bytes come: C's `lws_parse_urldecode()`.  Percent escapes are
+/// decoded, `//`, `/./` and `/../` resolved, `+` is a space in the query,
+/// and the query goes into `uri-args` fragments, one per `&`.  The h1
+/// head decodes its request line's target with it, and hpack an h2
+/// `:path`, so the two agree byte for byte.
+///
+/// ```
+/// use npro_h1::head::Target;
+/// use npro_h1::table::HeaderTable;
+/// use npro_h1::token::Token;
+///
+/// let mut t = HeaderTable::new([0u8; 64]).map_err(|(e, _)| e)?;
+/// t.start_fragment(Token::ColonPath)?;
+/// let mut target = Target::new();
+/// for c in b"/a/../b%41?x=1&y=2" {
+///     target.byte(*c, &mut t, None)?;
+/// }
+/// target.end(&mut t, None)?;
+/// assert_eq!(t.first(Token::ColonPath), Some(&b"/bA"[..]));
+/// let args: Vec<&[u8]> = t.fragments(Token::UriArgs).collect();
+/// assert_eq!(args, [&b"x=1"[..], b"y=2"]);
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    esc: Esc,
+    path: Path,
+    arg: Arg,
+}
+
+impl Default for Target {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Why a target is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetFault {
+    /// The target's own fault.
+    Uri(UriFault),
+    /// The table has no room for it, or the fragment is at its limit.
+    TooLong,
+}
+
+impl core::fmt::Display for TargetFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Uri(u) => write!(f, "{u:?}"),
+            Self::TooLong => f.write_str("the target is too long"),
+        }
+    }
+}
+
+impl core::error::Error for TargetFault {}
+
+impl From<TargetFault> for Cause {
+    fn from(t: TargetFault) -> Self {
+        match t {
+            TargetFault::Uri(u) => Self::Uri(u),
+            TargetFault::TooLong => Self::UriTooLong,
+        }
+    }
+}
+
+impl Target {
+    /// At the start of a target.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            esc: Esc::Idle,
+            path: Path::Idle,
+            arg: Arg::Name,
+        }
+    }
+
+    /// Whether a `%` escape is part way through: a target may not end
+    /// there.
+    #[must_use]
+    pub const fn is_mid_escape(&self) -> bool {
+        !matches!(self.esc, Esc::Idle)
+    }
+
+    /// Takes the next byte of the target, writing what it decodes to into
+    /// `table`'s current fragment, under `limit`.
+    ///
+    /// # Errors
+    ///
+    /// [`TargetFault`]: a bad or control byte, or no room.
+    pub fn byte<S: AsRef<[u8]> + AsMut<[u8]>>(
+        &mut self,
+        c: u8,
+        table: &mut HeaderTable<S>,
+        limit: Option<u16>,
+    ) -> Result<(), TargetFault> {
+        match self.decode(c, table, limit)? {
+            Decoded::Swallow => Ok(()),
+            Decoded::Byte(d) => Self::issue(table, d, limit),
+        }
+    }
+
+    /// The target's bytes are all in: an empty path becomes `/`, a
+    /// trailing `/..` backs up a segment, and the value is ended.
+    ///
+    /// An unfinished `%` escape is not refused here: C's h1 refuses it
+    /// at the line's end, and h2's `:path` at the value's, each where it
+    /// looks ([`Target::is_mid_escape`]).
+    ///
+    /// # Errors
+    ///
+    /// [`TargetFault::TooLong`] if the table has no room for the end.
+    pub fn end<S: AsRef<[u8]> + AsMut<[u8]>>(
+        &mut self,
+        table: &mut HeaderTable<S>,
+        limit: Option<u16>,
+    ) -> Result<(), TargetFault> {
+        // a target starts with a /, but only while it is the path: after
+        // a ?, an empty query stays empty
+        if !table.is_present(Token::UriArgs) && table.current_len() == 0 {
+            Self::issue(table, b'/', limit)?;
+        }
+        if self.path == Path::SlashDotDot {
+            table.back_up_a_segment();
+        }
+        Self::issue(table, 0, limit)?;
+        table.uncount();
+        Ok(())
+    }
+
+    fn issue<S: AsRef<[u8]> + AsMut<[u8]>>(
+        table: &mut HeaderTable<S>,
+        c: u8,
+        limit: Option<u16>,
+    ) -> Result<(), TargetFault> {
+        table.issue(c, limit).map_err(|_| TargetFault::TooLong)
+    }
 
     /// A byte of a request target: `%` escapes, then the control bytes
     /// refused, then `//`, `/./` and `/../` taken out, never above the
     /// root, then the urlargs split: C's `lws_parse_urldecode()`.
-    fn urldecode(&mut self, c: u8) -> Result<Decoded, Cause> {
+    fn decode<S: AsRef<[u8]> + AsMut<[u8]>>(
+        &mut self,
+        c: u8,
+        table: &mut HeaderTable<S>,
+        limit: Option<u16>,
+    ) -> Result<Decoded, TargetFault> {
         let mut c = c;
         let mut escaped = false;
         match self.esc {
@@ -948,12 +1082,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
                 }
             }
             Esc::Percent => {
-                let h = hex(c).ok_or(Cause::Uri(UriFault::BadEscape))?;
+                let h = hex(c).ok_or(TargetFault::Uri(UriFault::BadEscape))?;
                 self.esc = Esc::PercentHigh(h);
                 return Ok(Decoded::Swallow);
             }
             Esc::PercentHigh(h) => {
-                let l = hex(c).ok_or(Cause::Uri(UriFault::BadEscape))?;
+                let l = hex(c).ok_or(TargetFault::Uri(UriFault::BadEscape))?;
                 c = (h << 4) | l;
                 escaped = true;
                 self.esc = Esc::Idle;
@@ -962,22 +1096,27 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
 
         // no control byte or DEL in a target, raw or escaped
         if c < 0x20 || c == 0x7f {
-            return Err(Cause::Uri(UriFault::ControlByte(c)));
+            return Err(TargetFault::Uri(UriFault::ControlByte(c)));
         }
-        self.unescaped(c, escaped)
+        self.unescaped(c, escaped, table, limit)
     }
 
     /// A byte of a request target, `%` decoded if `escaped`.
-    fn unescaped(&mut self, mut c: u8, escaped: bool) -> Result<Decoded, Cause> {
-        let t = Token::GetUri;
-        let args = self.table.is_present(Token::UriArgs);
+    fn unescaped<S: AsRef<[u8]> + AsMut<[u8]>>(
+        &mut self,
+        mut c: u8,
+        escaped: bool,
+        table: &mut HeaderTable<S>,
+        limit: Option<u16>,
+    ) -> Result<Decoded, TargetFault> {
+        let args = table.is_present(Token::UriArgs);
         match self.path {
             Path::Idle => {
                 // the urlargs' separators, once a ? has started them
                 if (c == b'&' || c == b';') && !escaped && args {
-                    self.issue(0, t)?;
-                    self.table.uncount();
-                    self.table.next_arg().map_err(|_| Cause::UriTooLong)?;
+                    Self::issue(table, 0, limit)?;
+                    table.uncount();
+                    table.next_arg().map_err(|_| TargetFault::TooLong)?;
                     self.arg = Arg::Name;
                     return Ok(Decoded::Swallow);
                 }
@@ -1022,22 +1161,22 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
                 } else {
                     // "/.dir": the . was part of it
                     self.path = Path::Idle;
-                    self.issue(b'.', t)?;
+                    Self::issue(table, b'.', limit)?;
                 }
             }
             Path::SlashDotDot => {
                 if c == b'/' || c == b'?' {
-                    self.table.back_up_a_segment();
+                    table.back_up_a_segment();
                     self.path = Path::Slash;
                     // the / backed up to stands for a / here, but a ? goes
                     // on to start the urlargs
-                    if self.table.current_len() <= 1 && c != b'?' {
+                    if table.current_len() <= 1 && c != b'?' {
                         return Ok(Decoded::Swallow);
                     }
                 } else {
                     // "/..x": the dots were part of it
-                    self.issue(b'.', t)?;
-                    self.issue(b'.', t)?;
+                    Self::issue(table, b'.', limit)?;
+                    Self::issue(table, b'.', limit)?;
                     self.path = Path::Idle;
                 }
             }
@@ -1045,17 +1184,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
 
         if c == b'?' && !escaped && !args {
             if self.esc != Esc::Idle {
-                return Err(Cause::Uri(UriFault::UnfinishedEscape));
+                return Err(TargetFault::Uri(UriFault::UnfinishedEscape));
             }
             // no target is all query
-            if self.table.current_len() == 0 {
-                return Err(Cause::Uri(UriFault::EmptyPath));
+            if table.current_len() == 0 {
+                return Err(TargetFault::Uri(UriFault::EmptyPath));
             }
-            self.issue(0, t)?;
-            self.table.uncount();
-            self.table
-                .start_args()
-                .map_err(|_: Full| Cause::UriTooLong)?;
+            Self::issue(table, 0, limit)?;
+            table.uncount();
+            table.start_args().map_err(|_: Full| TargetFault::TooLong)?;
             self.arg = Arg::Name;
             self.path = Path::Idle;
             return Ok(Decoded::Swallow);

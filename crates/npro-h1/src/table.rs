@@ -370,6 +370,44 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
         Ok(())
     }
 
+    /// Makes `token` present with the fragments `of` has, without copying
+    /// them: C's `lws_hdr_alias()`, by which h2 and h3 make `Host` of
+    /// `:authority` when no `Host` came, and the method's URI token of
+    /// `:path`.  It takes a fragment slot, as C's does.  Nothing happens
+    /// if `of` is absent.
+    ///
+    /// ```
+    /// use npro_h1::table::HeaderTable;
+    /// use npro_h1::token::Token;
+    ///
+    /// let mut t = HeaderTable::new([0u8; 64]).map_err(|(e, _)| e)?;
+    /// t.create(Token::ColonAuthority, b"example.com")?;
+    /// t.alias(Token::Host, Token::ColonAuthority)?;
+    /// assert_eq!(t.first(Token::Host), Some(&b"example.com"[..]));
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Full`] if no fragment slot is left.
+    pub fn alias(&mut self, token: Token, of: Token) -> Result<(), Full> {
+        let Slot::Present(first) = self.slot(of) else {
+            return Ok(());
+        };
+        let Some(src) = self.frags.get(first.slot()).copied() else {
+            return Ok(());
+        };
+        let id = self.next_frag()?;
+        if let Some(f) = self.frags.get_mut(id.slot()) {
+            *f = src;
+        }
+        self.nfrag = id.0;
+        if let Some(slot) = self.index.get_mut(token.index()) {
+            *slot = Slot::Present(id);
+        }
+        Ok(())
+    }
+
     /// Marks where a client's response starts, after its own request: C's
     /// `lws_header_table_rx_snapshot()`.  [`rewind`](Self::rewind) goes
     /// back to here.
@@ -411,7 +449,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
         }
     }
 
-    // What the head parser builds the table with.
+    // What a parser builds the table with: the h1 head, and hpack in
+    // npro-h2, which lands a header at the same byte as C's ah.
 
     fn slot(&self, token: Token) -> Slot {
         self.index
@@ -420,7 +459,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
             .unwrap_or(Slot::Absent)
     }
 
-    pub(crate) const fn pos(&self) -> u16 {
+    /// Where the next byte goes: how much of the storage is used, as an
+    /// offset a record or a value starts at.
+    #[must_use]
+    pub const fn pos(&self) -> u16 {
         self.pos
     }
 
@@ -429,7 +471,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
     }
 
     /// Whether another byte fits: C's `lws_pos_in_bounds()`.
-    pub(crate) const fn has_room(&self) -> bool {
+    /// Whether one more byte fits.
+    #[must_use]
+    pub const fn has_room(&self) -> bool {
         self.pos < self.capacity
     }
 
@@ -439,7 +483,13 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
     }
 
     /// Lays down `c` past everything, outside any fragment.
-    pub(crate) fn push(&mut self, c: u8) -> Result<(), Full> {
+    /// Writes `c` at [`HeaderTable::pos`], outside any fragment: a
+    /// record's name or value byte.
+    ///
+    /// # Errors
+    ///
+    /// [`Full`] if nothing more fits.
+    pub fn push(&mut self, c: u8) -> Result<(), Full> {
         if !self.has_room() {
             return Err(Full);
         }
@@ -454,7 +504,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
     }
 
     /// Sets the end of the table back to `pos`, dropping what is past it.
-    pub(crate) fn truncate(&mut self, pos: u16) {
+    /// Drops what was written from `pos` on: a record begun for a name
+    /// that turned out to be a known token's.
+    pub fn truncate(&mut self, pos: u16) {
         self.pos = self.pos.min(pos);
     }
 
@@ -463,7 +515,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
     }
 
     /// The fragment being filled.
-    pub(crate) fn current(&self) -> &[u8] {
+    /// The fragment being written: its bytes so far.
+    #[must_use]
+    pub fn current(&self) -> &[u8] {
         let Some(f) = self.frags.get(usize::from(self.nfrag)) else {
             return &[];
         };
@@ -475,7 +529,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
     }
 
     /// How long the fragment being filled is.
-    pub(crate) fn current_len(&self) -> u16 {
+    /// How long the fragment being written is so far.
+    #[must_use]
+    pub fn current_len(&self) -> u16 {
         self.frags.get(usize::from(self.nfrag)).map_or(0, |f| f.len)
     }
 
@@ -495,7 +551,17 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
     /// Adds `c` to the fragment being filled, `max` being the most it may
     /// hold: C's `issue_char()`.  A NUL is the fragment's end, and does not
     /// count against `max`.
-    pub(crate) fn issue(&mut self, c: u8, max: Option<u16>) -> Result<(), Full> {
+    /// Writes `c` as the next byte of the fragment being written, under
+    /// `max`, the token's limit, if there is one: C's `issue_char()`.
+    /// A NUL is not held to the limit, since it ends a value rather than
+    /// being part of it; a value's end is a NUL issued and then
+    /// [`HeaderTable::uncount`]ed, so that C's string users find it and
+    /// the length does not include it.
+    ///
+    /// # Errors
+    ///
+    /// [`Full`] if nothing more fits, or the fragment is at its limit.
+    pub fn issue(&mut self, c: u8, max: Option<u16>) -> Result<(), Full> {
         if !self.has_room() {
             return Err(Full);
         }
@@ -512,7 +578,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
 
     /// Takes the last byte of the fragment being filled out of its length,
     /// leaving it in the table: how C leaves the NUL after a value.
-    pub(crate) fn uncount(&mut self) {
+    /// Takes the last byte issued out of the fragment's length, leaving
+    /// it in the storage: the NUL ending a value.
+    pub fn uncount(&mut self) {
         if let Some(f) = self.current_mut() {
             f.len = f.len.saturating_sub(1);
         }
@@ -520,7 +588,33 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
 
     /// Begins a fragment for `token`, chained on to its last if it is
     /// there already.  Returns whether it was.
-    pub(crate) fn start_fragment(&mut self, token: Token) -> Result<bool, Full> {
+    /// Starts a fragment of `token` at [`HeaderTable::pos`], the one
+    /// [`HeaderTable::issue`] then writes; chained onto the token's
+    /// earlier fragments if it has any, which it says.  A header is built
+    /// a byte at a time this way, as C's `lws_parse()` and hpack build an
+    /// ah:
+    ///
+    /// ```
+    /// use npro_h1::table::HeaderTable;
+    /// use npro_h1::token::Token;
+    ///
+    /// let mut t = HeaderTable::new([0u8; 64]).map_err(|(e, _)| e)?;
+    /// assert!(!t.start_fragment(Token::Host)?);
+    /// for c in b"example.com" {
+    ///     t.issue(*c, None)?;
+    /// }
+    /// t.issue(0, None)?;
+    /// t.uncount();
+    /// assert_eq!(t.first(Token::Host), Some(&b"example.com"[..]));
+    /// // a second value of the same header chains
+    /// assert!(t.start_fragment(Token::Host)?);
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Full`] if no fragment slot is left.
+    pub fn start_fragment(&mut self, token: Token) -> Result<bool, Full> {
         let id = self.next_frag()?;
         let pos = self.pos;
         if let Some(f) = self.frags.get_mut(id.slot()) {
@@ -626,7 +720,34 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
 
     /// Begins an unknown header's record at the end of the table, its
     /// eight bytes zeroed while there is room for them, as C does.
-    pub(crate) fn begin_record(&mut self) -> u16 {
+    /// Begins a record for a header whose name may be one lws does not
+    /// know, returning where it starts: the name's bytes are
+    /// [`HeaderTable::push`]ed after it, and then either the record is
+    /// [`HeaderTable::truncate`]d away, the name being a known token's,
+    /// or ended with [`HeaderTable::end_record_name`], the value pushed,
+    /// and [`HeaderTable::end_record_value`].  The record's eight bytes
+    /// are C's.
+    ///
+    /// ```
+    /// use npro_h1::table::HeaderTable;
+    ///
+    /// let mut t = HeaderTable::new([0u8; 64]).map_err(|(e, _)| e)?;
+    /// let rec = t.begin_record();
+    /// for c in b"x-thing:" {
+    ///     t.push(*c)?;
+    /// }
+    /// assert_eq!(t.record_name(rec), b"x-thing:");
+    /// t.end_record_name(rec);
+    /// let value = t.pos();
+    /// for c in b"42" {
+    ///     t.push(*c)?;
+    /// }
+    /// t.end_record_value(rec, value);
+    /// assert_eq!(t.unknown(b"x-thing:"), Some(&b"42"[..]));
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn begin_record(&mut self) -> u16 {
         let at = self.pos;
         for _ in 0..RECORD {
             if self.push(0).is_err() {
@@ -638,7 +759,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
 
     /// The name of the record at `rec` so far, everything past its eight
     /// bytes.
-    pub(crate) fn record_name(&self, rec: u16) -> &[u8] {
+    /// The name pushed so far into the record at `rec`.
+    #[must_use]
+    pub fn record_name(&self, rec: u16) -> &[u8] {
         let start = usize::from(rec.saturating_add(RECORD));
         self.data
             .as_ref()
@@ -648,7 +771,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
 
     /// The name of the record at `rec` has ended, here: its length goes in
     /// its record, and the record on the end of the list.
-    pub(crate) fn end_record_name(&mut self, rec: u16) {
+    /// The name of the record at `rec` is all pushed, with its `:`: the
+    /// record joins the unknown headers, and its value starts at
+    /// [`HeaderTable::pos`].
+    pub fn end_record_name(&mut self, rec: u16) {
         self.unknowns = match self.unknowns {
             Unknowns::None => Unknowns::Linked {
                 head: rec,
@@ -665,7 +791,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
 
     /// The value of the record at `rec`, which started at `value`, has
     /// ended, here.
-    pub(crate) fn end_record_value(&mut self, rec: u16, value: u16) {
+    /// The value of the record at `rec`, pushed from `value` on, is all
+    /// in.
+    pub fn end_record_value(&mut self, rec: u16, value: u16) {
         let vlen = self.pos.saturating_sub(value);
         self.write_be(rec.saturating_add(2), &vlen.to_be_bytes());
     }

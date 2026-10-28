@@ -368,6 +368,28 @@ impl Token {
         Self::METHODS.contains(&self)
     }
 
+    /// Whether it is an h2 or h3 pseudo-header, one of the `:`-names a
+    /// request or response starts with.
+    ///
+    /// ```
+    /// use npro_h1::token::Token;
+    ///
+    /// assert!(Token::ColonPath.is_pseudo());
+    /// assert!(!Token::Host.is_pseudo());
+    /// ```
+    #[must_use]
+    pub const fn is_pseudo(self) -> bool {
+        matches!(
+            self,
+            Self::ColonAuthority
+                | Self::ColonMethod
+                | Self::ColonPath
+                | Self::ColonScheme
+                | Self::ColonStatus
+                | Self::ColonProtocol
+        )
+    }
+
     /// How the token is spelled in C's lextable, lowercase, with its
     /// delimiter: C's `lws_token_to_string()`.  Empty for the tokens that
     /// are never matched, the client's own.
