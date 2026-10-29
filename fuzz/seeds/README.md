@@ -75,7 +75,13 @@ The protocol crates' targets start from the C library's corpora
   behind it, answered with more cookies than the client connection's
   storage holds and a body more than the proxy buffers, so the origin
   is held by the client: once left unanswered, where the proxy now
-  answers 502.
+  answers 502; `regress-tx-let-go` is the fuzzer's own input, minimized:
+  a POST whose origin goes away, 502, then a GET whose origin's head the
+  client cannot make, 502 again while the first page is still going out
+  and the client has more to say, so the second page is written with
+  the stream never asked for payload, and its asking to write stood:
+  with nothing more to say the front dropped each Tx unfilled and was
+  offered the next at once, until a Tx let go took the asking with it.
 - `cgi-head`: written for it, a control byte then what a script wrote:
   git's `info/refs` head, a `Location` alone, LF-only lines with a
   length, a head saying `chunked`, and an NPH script's status line,

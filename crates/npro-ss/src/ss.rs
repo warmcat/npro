@@ -1569,8 +1569,9 @@ where
 
     /// The stream has payload to write: once its connection can take it,
     /// it is given the chance ([`Kind::Tx`]), and is until it gives
-    /// nothing.  C's `lws_ss_request_tx()`.  On ws, it goes on with a
-    /// message begun; a message is begun with [`Ss::request_tx_len`].
+    /// nothing or lets a chance go unfilled.  C's `lws_ss_request_tx()`.
+    /// On ws, it goes on with a message begun; a message is begun with
+    /// [`Ss::request_tx_len`].
     ///
     /// # Errors
     ///
@@ -2535,6 +2536,7 @@ fn own_tx<'a, U, S, R, T>(
         user,
         kind: Kind::Tx(Tx {
             driver: &mut live.driver,
+            asked: mem::replace(tx, TxWant::Idle),
             want: tx,
             payload,
             now,
@@ -2567,6 +2569,7 @@ fn child_tx_chance<'a, U, S, R, T>(
         user,
         kind: Kind::Tx(Tx {
             driver: &mut live.driver,
+            asked: mem::replace(tx, TxWant::Idle),
             want: tx,
             payload,
             now,
@@ -3474,6 +3477,55 @@ mod tests {
         assert_ne!(again, stream);
         assert_eq!(path, b"/again");
         assert_eq!(written(&mut ss, next), OK);
+    }
+
+    #[test]
+    fn a_chance_to_write_let_go_is_not_offered_again_unasked() {
+        // a stream that asks to write and then lets the chance go
+        // unfilled has declined it: it is offered another only once it
+        // asks again, else an adapter that drops a Tx spins on it
+        let ls = [listener!(WsPolicy::NotTaken)];
+        let mut sl = slots(1);
+        let mut ss = Ss::new(&ls, &mut sl).unwrap();
+        let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+        read(&mut ss, conn, b"GET /one HTTP/1.1\r\n\r\n");
+        let stream = {
+            let Some(Event {
+                stream,
+                kind: Kind::ServerTxn(mut t),
+                ..
+            }) = ss.poll_event(T0)
+            else {
+                panic!("no request");
+            };
+            t.respond(Response {
+                status: 200,
+                content_type: None,
+                content_length: Some(2),
+                headers: &[],
+            })
+            .unwrap();
+            stream
+        };
+        ss.request_tx(stream).unwrap();
+        // offered, and let go
+        assert!(matches!(
+            ss.poll_event(T0).map(|ev| ev.kind),
+            Some(Kind::Tx(_))
+        ));
+        // not offered again, nor once the head has gone out
+        assert!(ss.poll_event(T0).is_none());
+        let head = written(&mut ss, conn);
+        assert!(head.ends_with(b"\r\n\r\n"), "{head:?}");
+        assert!(ss.poll_event(T0).is_none());
+        // asked again, offered again
+        ss.request_tx(stream).unwrap();
+        let sent = u64::try_from(OK.len()).unwrap();
+        assert_eq!(
+            serve(&mut ss, false),
+            [Seen::Tx, Seen::End(Some(200), sent)]
+        );
+        assert_eq!(written(&mut ss, conn), b"ok");
     }
 
     #[test]

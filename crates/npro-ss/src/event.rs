@@ -659,11 +659,18 @@ pub(crate) enum TxWant {
     Message(u64),
 }
 
-/// A stream's chance to write: [`Kind::Tx`].
+/// A stream's chance to write: [`Kind::Tx`].  The chance takes the
+/// stream's asking with it: let go without [`Tx::fill`], it is declined,
+/// and the stream is offered another only once it asks again with
+/// [`crate::ss::Ss::request_tx`].
 #[derive(Debug)]
 pub struct Tx<'a, S, R, T> {
     pub(crate) driver: &'a mut Driver<S, R, S, T>,
+    /// The stream's want, `Idle` while the chance is held: the chance
+    /// took it, and [`Tx::fill`] gives back what is still wanted after.
     pub(crate) want: &'a mut TxWant,
+    /// What was wanted when the chance was offered.
+    pub(crate) asked: TxWant,
     pub(crate) payload: Payload,
     pub(crate) now: Instant,
     /// Which stream of the connection's the payload is for.
@@ -722,11 +729,14 @@ where
         let Self {
             driver,
             want,
+            asked,
             payload,
             now,
             target,
         } = self;
-        if let TxWant::Message(len) = *want {
+        // what is still wanted after, unless this fill ends the asking
+        let mut next = asked;
+        if let TxWant::Message(len) = asked {
             let kind = match payload {
                 Payload::Text => WsKind::Text,
                 Payload::Binary => WsKind::Binary,
@@ -742,7 +752,7 @@ where
                 | (RoleMut::H2Server(_), TxTarget::Connection) => false,
             };
             if begun {
-                *want = TxWant::Wanted;
+                next = TxWant::Wanted;
             }
         }
         let mut pull = Pull {
@@ -777,9 +787,11 @@ where
         } else if !pull.asked && !driver.conn().wants_write() {
             // the connection takes no payload now
             *want = TxWant::Idle;
+        } else {
+            // it gave some, or the connection's own bytes went first and
+            // filled the room: it is asked again once there is more
+            *want = next;
         }
-        // otherwise it gave some, or the connection's own bytes went first
-        // and filled the room: it is asked again once there is more
         pull.total
     }
 }
