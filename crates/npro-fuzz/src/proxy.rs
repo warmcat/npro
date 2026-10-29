@@ -8,10 +8,11 @@
 //! and its bytes read in as the proxy takes them; the client's output
 //! is written a few bytes at a time, so the buffers fill and the holds
 //! happen.  The oracles: nothing panics; a request the proxy took on is
-//! answered, with the origin's status or a page; every byte the origin
-//! sent after its head reaches the client, in order, as far as the
-//! client's answer goes; and the proxy's buffers never pass their
-//! capacity (their type sees to it, so a panic there is a finding).
+//! answered, with the origin's status or a page; the first answer's
+//! body, read plainly on both sides, is the origin's in order, as far
+//! as the client's answer goes, and all of it when the client is told
+//! that is all; and the proxy's buffers never pass their capacity (their
+//! type sees to it, so a panic there is a finding).
 
 use npro_core::random::SeededRandom;
 use npro_core::time::Instant;
@@ -249,6 +250,158 @@ fn origin_turn(
     (moved, gone)
 }
 
+/// The most of a body the reading below takes: the inputs are far
+/// shorter.
+const MAX_BODY: usize = 1 << 20;
+
+/// How a response's body is framed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    Length,
+    Chunked,
+    /// To the connection's close: where it ends is not in the bytes.
+    Close,
+}
+
+/// A response, as a plain reading of RFC 9112 finds it.
+#[derive(Debug)]
+struct Read {
+    status: u16,
+    framing: Framing,
+    body: Vec<u8>,
+    /// The body's end was in the bytes: its length, or the last chunk.
+    complete: bool,
+}
+
+/// `bytes` read as a response with a body: a status line and CRLF
+/// header lines, framed by one `content-length` of digits, by
+/// `transfer-encoding: chunked` alone with chunks with no extensions or
+/// trailers, or by the close.  `None` for anything less plain, which
+/// the oracle does not judge, rather than read it some way the proxy
+/// may not, and for the statuses with no body.
+fn read_response(bytes: &[u8]) -> Option<Read> {
+    let end = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let (head, rest) = bytes.split_at(end.checked_add(4)?);
+    let head = head.get(..end)?;
+    let mut lines = head.split(|b| *b == b'\n');
+    let line = lines.next()?.strip_suffix(b"\r")?;
+    let status = match line.strip_prefix(b"HTTP/1.")? {
+        [b'0' | b'1', b' ', d @ ..] => d.get(..3)?,
+        _ => return None,
+    };
+    let status: u16 = core::str::from_utf8(status).ok()?.parse().ok()?;
+    if !(200..600).contains(&status) || status == 204 || status == 304 {
+        return None;
+    }
+    let (mut length, mut chunked) = (None::<usize>, false);
+    for l in lines {
+        let l = l.strip_suffix(b"\r").unwrap_or(l);
+        let colon = l.iter().position(|b| *b == b':')?;
+        let (name, value) = l.split_at(colon);
+        let value = value.get(1..)?.trim_ascii();
+        if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) || l.contains(&b'\r') {
+            return None;
+        }
+        if name.eq_ignore_ascii_case(b"content-length") {
+            if length.is_some() || value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            length = Some(core::str::from_utf8(value).ok()?.parse().ok()?);
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if chunked || !value.eq_ignore_ascii_case(b"chunked") {
+                return None;
+            }
+            chunked = true;
+        }
+    }
+    let read = |framing, body: &[u8], complete| Read {
+        status,
+        framing,
+        body: body.to_vec(),
+        complete,
+    };
+    match (length, chunked) {
+        (Some(_), true) => None,
+        (Some(n), false) => {
+            if n > MAX_BODY {
+                return None;
+            }
+            let body = rest.get(..n).unwrap_or(rest);
+            Some(read(Framing::Length, body, body.len() == n))
+        }
+        (None, true) => {
+            dechunk(rest).map(|(body, complete)| read(Framing::Chunked, &body, complete))
+        }
+        (None, false) => Some(read(Framing::Close, rest, false)),
+    }
+}
+
+/// The chunked coding's data, and whether its last chunk was there; `None`
+/// for a size line with anything but hex digits.
+fn dechunk(mut rest: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+    loop {
+        let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Some((body, false));
+        };
+        let size = rest.get(..eol)?;
+        if size.is_empty() || size.len() > 6 || !size.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let n = usize::from_str_radix(core::str::from_utf8(size).ok()?, 16).ok()?;
+        rest = rest.get(eol.checked_add(2)?..)?;
+        if n == 0 {
+            return Some((body, rest.starts_with(b"\r\n")));
+        }
+        let Some(data) = rest.get(..n) else {
+            body.extend_from_slice(rest);
+            return Some((body, false));
+        };
+        body.extend_from_slice(data);
+        rest = rest.get(n..)?;
+        match rest {
+            [b'\r', b'\n', more @ ..] => rest = more,
+            [] | [b'\r'] => return Some((body, false)),
+            _ => return None,
+        }
+    }
+}
+
+/// The origin's body reached the client in order, as far as the
+/// client's answer goes, and all of it if the client was told it was
+/// all: judged for the first request, when it was not a HEAD, both
+/// responses read plainly, and the client's status the origin's and
+/// not one the proxy makes itself.
+fn check_relayed(from_client: &[u8], from_origin: &[u8], out: &[u8]) {
+    if from_client.starts_with(b"HEAD ") {
+        return;
+    }
+    let (Some(o), Some(c)) = (read_response(from_origin), read_response(out)) else {
+        return;
+    };
+    if c.status != o.status || c.status == 502 || c.status == 503 {
+        return;
+    }
+    let prefix = o.body.starts_with(&c.body);
+    // told it is all: then it is, and the origin's ended, or was cut
+    // only by its close, which ends a body framed by it
+    let whole = !c.complete || (c.body == o.body && (o.complete || o.framing == Framing::Close));
+    if !prefix || !whole {
+        finding(
+            TARGET,
+            format_args!(
+                "origin's {:?} body of {}{}, the client's {:?} of {}{}",
+                o.framing,
+                o.body.len(),
+                if o.complete { "" } else { " (cut)" },
+                c.framing,
+                c.body.len(),
+                if c.complete { "" } else { " (cut)" },
+            ),
+        );
+    }
+}
+
 /// Runs the target: see the module's description.
 pub fn proxy(data: &[u8]) {
     let (ctl, rest) = control(data);
@@ -259,7 +412,8 @@ pub fn proxy(data: &[u8]) {
         .saturating_mul(usize::from(ctl & 15))
         .checked_div(16)
         .unwrap_or(0);
-    let (mut from_client, mut from_origin) = rest.split_at(at.min(rest.len()));
+    let (client_bytes, origin_bytes) = rest.split_at(at.min(rest.len()));
+    let (mut from_client, mut from_origin) = (client_bytes, origin_bytes);
     let connect_fails = ctl & 16 != 0;
     let pace = usize::from(ctl >> 5).saturating_add(1).saturating_mul(7);
 
@@ -344,5 +498,8 @@ pub fn proxy(data: &[u8]) {
             TARGET,
             format_args!("a request taken on, {} bytes answered", out.len()),
         );
+    }
+    if taken > 0 && !connect_fails {
+        check_relayed(client_bytes, origin_bytes, &out);
     }
 }
