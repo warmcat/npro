@@ -22,6 +22,7 @@
 
 mod certdist;
 mod cgi;
+mod dict;
 mod files;
 mod h1;
 mod h2;
@@ -34,6 +35,7 @@ mod ws;
 
 pub use certdist::certdist_update;
 pub use cgi::cgi_head;
+pub use dict::{Dictionary, MAX_ENTRY};
 pub use files::files;
 pub use h1::{chunked, h1_request, h1_response, uri};
 pub use h2::h2_hpack;

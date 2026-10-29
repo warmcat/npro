@@ -124,7 +124,30 @@ fn mutated(r: &mut SeededRandom, seed: &[u8]) -> Vec<u8> {
     m
 }
 
-/// Runs `t` over its seeds, then over `DRAWN` inputs from `draw`.
+/// A seed with entries of the target's dictionary spliced in, as
+/// libFuzzer's mutator does with `-dict=`.
+fn spliced(r: &mut SeededRandom, seed: &[u8], dict: &[&[u8]]) -> Vec<u8> {
+    let mut m = seed.to_vec();
+    for _ in 0..=below(r, 3) {
+        let at = index_below(r, m.len().saturating_add(1));
+        let w = dict
+            .get(index_below(r, dict.len()))
+            .copied()
+            .unwrap_or_default();
+        if below(r, 2) == 0 {
+            m.splice(at..at, w.iter().copied());
+        } else {
+            // over what is there, as far as it goes
+            let end = at.saturating_add(w.len()).min(m.len());
+            m.splice(at..end, w.iter().copied());
+        }
+    }
+    m
+}
+
+/// Runs `t` over its seeds, then over `DRAWN` inputs from `draw`, and,
+/// for a target with a dictionary, a quarter as many seeds with its
+/// entries spliced in.
 fn smoke(
     t: Target,
     mut draw: impl FnMut(&mut SeededRandom, &[Vec<u8>]) -> Vec<u8>,
@@ -146,7 +169,66 @@ fn smoke(
     for _ in 0..DRAWN {
         t.run(&draw(&mut r, &seeds));
     }
+    if let Some(d) = t.dictionary() {
+        let words: Vec<&[u8]> = d.entries().collect();
+        for _ in 0..DRAWN / 4 {
+            let seed = seeds
+                .get(index_below(&mut r, seeds.len()))
+                .map_or(&[][..], Vec::as_slice);
+            t.run(&spliced(&mut r, seed, &words));
+        }
+    }
     Ok(())
+}
+
+/// One entry of a dictionary file, read as libFuzzer reads it.
+fn dict_entry(line: &str) -> Option<Vec<u8>> {
+    let mut rest = line.strip_prefix('"')?.strip_suffix('"')?.as_bytes();
+    let mut out = Vec::new();
+    while let Some((b, more)) = rest.split_first() {
+        rest = more;
+        if *b != b'\\' {
+            out.push(*b);
+            continue;
+        }
+        let (e, after) = rest.split_first()?;
+        rest = after;
+        match e {
+            b'\\' | b'"' => out.push(*e),
+            b'x' => {
+                let hex = core::str::from_utf8(rest.get(..2)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                rest = rest.get(2..)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+#[test]
+fn dictionaries_read_back() {
+    for t in Target::ALL {
+        let Some(d) = t.dictionary() else {
+            continue;
+        };
+        let file = d.to_file(t);
+        let read: Vec<Vec<u8>> = file
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| dict_entry(l).unwrap_or_else(|| panic!("{}: {l}", t.name())))
+            .collect();
+        let made: Vec<Vec<u8>> = d.entries().map(<[u8]>::to_vec).collect();
+        assert_eq!(read, made, "{}", t.name());
+        assert!(!made.is_empty(), "{}", t.name());
+        for e in &made {
+            assert!(
+                !e.is_empty() && e.len() <= npro_fuzz::MAX_ENTRY,
+                "{}",
+                t.name()
+            );
+        }
+    }
 }
 
 /// A drawn input: the first byte is the target's choice of split, then

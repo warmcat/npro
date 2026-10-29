@@ -29,11 +29,11 @@ const T0: Instant = Instant::from_micros(1_000_000_000);
 
 type S<'s> = Ss<'s, (), Vec<u8>, SeededRandom>;
 
-const PROTOCOLS: [&[u8]; 1] = [b"echo"];
+pub(crate) const PROTOCOLS: [&[u8]; 1] = [b"echo"];
 
 /// The h1 listener's vhosts: `a` serving everything but `/none`, with a
 /// route under it, and `b` serving `/only` alone.
-const H1_VHOSTS: [Vhost<'static>; 2] = [
+pub(crate) const H1_VHOSTS: [Vhost<'static>; 2] = [
     Vhost {
         name: "a",
         routes: &[
@@ -70,7 +70,7 @@ const H1_VHOSTS: [Vhost<'static>; 2] = [
 ];
 
 /// The ws listener's vhost: ws taken on `/`, with permessage-deflate.
-const WS_VHOSTS: [Vhost<'static>; 1] = [Vhost {
+pub(crate) const WS_VHOSTS: [Vhost<'static>; 1] = [Vhost {
     name: "ws",
     routes: &[Route {
         path: "/",

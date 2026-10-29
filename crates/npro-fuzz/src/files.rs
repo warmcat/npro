@@ -30,7 +30,7 @@ const T0: Instant = Instant::from_micros(1_000_000_000);
 /// finding.
 const MAX_EVENTS: usize = 4096;
 
-const WWW: Mount<'static> = Mount {
+pub(crate) const WWW: Mount<'static> = Mount {
     root: "/srv/www",
     default: "index.html",
     cache: Cache::For {
@@ -44,7 +44,7 @@ const WWW: Mount<'static> = Mount {
     ],
 };
 
-const DOCS: Mount<'static> = Mount {
+pub(crate) const DOCS: Mount<'static> = Mount {
     root: "/srv/docs/",
     default: "index.html",
     cache: Cache::NoCache,
@@ -75,7 +75,7 @@ const ROUTES: [Route<'static>; 3] = [
     },
 ];
 
-const VHOSTS: [Vhost<'static>; 1] = [Vhost {
+pub(crate) const VHOSTS: [Vhost<'static>; 1] = [Vhost {
     name: "fuzz",
     routes: &ROUTES,
     headers: &[(b"x-vhost", b"1")],
@@ -84,7 +84,7 @@ const VHOSTS: [Vhost<'static>; 1] = [Vhost {
 
 /// The files in the tree, each `len` long, and the directories above
 /// them.
-const FILES: [(&str, u64); 6] = [
+pub(crate) const FILES: [(&str, u64); 6] = [
     ("/srv/www/index.html", 12),
     ("/srv/www/a/index.html", 0),
     ("/srv/www/a/b/x.tar.gz", 40_000),

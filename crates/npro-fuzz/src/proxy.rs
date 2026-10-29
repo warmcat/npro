@@ -35,7 +35,7 @@ const T0: Instant = Instant::from_micros(1_000_000_000);
 /// finding.
 const MAX_EVENTS: usize = 4096;
 
-const UP: Upstream<'static> = Upstream {
+pub(crate) const UP: Upstream<'static> = Upstream {
     address: "unix:/origin",
     path: "/o",
     host: "origin",
@@ -49,7 +49,7 @@ const ROUTES: [Route<'static>; 1] = [Route {
     headers: &[],
 }];
 
-const VHOSTS: [Vhost<'static>; 1] = [Vhost {
+pub(crate) const VHOSTS: [Vhost<'static>; 1] = [Vhost {
     name: "fuzz",
     routes: &ROUTES,
     headers: &[],

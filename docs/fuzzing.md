@@ -47,6 +47,33 @@ whole and in pieces, is what `crates/npro-test/tests/h1_c.rs` checks:
 npro's parser against C's over thousands of heads
 ([its README](../crates/npro-test/h1/README.md)).
 
+## Guiding the fuzzer
+
+Mutating a byte at a time, libFuzzer has to hit on `transfer-encoding:`, a
+whole h2 frame header or the path a route serves by chance before it can
+explore what they lead to.  Two things shorten that:
+
+- **Dictionaries.**  Each target whose format has tokens gets one, the
+  tokens libFuzzer splices in whole: `Target::dictionary` in
+  `crates/npro-fuzz/src/dict.rs`.  Where the code under test knows them,
+  they come from it: npro-h1's token table for the header names (as it
+  spells them, and capitalised as peers send them), npro-h2's frame types
+  and settings ids, and the vhosts, routes, files and upstream the
+  `ss-server`, `files` and `proxy` harnesses configure.  The rest are the
+  format's syntax and edge values: ws frame heads and close codes, hpack
+  representations, JSON escapes and numbers, PEM armour, CGI's fields.
+  `scripts/fuzz.sh` writes them afresh every run, with the
+  `npro-fuzz-dicts` bin, so they cannot fall behind what they are for.
+  The hashes, base64, UTF-8 and transcript targets have none.
+- **Value profiling** (`-use_value_profile=1`).  cargo-fuzz builds with
+  comparisons traced, and with this a comparison's operands coming
+  closer counts as progress the fuzzer keeps: a length check, a limit, a
+  magic value.
+
+The smoke tests check every dictionary reads back as libFuzzer reads it,
+and run each target over its seeds with the dictionary's entries spliced
+in.
+
 ## Where things are
 
 - `crates/npro-fuzz`: the harnesses, one safe `fn(&[u8])` per target, and
@@ -60,8 +87,11 @@ npro's parser against C's over thousands of heads
 - `fuzz/seeds/<target>/`: the hand-made seeds each corpus starts from
   (its [README](../fuzz/seeds/README.md)).  `transcript` also starts from
   the vendored transcripts.
-- `scripts/fuzz.sh`: builds the targets and runs libFuzzer over them, by
-  hand or under sai.  It follows the C tree's `fuzz/run.sh`.
+- `crates/npro-fuzz/src/dict.rs` and `src/bin/npro-fuzz-dicts.rs`: the
+  dictionaries, and what writes them as `<target>.dict` files.
+- `scripts/fuzz.sh`: builds the targets, writes the dictionaries, and
+  runs libFuzzer over them, by hand or under sai.  It follows the C
+  tree's `fuzz/run.sh`.
 
 ## Running it by hand
 
@@ -82,7 +112,10 @@ CORPUS=~/npro-corpus scripts/fuzz.sh 3600
 ```
 
 It checks the fuzz workspace with `cargo deny` before building anything,
-and builds with AddressSanitizer and debug assertions.  `FUZZ_OPTS` passes
+and builds with AddressSanitizer and debug assertions.  The dictionaries
+go to `<build>/dicts/`; to give one to a target run by hand, write them
+with `cargo run -p npro-fuzz --bin npro-fuzz-dicts -- <dir>` and pass
+`-dict=<dir>/<target>.dict`.  `FUZZ_OPTS` passes
 more flags to libFuzzer: `FUZZ_OPTS=-verbosity=0` leaves out its line for
 every new unit and its periodic status, keeping the setup, the final
 stats and any report.  Builds and corpora
@@ -140,9 +173,11 @@ needs.  sai gives the script:
 2. A `Target` variant, its name, and its arm in `Target::run`.
 3. A smoke test in `crates/npro-fuzz/tests/smoke.rs`, drawing inputs
    that reach the code, which random bytes often do not.
-4. Its seeds in `fuzz/seeds/<name>/`: for a protocol parser, C's corpus
+4. Its arm in `Target::dictionary`: the tokens of its format, taken
+   from the code under test or the harness where they are there.
+5. Its seeds in `fuzz/seeds/<name>/`: for a protocol parser, C's corpus
    for it, copied with where it came from.
-5. A `[[bin]]` in `fuzz/Cargo.toml` and its one-line
+6. A `[[bin]]` in `fuzz/Cargo.toml` and its one-line
    `fuzz/fuzz_targets/<name>.rs`.
 
 `scripts/fuzz.sh` and sai pick it up from `cargo fuzz list`.  A target

@@ -11,7 +11,9 @@
 #   CORPUS=~/corpus scripts/fuzz.sh     # keep the corpora somewhere lasting
 #
 # The targets are the bins of the fuzz/ workspace, built by cargo-fuzz with
-# nightly, AddressSanitizer and debug assertions.  FUZZ_OPTS adds libFuzzer
+# nightly, AddressSanitizer and debug assertions.  Each runs with value
+# profiling and, where its format has tokens, a dictionary of them, written
+# into <build>/dicts by npro-fuzz-dicts first.  FUZZ_OPTS adds libFuzzer
 # flags, eg, FUZZ_OPTS=-verbosity=0 to leave out its line for every new
 # unit and its periodic status, as scripts/sai.sh does for sai's logs.
 #
@@ -109,6 +111,13 @@ cargo +nightly fuzz build --fuzz-dir fuzz -O --debug-assertions \
 	--target-dir "$BUILD"
 host=$(rustc +nightly -vV | sed -n 's/^host: //p')
 BIN="$BUILD/$host/release"
+
+# each target's dictionary of its format's tokens, made afresh from the
+# tables and harnesses being fuzzed (docs/fuzzing.md)
+echo "== dictionaries"
+DICTS="$BUILD/dicts"
+cargo run --locked -q -p npro-fuzz --bin npro-fuzz-dicts \
+	--target-dir "$BUILD/dicts-build" -- "$DICTS"
 
 ALL=$(cargo +nightly fuzz list --fuzz-dir fuzz)
 if [ "$#" -gt 0 ]; then
@@ -226,13 +235,25 @@ replay_known() {
 	done
 }
 
-# the first corpus dir receives new discoveries; the seed dirs are only read
+# the first corpus dir receives new discoveries; the seed dirs are only
+# read.  A target with a dictionary gets it, so the mutator can splice in
+# whole header names, frame headers and the harness' paths instead of
+# having to hit on them a byte at a time; value profiling makes the
+# operands of comparisons count as coverage, so getting closer to a magic
+# value or a length check is progress the fuzzer keeps.
 run_target() {
+	dict=""
+	if [ -r "$DICTS/$1.dict" ]; then
+		dict="-dict=$DICTS/$1.dict"
+	fi
+
 	# shellcheck disable=SC2046,SC2086
 	"$BIN/$1" "$CORPUS/corpus-$1" $(seeds "$1") \
 		-max_total_time="$SECS" \
 		-print_final_stats=1 \
 		-artifact_prefix="$ARTIFACTS/" \
+		-use_value_profile=1 \
+		$dict \
 		${FUZZ_OPTS:-}
 }
 
