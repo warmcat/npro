@@ -79,11 +79,13 @@ The protocol crates' targets start from the C library's corpora
   for the 404 document, and a request for the application's route.
 - `proxy`: written for it, a control byte (the split between the
   client's bytes and the origin's, in sixteenths; whether the connect
-  fails; the client's write pace) then both: a GET with arguments and a
-  cookie answered with a length, a POST's body passed on, an answer
-  with no length, a connect that fails, an origin gone mid-head, a
-  chunked upload refused, and a HEAD answered with cookies and a
-  location; `regress-http10` is an HTTP/1.0 request, whose answer the
+  fails; the client's write pace), a second (the origin's pace, how
+  many turns its connect waits, whether the client waits for its
+  answer: 0 for none of it) then both: a GET with arguments and a
+  cookie answered with a length, a POST's body passed on to a client
+  that waits for its answer, an answer with no length, a connect
+  that fails, an origin gone mid-head, a chunked upload refused, and
+  a HEAD answered with cookies and a location; `regress-http10` is an HTTP/1.0 request, whose answer the
   harness once expected in HTTP/1.1; `regress-head-fills-tx` is a POST
   whose request onward, head alone, fills the origin connection's tx
   buffer exactly, with a GET pipelined behind it, so the client stays:
@@ -100,6 +102,13 @@ The protocol crates' targets start from the C library's corpora
   the stream never asked for payload, and its asking to write stood:
   with nothing more to say the front dropped each Tx unfilled and was
   offered the next at once, until a Tx let go took the asking with it.
+  `slow-origin-chunked` is an origin connected three turns late
+  answering chunked five bytes a turn, and `slow-origin-post` an upload
+  it takes five bytes a turn, each to a client that waits for its
+  answer; `regress-patient-short-upload` is the latter cut short, the
+  client sending only some of its upload and waiting, then closing,
+  which the harness once stopped looking at before the close let the
+  client go, and took for a request left unanswered.
 - `cgi-head`: written for it, a control byte then what a script wrote:
   git's `info/refs` head, a `Location` alone, LF-only lines with a
   length, a head saying `chunked`, and an NPH script's status line,

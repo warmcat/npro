@@ -1,0 +1,8 @@
+!POST /u HTTP/1.1
+Host: f
+Content-Length: 40
+
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuHTTP/1.1 201 Created
+Content-Length: 2
+
+ok                                                                                                                                                                                                                                                                                                                                                     

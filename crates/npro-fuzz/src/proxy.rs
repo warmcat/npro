@@ -7,7 +7,13 @@
 //! origin's connect is made, or failed when the control byte says so,
 //! and its bytes read in as the proxy takes them; the client's output
 //! is written a few bytes at a time, so the buffers fill and the holds
-//! happen.  The oracles: nothing panics; a request the proxy took on is
+//! happen.  A second control byte paces the origin, as the first does
+//! the client: how much of what the proxy sends it is taken, and how
+//! much of its own it gives, each turn, and how many turns the connect
+//! to it waits for its answer; and whether the client, rather than
+//! closing as soon as it has sent all it had, waits until nothing more
+//! comes; 0 is an origin that takes and gives all it can and is
+//! connected at once, and a client that closes at once.  The oracles: nothing panics; a request the proxy took on is
 //! answered, with the origin's status or a page; the first answer's
 //! body, read plainly on both sides, is the origin's in order, as far
 //! as the client's answer goes, and all of it when the client is told
@@ -220,6 +226,7 @@ fn settle(ss: &mut S<'_>, c: ConnId) -> bool {
 fn origin_turn(
     ss: &mut S<'_>,
     oc: ConnId,
+    pace: usize,
     from_origin: &mut &[u8],
     origin_fin: &mut bool,
     taken: &mut usize,
@@ -227,7 +234,7 @@ fn origin_turn(
     let mut moved = false;
     if let Ok(Want::Io(io)) = ss.want(T0, oc) {
         if let Some(w) = io.write {
-            let n = w.len();
+            let n = w.len().min(pace);
             let _ = ss.write_done(T0, oc, n);
             moved = true;
         }
@@ -239,7 +246,13 @@ fn origin_turn(
                 moved = true;
             }
         }
-    } else if let Ok(n) = ss.received(T0, oc, from_origin) {
+    } else if let Ok(n) = ss.received(
+        T0,
+        oc,
+        from_origin
+            .get(..pace.min(from_origin.len()))
+            .unwrap_or_default(),
+    ) {
         *from_origin = from_origin.get(n..).unwrap_or_default();
         moved |= n > 0;
     }
@@ -402,9 +415,71 @@ fn check_relayed(from_client: &[u8], from_origin: &[u8], out: &[u8]) {
     }
 }
 
+/// The connect asked for, if one is, waits a turn, or is answered once
+/// its waiting is done: made, its connection the origin's, or failed.
+/// Whether anything moved.
+fn connect_turn(
+    ss: &mut S<'_>,
+    asked: &mut Option<(ConnId, u8)>,
+    fails: bool,
+    origin: &mut Option<ConnId>,
+) -> bool {
+    match *asked {
+        Some((conn, 0)) => {
+            *asked = None;
+            if fails {
+                let _ = ss.connect_failed(T0, conn);
+            } else if ss.connected(T0, conn, None).is_ok() {
+                *origin = Some(conn);
+            }
+            true
+        }
+        Some((conn, waits)) => {
+            *asked = Some((conn, waits.saturating_sub(1)));
+            true
+        }
+        None => false,
+    }
+}
+
+/// The client's turn: up to `pace` of what the proxy writes it taken
+/// into `out`, or its connection carried along.  Whether anything moved,
+/// and whether the connection is gone.
+fn client_turn(ss: &mut S<'_>, client: ConnId, pace: usize, out: &mut Vec<u8>) -> (bool, bool) {
+    match ss.want(T0, client) {
+        Ok(Want::Io(Io { write: Some(w), .. })) => {
+            let n = w.len().min(pace);
+            out.extend_from_slice(w.get(..n).unwrap_or_default());
+            let _ = ss.write_done(T0, client, n);
+            (true, false)
+        }
+        Ok(Want::Io(_)) => (false, false),
+        Ok(Want::HalfClose | Want::Release(_)) | Err(_) => {
+            let gone = settle(ss, client);
+            (gone, gone)
+        }
+    }
+}
+
+/// Nothing moved: a patient client closes now, once nothing more comes,
+/// and a client that has closed may have been let go by what it was
+/// told this turn.  Whether to go on.
+fn client_quiet(ss: &mut S<'_>, client: ConnId, patient: bool, fin: &mut bool) -> bool {
+    if patient && !*fin {
+        *fin = true;
+        let _ = ss.read_done(T0, client, 0);
+        return true;
+    }
+    matches!(
+        ss.want(T0, client),
+        Ok(Want::HalfClose | Want::Release(_)) | Err(_)
+    )
+}
+
 /// Runs the target: see the module's description.
 pub fn proxy(data: &[u8]) {
     let (ctl, rest) = control(data);
+    let (origin_ctl, rest) = control(rest);
     // the client's bytes, then the origin's, split where the control
     // byte says, in sixteenths
     let at = rest
@@ -416,6 +491,12 @@ pub fn proxy(data: &[u8]) {
     let (mut from_client, mut from_origin) = (client_bytes, origin_bytes);
     let connect_fails = ctl & 16 != 0;
     let pace = usize::from(ctl >> 5).saturating_add(1).saturating_mul(7);
+    let origin_pace = match origin_ctl & 7 {
+        0 => usize::MAX,
+        n => usize::from(n).saturating_mul(5),
+    };
+    let connect_waits = (origin_ctl >> 3) & 3;
+    let patient = origin_ctl & 0x20 != 0;
 
     let listeners = [Listener {
         name: "fuzz",
@@ -432,6 +513,8 @@ pub fn proxy(data: &[u8]) {
         .accepted(T0, ListenerId::new(0), None, None)
         .unwrap_or_else(|e| finding(TARGET, format_args!("not accepted: {e}")));
     let mut origin: Option<ConnId> = None;
+    // a connect asked for, and how many more turns it waits
+    let mut asked: Option<(ConnId, u8)> = None;
     let mut taken = 0;
     let mut out = Vec::new();
     let mut client_gone = false;
@@ -445,49 +528,42 @@ pub fn proxy(data: &[u8]) {
                 from_client = from_client.get(n..).unwrap_or_default();
                 moved_any |= n > 0;
             }
-        } else if !client_gone && !client_fin {
+        } else if !client_gone && !client_fin && !patient {
             client_fin = true;
             if ss.read_done(T0, client, 0).is_ok() {
                 moved_any = true;
             }
         }
-        if let Some((conn, _)) = ss.next_connect() {
-            if connect_fails {
-                let _ = ss.connect_failed(T0, conn);
-            } else if ss.connected(T0, conn, None).is_ok() {
-                origin = Some(conn);
-            }
-            moved_any = true;
+        if asked.is_none() {
+            asked = ss.next_connect().map(|(conn, _)| (conn, connect_waits));
         }
+        moved_any |= connect_turn(&mut ss, &mut asked, connect_fails, &mut origin);
         events(&mut ss, &mut taken);
         if let Some(oc) = origin {
-            let (moved, gone) =
-                origin_turn(&mut ss, oc, &mut from_origin, &mut origin_fin, &mut taken);
+            let (moved, gone) = origin_turn(
+                &mut ss,
+                oc,
+                origin_pace,
+                &mut from_origin,
+                &mut origin_fin,
+                &mut taken,
+            );
             moved_any |= moved;
             if gone {
                 origin = None;
             }
         }
         if !client_gone {
-            match ss.want(T0, client) {
-                Ok(Want::Io(Io { write: Some(w), .. })) => {
-                    let n = w.len().min(pace);
-                    out.extend_from_slice(w.get(..n).unwrap_or_default());
-                    let _ = ss.write_done(T0, client, n);
-                    moved_any = true;
-                }
-                Ok(Want::Io(_)) => {}
-                Ok(Want::HalfClose | Want::Release(_)) | Err(_) => {
-                    if settle(&mut ss, client) {
-                        client_gone = true;
-                        moved_any = true;
-                    }
-                }
-            }
+            let (moved, gone) = client_turn(&mut ss, client, pace, &mut out);
+            moved_any |= moved;
+            client_gone = gone;
             events(&mut ss, &mut taken);
         }
         if !moved_any {
-            break;
+            if client_gone || !client_quiet(&mut ss, client, patient, &mut client_fin) {
+                break;
+            }
+            client_gone = settle(&mut ss, client);
         }
     }
     // a client that went before its answer (one that stopped short of
