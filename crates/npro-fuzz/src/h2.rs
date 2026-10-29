@@ -330,6 +330,13 @@ impl Model {
             .list_len
             .saturating_add(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
         if self.list_len > self.max_list {
+            // C's rule for a block decoded into nothing: a request past
+            // the list size is refused on its own, trailers fail their
+            // stream, but a block for no stream has none to refuse, so
+            // the connection goes (ENHANCE_YOUR_CALM)
+            if self.kind == Block::Nowhere {
+                return self.fail("header list size exceeded on a sink");
+            }
             self.oversized = true;
         }
         self.pending.extend_from_slice(bytes);

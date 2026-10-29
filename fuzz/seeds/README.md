@@ -88,7 +88,10 @@ The protocol crates' targets start from the C library's corpora
   `:path` ending in a `%`, which the model once took, and
   `regress-path-in-oversized-block` a bad `:path` in a block past the
   list size, which the model once refused where the decoder, with no
-  table left to decode it into, does not look.
+  table left to decode it into, does not look;
+  `regress-sink-list-size` is a HEADERS frame on stream 0 past the list
+  size, a block decoded into nothing which the decoder refuses for the
+  connection, as C does, and the model once took.
 
 A `tight-*` seed's control byte has its top bit set, choosing the small
 table with token limits.  A seed named `regress-*` is an input the fuzzer
