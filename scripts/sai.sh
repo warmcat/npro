@@ -152,7 +152,17 @@ oracle)
 		echo "== the transcripts match C $(git -C "$c" log -1 --format=%h)"
 		exit 0
 	fi
+	want="$(cut -c1-40 "$ours/C-COMMIT")"
 	echo "C's transcripts differ from those of $(cut -c1-12 "$ours/C-COMMIT"):"
+	# The fetch is shallow, so a C-COMMIT that is not in it is either not
+	# on main-dev yet, or older than the fetched depth and C has changed
+	# the transcripts since
+	if ! git -C "$c" cat-file -e "$want^{commit}" 2>/dev/null; then
+		echo "that commit is not in the fetched main-dev: push it to"
+		echo "libwebsockets.org if it is not there yet"
+	elif ! git -C "$c" merge-base --is-ancestor "$want" HEAD; then
+		echo "that commit is not an ancestor of the main-dev built here"
+	fi
 	echo "if C changed them, sync them with scripts/sync-c-oracle.sh and say"
 	echo "why in the commit; if C did not, this build lacks an option they need"
 	exit 1
