@@ -41,6 +41,14 @@ The protocol crates' targets start from the C library's corpora
 - `h2-server`: C's `fuzz/fuzz-h2/seeds`, each behind a control byte of
   0, named as there: the frames C's `fuzz-h2` feeds its server after an
   h2c upgrade and the preface, which the target feeds after the same.
+  Some written for it use the control byte's other choices
+  (`crates/npro-fuzz/src/h2_server.rs`), with the peer's streams from 3,
+  since 1 is the upgrade's: `room-headers-s3`, a GET answered 80 bytes
+  at a time; `timed-stalled-s3`, a request that never ends while PINGs
+  come and time passes; `timed-held-s3`, a request held unanswered as
+  the peer goes quiet; `timed-idle`, PINGs and then quiet; and
+  `held-window-two`, two GETs answered a piece late under a window of
+  2, then the WINDOW_UPDATEs.
 - `ss-server`: written for it, a control byte first, then the operations
   `crates/npro-fuzz/src/ss.rs` reads: a GET answered, two pipelined and a
   hangup, a POST's body, a stream destroyed, a head that times out, a ws
