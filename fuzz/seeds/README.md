@@ -54,6 +54,16 @@ The protocol crates' targets start from the C library's corpora
   `regress-ws-not-upgraded` is a ws connect the server answers with
   200, which was once told as the server's refusal, an event a
   transaction's end follows.
+  The `h2-*` seeds accept on the listener taking h2 from the first byte
+  (an accept's `arg` 16) and `h2c-upgrade` on the one taking it by the
+  h2c upgrade (24), the frames fed in pieces of at most 47 bytes: a GET
+  answered; a POST's body in two DATA frames; two streams at once and a
+  third refused for want of a slot; a stream the peer resets, and one
+  the application destroys; an initial window of 1, the answer waiting
+  on WINDOW_UPDATEs; a request never finished, with time passing; a
+  GOAWAY with a stream open, then the FIN; ws over h2 (RFC 8441), a
+  message echoed and a close; and an h1 connection and an h2 one
+  sharing the slots.
 - `files`: written for it, a control byte then the request: a file, a
   directory's default document, a route asked for without its `/`, a
   HEAD with a matching `if-none-match`, a large file, a path reaching

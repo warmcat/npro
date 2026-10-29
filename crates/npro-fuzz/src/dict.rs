@@ -484,6 +484,7 @@ impl Target {
                 d.add_all(crate::ss::PROTOCOLS);
                 h1(&mut d);
                 ws(&mut d);
+                h2(&mut d);
             }
             Self::Files => {
                 use crate::files::{DOCS, FILES, VHOSTS, WWW};

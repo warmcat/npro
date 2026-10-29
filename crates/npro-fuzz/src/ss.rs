@@ -6,6 +6,8 @@ use npro_core::random::SeededRandom;
 use npro_core::time::Instant;
 use npro_h1::client::{Connection, Request, RequestBody, Scheme};
 use npro_h1::server::Config;
+use npro_h2::server::Config as H2Config;
+use npro_h2::settings::{Id, Settings};
 use npro_io::driver::{Buffers, NetBuffers, Want};
 use npro_io::tls::NoTls;
 use npro_ss::access::{MAX_LINE, Record};
@@ -31,46 +33,45 @@ type S<'s> = Ss<'s, (), Vec<u8>, SeededRandom>;
 
 pub(crate) const PROTOCOLS: [&[u8]; 1] = [b"echo"];
 
-/// The h1 listener's vhosts: `a` serving everything but `/none`, with a
-/// route under it, and `b` serving `/only` alone.
-pub(crate) const H1_VHOSTS: [Vhost<'static>; 2] = [
-    Vhost {
-        name: "a",
-        routes: &[
-            Route {
-                path: "/",
-                matching: Match::Prefix,
-                to: "app",
-                ws: Ws::NotTaken,
-                headers: &[],
-            },
-            Route {
-                path: "/under",
-                matching: Match::Prefix,
-                to: "under",
-                ws: Ws::NotTaken,
-                headers: &[(b"x-route", b"under")],
-            },
-        ],
-        headers: &[(b"x-vhost", b"1")],
-        not_found: None,
-    },
-    Vhost {
-        name: "b",
-        routes: &[Route {
-            path: "/only",
-            matching: Match::Exact,
-            to: "only",
+/// `a`, serving everything, with a route under it.
+const VHOST_A: Vhost<'static> = Vhost {
+    name: "a",
+    routes: &[
+        Route {
+            path: "/",
+            matching: Match::Prefix,
+            to: "app",
             ws: Ws::NotTaken,
             headers: &[],
-        }],
-        headers: &[],
-        not_found: None,
-    },
-];
+        },
+        Route {
+            path: "/under",
+            matching: Match::Prefix,
+            to: "under",
+            ws: Ws::NotTaken,
+            headers: &[(b"x-route", b"under")],
+        },
+    ],
+    headers: &[(b"x-vhost", b"1")],
+    not_found: None,
+};
 
-/// The ws listener's vhost: ws taken on `/`, with permessage-deflate.
-pub(crate) const WS_VHOSTS: [Vhost<'static>; 1] = [Vhost {
+/// `b`, serving `/only` alone.
+const VHOST_B: Vhost<'static> = Vhost {
+    name: "b",
+    routes: &[Route {
+        path: "/only",
+        matching: Match::Exact,
+        to: "only",
+        ws: Ws::NotTaken,
+        headers: &[],
+    }],
+    headers: &[],
+    not_found: None,
+};
+
+/// `ws`, taking ws on `/`, with permessage-deflate.
+const VHOST_WS: Vhost<'static> = Vhost {
     name: "ws",
     routes: &[Route {
         path: "/",
@@ -86,9 +87,35 @@ pub(crate) const WS_VHOSTS: [Vhost<'static>; 1] = [Vhost {
     }],
     headers: &[],
     not_found: None,
-}];
+};
 
-fn listeners() -> [Listener<'static>; 2] {
+/// The h1 listener's vhosts.
+pub(crate) const H1_VHOSTS: [Vhost<'static>; 2] = [VHOST_A, VHOST_B];
+
+/// The ws listener's vhost.
+pub(crate) const WS_VHOSTS: [Vhost<'static>; 1] = [VHOST_WS];
+
+/// The h2 listeners' vhosts: all three, so a request on h2 is routed as on
+/// h1, and ws is taken over h2 (RFC 8441) on `ws`.
+const H2_VHOSTS: [Vhost<'static>; 3] = [VHOST_A, VHOST_B, VHOST_WS];
+
+/// The h2 listeners' dynamic table: C's default, not its stock 64K, so
+/// the slots stay small.
+const H2_TABLE: u32 = 4096;
+
+/// How the h2 listeners take h2: C's stock settings, but the table.
+fn h2_config() -> H2Config {
+    let mut s = Settings::STOCK;
+    s.set(Id::HeaderTableSize, H2_TABLE);
+    H2Config::new()
+        .with_settings(s)
+        .unwrap_or_else(|e| finding(TARGET, format_args!("h2 settings refused: {e:?}")))
+}
+
+/// The listeners: h1, and ws, as `accept`'s `arg % 2` picks, and the two
+/// taking h2 on all the vhosts, as `arg`'s bits 4 and 3 pick:
+/// from the first byte, and by the h2c upgrade.
+fn listeners() -> [Listener<'static>; 4] {
     [
         Listener {
             name: "h1",
@@ -105,6 +132,22 @@ fn listeners() -> [Listener<'static>; 2] {
             h1: Config::default(),
             h2: H2::Off,
             vhosts: &WS_VHOSTS,
+        },
+        Listener {
+            name: "h2",
+            bind: "unix:/h2",
+            tls: Tls::Plain,
+            h1: Config::default(),
+            h2: H2::PriorKnowledge(h2_config()),
+            vhosts: &H2_VHOSTS,
+        },
+        Listener {
+            name: "h2c",
+            bind: "unix:/h2c",
+            tls: Tls::Plain,
+            h1: Config::default(),
+            h2: H2::Negotiated(h2_config()),
+            vhosts: &H2_VHOSTS,
         },
     ]
 }
@@ -125,7 +168,7 @@ fn slot() -> Slot<(), Vec<u8>, SeededRandom> {
             rx: Vec::new(),
             tx: Vec::new(),
         },
-        h2: Vec::new(),
+        h2: vec![0; usize::try_from(H2_TABLE).unwrap_or(0)],
     })
 }
 
@@ -147,6 +190,9 @@ struct Run<'s> {
     /// Streams told a request whose transaction's end they are owed.
     open: Vec<StreamId>,
     accepted: usize,
+    /// Whether a connection was accepted on a listener taking h2, whose
+    /// streams the peer opens, each in a slot of its own.
+    h2: bool,
     /// How the application last chose to answer.
     how: u8,
 }
@@ -332,7 +378,14 @@ impl Run<'_> {
     /// a stream not yet destroyed or told it is gone, and by the one told
     /// last, whose slot is let go at the next look.  A stream on a
     /// connection not released is counted twice, so this is never less.
+    ///
+    /// Once h2 is in play it is not known: a stream the peer opened takes
+    /// a slot before it is told anything, and is let go when its
+    /// connection is done with it, so any number may be held.
     fn holding(&self) -> usize {
+        if self.h2 {
+            return usize::MAX;
+        }
         let unreleased = self.conns.iter().filter(|(_, r)| !r).count();
         let ended = self
             .streams
@@ -411,15 +464,23 @@ impl Run<'_> {
 
     fn accept(&mut self, listener: u8) {
         let must = self.holding() < SLOTS;
-        match self.ss.accepted(
-            self.now,
-            ListenerId::new(u32::from(listener % 2)),
-            None,
-            None,
-        ) {
+        let l = match (listener & 16 != 0, listener & 8 != 0) {
+            (false, _) => listener % 2,
+            (true, false) => 2,
+            (true, true) => 3,
+        };
+        match self
+            .ss
+            .accepted(self.now, ListenerId::new(u32::from(l)), None, None)
+        {
             Ok(c) => {
                 self.conns.push((c, false));
-                self.accepted = self.accepted.saturating_add(1);
+                self.h2 |= l >= 2;
+                // a connection h2 from the first byte has no stream of
+                // its own: its streams are the peer's
+                if l != 2 {
+                    self.accepted = self.accepted.saturating_add(1);
+                }
             }
             Err(AcceptError::Full) if !must => {}
             Err(e) => finding(TARGET, format_args!("accept refused: {e}")),
@@ -638,19 +699,21 @@ enum Then {
     Gone,
 }
 
-/// npro-ss's server streams on two listeners, h1 and ws with
-/// permessage-deflate, in three slots with small buffers, driven by the
-/// input: accepts, bytes from peers, the application's answers and calls,
-/// short writes, hangups, FINs, and time passing.
+/// npro-ss's server streams on four listeners, h1, ws with
+/// permessage-deflate, and h2 from the first byte and by the h2c upgrade,
+/// in three slots with small buffers, driven by the input: accepts, bytes
+/// from peers, the application's answers and calls, short writes,
+/// hangups, FINs, and time passing.
 ///
 /// Nothing panics; no look at the streams goes on without end; a stream is
 /// never told anything once destroyed or told it is gone, and its id is
 /// refused from then; a released connection's id is refused; an accept is
-/// refused only when the slots are in use; and an id whose stream or
+/// refused only when the slots are in use, while no h2 connection has
+/// streams that may hold slots untold; and an id whose stream or
 /// connection ended is refused even once its slot carries another.  At the
-/// end, every connection hung up and released, each stream accepted was
-/// destroyed or told it is gone, once, and every slot takes a connection
-/// again.
+/// end, every connection hung up and released, each stream accepted, and
+/// with h2 each one the peer opened that was told anything, was destroyed
+/// or told it is gone, once, and every slot takes a connection again.
 pub fn ss_server(data: &[u8]) {
     let (_, mut ops) = control(data);
     let ls = listeners();
@@ -664,6 +727,7 @@ pub fn ss_server(data: &[u8]) {
         streams: Vec::new(),
         open: Vec::new(),
         accepted: 0,
+        h2: false,
         how: 0,
     };
     while !ops.is_empty() {
@@ -733,7 +797,14 @@ pub fn ss_server(data: &[u8]) {
         .iter()
         .filter(|(_, k)| *k != Known::Live)
         .count();
-    if ends != run.accepted {
+    // with h2, the peer's streams end too, as many as it opened: each one
+    // told anything was told it is gone
+    let bad = if run.h2 {
+        ends < run.accepted || ends != run.streams.len()
+    } else {
+        ends != run.accepted
+    };
+    if bad {
         finding(
             TARGET,
             format_args!("{} accepted, {ends} ended: {:?}", run.accepted, run.streams),
