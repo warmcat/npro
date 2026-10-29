@@ -174,11 +174,8 @@ fn events(ss: &mut S<'_>, taken: &mut usize) {
 fn apply(ss: &mut S<'_>, a: Act) {
     match a {
         Act::Move { from, to } => moved(ss, from, to, side_of),
-        Act::Answer { client, origin } => {
-            // refused only as the role refuses it: the client's request
-            // is then unanswered, and its timeout ends it
-            let _ = answer(ss, client, origin, side_of);
-        }
+        // refused only for a stream that is gone
+        Act::Answer { client, origin } => drop(answer(ss, T0, client, origin, side_of)),
         Act::Status(s, code) => {
             if ss.status(T0, s, code).is_ok() {
                 if let Ok(u) = ss.user(s) {

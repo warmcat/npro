@@ -23,7 +23,8 @@
 //! `cache-control`, each `set-cookie`, and `location`; the body, by its
 //! length, or to the connection's close when the origin gave none.  An
 //! origin that cannot be reached is answered 503, as C answers; one
-//! that goes before its answer's head, 502.
+//! that goes before its answer's head, or whose head the client's
+//! connection cannot make its answer of, 502.
 //!
 //! Not yet: a chunked request body passed on (411, where C chunks it
 //! onward), ws passed through, an origin over tls, and the connection
@@ -695,15 +696,21 @@ pub fn moved<U, S, R, T, B>(
     }
 }
 
-/// Answers the client's stream from the head held on the origin's:
-/// [`Act::Answer`].  The client's side is then marked answered.  A
-/// client whose side is no longer the origin's peer is not answered.
+/// Answers the client's stream from the head held on the origin's, at
+/// `now`: [`Act::Answer`].  The client's side is then marked answered.
+/// A head the client's connection cannot make its answer of, longer
+/// than its storage, say, is answered 502 instead, as an origin gone
+/// before its head is, and the origin is destroyed with the rest of
+/// its answer.  A client whose side is no longer the origin's peer is
+/// not answered.
 ///
 /// # Errors
 ///
-/// [`RespondError`], and the client is not answered.
+/// [`RespondError::Gone`]: the client or the origin is, and the client
+/// is not answered.
 pub fn answer<U, S, R, T, B>(
     ss: &mut Ss<'_, U, S, R, T>,
+    now: npro_core::time::Instant,
     client: StreamId,
     origin: StreamId,
     side_of: impl Fn(&mut U) -> Option<&mut Side<B>>,
@@ -742,7 +749,7 @@ where
             m = m.saturating_add(1);
         }
     }
-    ss.respond(
+    let made = ss.respond(
         client,
         Response {
             status,
@@ -750,7 +757,34 @@ where
             content_length,
             headers: rest.get(..m).unwrap_or_default(),
         },
-    )?;
+    );
+    match made {
+        Ok(()) => {}
+        Err(RespondError::Gone) => return Err(RespondError::Gone),
+        // the head cannot be the client's answer: nothing of the
+        // origin's is, and the client is not left waiting for one
+        Err(RespondError::TooManyHeaders | RespondError::Refused(_)) => {
+            answer_status(ss, now, client, 502, &side_of);
+            let _ = ss.destroy(now, origin);
+            return Ok(());
+        }
+    }
+    answered(ss, client, side_of);
+    Ok(())
+}
+
+/// Marks the client's side answered, and asks to write: the answer's
+/// head goes, and its body as it is moved.
+fn answered<U, S, R, T, B>(
+    ss: &mut Ss<'_, U, S, R, T>,
+    client: StreamId,
+    side_of: impl Fn(&mut U) -> Option<&mut Side<B>>,
+) where
+    S: AsRef<[u8]> + AsMut<[u8]>,
+    R: Random,
+    T: RecordLayer,
+    B: AsRef<[u8]> + AsMut<[u8]>,
+{
     if let Some(Side {
         role: Role::Client { answered },
         ..
@@ -758,9 +792,25 @@ where
     {
         *answered = true;
     }
-    // the answer's head goes, and its body as it is moved
     let _ = ss.request_tx(client);
-    Ok(())
+}
+
+/// Answers the client's stream with C's page for `code`, at `now`, and
+/// marks its side answered.
+fn answer_status<U, S, R, T, B>(
+    ss: &mut Ss<'_, U, S, R, T>,
+    now: npro_core::time::Instant,
+    client: StreamId,
+    code: u16,
+    side_of: impl Fn(&mut U) -> Option<&mut Side<B>>,
+) where
+    S: AsRef<[u8]> + AsMut<[u8]>,
+    R: Random,
+    T: RecordLayer,
+    B: AsRef<[u8]> + AsMut<[u8]>,
+{
+    let _ = ss.status(now, client, code);
+    answered(ss, client, side_of);
 }
 
 /// The origin `origin` went: [`Act::OriginGone`].  A client not yet
@@ -797,15 +847,7 @@ pub fn origin_gone<U, S, R, T, B>(
     if answered {
         let _ = ss.request_tx(client);
     } else {
-        let _ = ss.status(now, client, 502);
-        if let Some(Side {
-            role: Role::Client { answered: made },
-            ..
-        }) = ss.user(client).ok().and_then(side_of)
-        {
-            *made = true;
-        }
-        let _ = ss.request_tx(client);
+        answer_status(ss, now, client, 502, side_of);
     }
 }
 

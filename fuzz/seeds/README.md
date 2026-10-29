@@ -70,7 +70,12 @@ The protocol crates' targets start from the C library's corpora
   whose request onward, head alone, fills the origin connection's tx
   buffer exactly, with a GET pipelined behind it, so the client stays:
   asked for the body with no room for it, the origin's stream once lost
-  its asking to write and the request was never answered.
+  its asking to write and the request was never answered;
+  `regress-head-too-long-for-client` is a GET, with another pipelined
+  behind it, answered with more cookies than the client connection's
+  storage holds and a body more than the proxy buffers, so the origin
+  is held by the client: once left unanswered, where the proxy now
+  answers 502.
 - `cgi-head`: written for it, a control byte then what a script wrote:
   git's `info/refs` head, a `Location` alone, LF-only lines with a
   length, a head saying `chunked`, and an NPH script's status line,

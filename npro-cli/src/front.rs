@@ -685,9 +685,9 @@ fn apply(ss: &mut Streams<'_, Front>, now: Instant, a: Act) {
     match a {
         Act::Move { from, to } => npro_proxy::moved(ss, from, to, proxy_side),
         Act::Answer { client, origin } => {
-            // refused only as the role refuses it: the request is then
-            // unanswered, and its timeout ends the connection
-            let _ = npro_proxy::answer(ss, client, origin, proxy_side);
+            // refused only for a stream that is gone: a head the client's
+            // connection cannot make its answer of is answered 502 there
+            let _ = npro_proxy::answer(ss, now, client, origin, proxy_side);
         }
         Act::Status(s, code) => status(ss, now, s, code),
         Act::OriginGone { client, origin } => {

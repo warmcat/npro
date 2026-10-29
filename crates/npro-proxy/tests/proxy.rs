@@ -165,7 +165,7 @@ mod proxy {
     fn apply(ss: &mut S<'_>, now: Instant, a: Act) {
         match a {
             Act::Move { from, to } => moved(ss, from, to, side_of),
-            Act::Answer { client, origin } => answer(ss, client, origin, side_of).unwrap(),
+            Act::Answer { client, origin } => answer(ss, now, client, origin, side_of).unwrap(),
             Act::Status(s, code) => {
                 if ss.status(now, s, code).is_ok() {
                     if let Ok(u) = ss.user(s) {
@@ -449,6 +449,32 @@ mod proxy {
             gone.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
             "{}",
             gone.escape_ascii()
+        );
+    }
+
+    #[test]
+    fn an_answer_whose_head_the_client_cannot_make_is_502() {
+        // the cookies fit the proxy's head, and not the client
+        // connection's storage, 1024 bytes; the body is more than the
+        // proxy buffers, so the origin is held by a client not answered
+        let mut response = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..8 {
+            response
+                .extend_from_slice(format!("Set-Cookie: c{i}={}\r\n", "v".repeat(150)).as_bytes());
+        }
+        response.extend_from_slice(b"Content-Length: 20000\r\n\r\n");
+        response.extend_from_slice(&vec![b'o'; 20000]);
+        let (got, _) = proxied(GET, &response, true, 4096, Ok(()));
+        assert!(
+            got.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"),
+            "{}",
+            got.escape_ascii()
+        );
+        // one answer, whole: nothing of the origin's after it
+        assert!(
+            !got.windows(4).any(|w| w == b"oooo"),
+            "{}",
+            got.escape_ascii()
         );
     }
 
