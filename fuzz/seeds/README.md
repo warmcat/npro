@@ -66,7 +66,11 @@ The protocol crates' targets start from the C library's corpora
   with no length, a connect that fails, an origin gone mid-head, a
   chunked upload refused, and a HEAD answered with cookies and a
   location; `regress-http10` is an HTTP/1.0 request, whose answer the
-  harness once expected in HTTP/1.1.
+  harness once expected in HTTP/1.1; `regress-head-fills-tx` is a POST
+  whose request onward, head alone, fills the origin connection's tx
+  buffer exactly, with a GET pipelined behind it, so the client stays:
+  asked for the body with no room for it, the origin's stream once lost
+  its asking to write and the request was never answered.
 - `cgi-head`: written for it, a control byte then what a script wrote:
   git's `info/refs` head, a `Location` alone, LF-only lines with a
   length, a head saying `chunked`, and an NPH script's status line,

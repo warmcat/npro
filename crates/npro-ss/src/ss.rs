@@ -3987,6 +3987,61 @@ mod tests {
     }
 
     #[test]
+    fn a_body_is_asked_for_again_once_a_head_that_filled_the_buffer_has_gone() {
+        // the head alone is more than the connection's tx buffer: the
+        // stream is asked for its body with no room for it, and must be
+        // asked again once the head has been written out
+        let ls = [listener!(WsPolicy::NotTaken)];
+        let mut post = get_x();
+        post.method = b"POST";
+        post.path = b"/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+        post.body = RequestBody::Length(4);
+        // the head as the client writes it, which the buffer holds exactly
+        let head_len = {
+            let mut c = Client::new(storage(512, 0).h1, post).unwrap();
+            c.tx(T0, &mut [0u8; 512], &mut NoPayload)
+        };
+        let mut st = storage(512, 0);
+        st.bufs.tx = vec![0; head_len];
+        let mut sl = vec![Slot::new(st)];
+        let mut ss = Ss::new(&ls, &mut sl).unwrap();
+        let stream = ss.connect("unix:/origin", None, post, Vec::new()).unwrap();
+        // the body is there before the connection is, as a proxy's is
+        ss.request_tx(stream).unwrap();
+        let (conn, _) = ss.next_connect().unwrap();
+        ss.connected(T0, conn, None).unwrap();
+        let mut given = 0usize;
+        let mut asked = 0usize;
+        let mut all = Vec::new();
+        for _ in 0..8 {
+            while let Some(ev) = ss.poll_event(T0) {
+                let Kind::Tx(tx) = ev.kind else {
+                    panic!("{:?}", mem::discriminant(&ev.kind));
+                };
+                asked = asked.checked_add(1).unwrap();
+                tx.fill(|buf| {
+                    let n = buf.len().min(4_usize.checked_sub(given).unwrap());
+                    buf[..n].copy_from_slice(&b"body"[given..given.checked_add(n).unwrap()]);
+                    given = given.checked_add(n).unwrap();
+                    if given == 4 {
+                        Filled::Last(n)
+                    } else {
+                        Filled::More(n)
+                    }
+                });
+            }
+            all.extend(written(&mut ss, conn));
+        }
+        let text = alloc::string::String::from_utf8_lossy(&all);
+        assert!(all.starts_with(b"POST /xxx"), "{text}");
+        assert!(all.ends_with(b"\r\n\r\nbody"), "{text}");
+        assert_eq!(all.len(), head_len.checked_add(4).unwrap(), "{text}");
+        assert_eq!(given, 4);
+        // asked once with no room, then with some
+        assert_eq!(asked, 2);
+    }
+
+    #[test]
     fn a_connect_that_fails_tells_the_stream_and_frees_the_slot() {
         let ls = [listener!(WsPolicy::NotTaken)];
         let mut sl = slots(1);

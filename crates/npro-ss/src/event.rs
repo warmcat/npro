@@ -714,7 +714,10 @@ where
     /// first, then the payload.  The last of a response's payload ends its
     /// transaction.  Giving nothing, or the connection taking no payload
     /// now (a response not yet made, a connection closing), ends the
-    /// stream's asking to write: it asks again when it has more.
+    /// stream's asking to write: it asks again when it has more.  Asked
+    /// with no room left, the connection's own bytes having filled the
+    /// buffer, a stream that gave nothing is still asking: it is asked
+    /// again once what was written has gone.
     pub fn fill(self, f: impl FnMut(&mut [u8]) -> Filled) -> usize {
         let Self {
             driver,
@@ -765,8 +768,11 @@ where
                 | (RoleMut::H2Server(_), TxTarget::Connection) => {}
             }
             *want = TxWant::Idle;
-        } else if pull.asked && pull.total == 0 {
-            // it had nothing
+        } else if pull.asked && pull.total == 0 && driver.is_writable() {
+            // it had nothing.  With no room left it was asked only so
+            // that it could say its last (a request's head may fill the
+            // buffer by itself): it keeps asking, and is offered the room
+            // once there is some
             *want = TxWant::Idle;
         } else if !pull.asked && !driver.conn().wants_write() {
             // the connection takes no payload now
