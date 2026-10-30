@@ -108,7 +108,10 @@ pub enum Kind<'a, S, R, T> {
         code: Option<u16>,
     },
     /// The stream's connection is gone, and so is the stream: its id is
-    /// refused from here, and its `U` dropped before the next event.
+    /// refused from here, and its `U` dropped before the next event.  So
+    /// too when a request on a connection that served the stream before
+    /// takes the h2c upgrade: the request is another stream's, on the
+    /// connection now h2, and this one is told first.
     Disconnected,
 }
 

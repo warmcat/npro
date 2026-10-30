@@ -337,8 +337,11 @@ enum Alpn {
 /// transaction's end goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Open {
-    /// None was told.
+    /// None was told yet.
     Idle,
+    /// One was told, and its transaction is over: the connection waits
+    /// for the next.
+    Between,
     /// One was told, when the driver had sent this many bytes: the
     /// difference at its end is what its answer took.
     Marked(u64),
@@ -1290,7 +1293,7 @@ where
                 },
                 sent: live.driver.sent().saturating_sub(mark),
             }),
-            Open::Idle | Open::Held => None,
+            Open::Idle | Open::Between | Open::Held => None,
         };
         // an h2 connection's streams are over with it: their storage
         // back, and each told
@@ -2080,8 +2083,13 @@ where
             return Some(Found::TxnOver(i, e));
         }
         // a request held back while the transaction before it was told
-        // over
+        // over: the h2c upgrade it asks for is taken now, or it is told
         if live.open == Open::Held {
+            if let Some((f, cfg)) = h2c_wanted(live, l, free) {
+                if take_h2c(slots, i, f, cfg, now) {
+                    continue;
+                }
+            }
             return Some(Found::HeldRequest(i));
         }
         // the chance to write, if it asked and can
@@ -2105,21 +2113,18 @@ where
             live.driver.step().map(|s| s.event()),
             Some(ConnEvent::H1Server(server::Event::Request))
         );
-        // an upgrade to h2c asked for, with its settings, on a listener
-        // that takes it: C's handshake takes it, the request becoming
-        // stream 1, carried by a free slot; with none free the request
-        // is served as h1, which RFC 7540 3.2 allows a server to do
-        let h2c = match (request, live.driver.conn().role(), l.map(|l| l.h2)) {
-            (true, Role::H1Server(s), Some(H2::Negotiated(cfg)))
-                if s.h2c_asked().flatten().is_some() =>
-            {
-                free.map(|f| (f, cfg))
+        if request {
+            // the same bytes may have ended the transaction before it,
+            // whose end goes first: the request waits, an h2c upgrade it
+            // asks for with it
+            if let Some(e) = settled_by_the_same_bytes(live.driver.conn(), &mut live.open, sent) {
+                live.open = Open::Held;
+                return Some(Found::TxnOver(i, e));
             }
-            (_, _, Some(H2::Off | H2::Negotiated(_) | H2::PriorKnowledge(_)) | None) => None,
-        };
-        if let Some((f, cfg)) = h2c {
-            if take_h2c(slots, i, f, cfg, now) {
-                continue;
+            if let Some((f, cfg)) = h2c_wanted(live, l, free) {
+                if take_h2c(slots, i, f, cfg, now) {
+                    continue;
+                }
             }
         }
         let again = slots.get_mut(i)?;
@@ -2127,12 +2132,6 @@ where
             return None;
         };
         if request {
-            // the same bytes may have ended the transaction before it,
-            // whose end goes first: the request waits
-            if let Some(e) = settled_by_the_same_bytes(conn.driver.conn(), &mut conn.open, sent) {
-                conn.open = Open::Held;
-                return Some(Found::TxnOver(i, e));
-            }
             // a request's transaction is open from its head
             conn.open = Open::Marked(sent);
         }
@@ -2167,9 +2166,34 @@ where
     }
 }
 
+/// The upgrade to h2c the request in hand asks for, with its settings,
+/// on a listener `l` that takes it: C's handshake takes it, the request
+/// becoming stream 1, carried by the free slot `free`, under the
+/// listener's config.  With none free the request is served as h1,
+/// which RFC 7540 3.2 allows a server to do.
+fn h2c_wanted<S, R, T>(
+    live: &mut Live<S, R, T>,
+    l: Option<&Listener<'_>>,
+    free: Option<usize>,
+) -> Option<(usize, npro_h2::server::Config)>
+where
+    S: AsRef<[u8]> + AsMut<[u8]>,
+    R: Random,
+    T: RecordLayer,
+{
+    match (live.driver.conn().role(), l.map(|l| l.h2)) {
+        (Role::H1Server(s), Some(H2::Negotiated(cfg))) if s.h2c_asked().flatten().is_some() => {
+            free.map(|f| (f, cfg))
+        }
+        (_, Some(H2::Off | H2::Negotiated(_) | H2::PriorKnowledge(_)) | None) => None,
+    }
+}
+
 /// The h1 connection at `p` takes the h2c upgrade its request asks for,
 /// under `cfg`, the request becoming stream 1, carried by the free slot
-/// `f`: whether it did.  Its own stream, told nothing yet, is let go.
+/// `f`: whether it did.  Its own stream, told nothing yet, is let go;
+/// one a transaction before was told on, whose end it has been told, is
+/// moved off it, as C's SS through DISCONNECTED: it is told it is gone.
 fn take_h2c<U, S, R, T>(
     slots: &mut [Slot<U, S, R, T>],
     p: usize,
@@ -2200,8 +2224,23 @@ where
     }
     // the request's storage went with it to stream 1, and comes back
     // to the connection when that closes
-    parent.stream = Stream::Free;
-    parent.stream_generation = parent.stream_generation.wrapping_add(1);
+    let first = match mem::replace(&mut live.open, Open::Idle) {
+        Open::Idle => true,
+        // never Marked: the transaction before was settled, and told,
+        // before the request was taken
+        Open::Between | Open::Held | Open::Marked(_) => false,
+    };
+    parent.stream = match (first, mem::replace(&mut parent.stream, Stream::Free)) {
+        (false, Stream::Live { user, .. }) => Stream::Ending {
+            user,
+            why: Loss::Disconnected { ended: None },
+        },
+        (true, Stream::Live { .. }) => {
+            parent.stream_generation = parent.stream_generation.wrapping_add(1);
+            Stream::Free
+        }
+        (_, s @ (Stream::Free | Stream::Ending { .. } | Stream::Ended(_))) => s,
+    };
     let id = conn_id(p, parent);
     let Link::Free(storage) = mem::replace(&mut child.conn, Link::Lost) else {
         // never so: the slot was found free; it is lost
@@ -2718,7 +2757,7 @@ where
     let Open::Marked(mark) = *open else {
         return None;
     };
-    *open = Open::Idle;
+    *open = Open::Between;
     Some(Ended {
         status: settled.status,
         sent: sent.saturating_sub(mark),
@@ -5162,6 +5201,51 @@ mod tests {
             ss.released(T0, conn).unwrap();
             assert!(ss.accepted(T0, ListenerId::new(0), None, None).is_ok());
             assert!(ss.accepted(T0, ListenerId::new(0), None, None).is_ok());
+        }
+
+        #[test]
+        fn an_h2c_upgrade_after_a_keep_alive_transaction_tells_the_stream_it_is_gone() {
+            const ONE: &[u8] = b"GET /one HTTP/1.1\r\nHost: test\r\n\r\n";
+            let ls = [listener_h2(H2::Negotiated(config()))];
+            // one by one, and both in the same bytes, the upgrade waiting
+            // for the first transaction's end
+            for pieces in [&[ONE, H2C][..], &[&[ONE, H2C].concat()[..]][..]] {
+                let mut sl = h2_slots(2);
+                let mut ss = Ss::new(&ls, &mut sl).unwrap();
+                let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+                let mut seen = Vec::new();
+                for piece in pieces {
+                    read(&mut ss, conn, piece);
+                    seen.extend(serve(&mut ss, true));
+                }
+                let Some(Seen::Txn(stream, path)) = seen.first().cloned() else {
+                    panic!("{seen:?}");
+                };
+                assert_eq!((path, stream.slot), (b"/one".to_vec(), 0));
+                // the first transaction over, the stream is moved off the
+                // connection, which is h2 now, and told so
+                assert!(
+                    matches!(
+                        seen.get(1..),
+                        Some([Seen::Tx, Seen::End(Some(200), _), Seen::Disconnected(s)])
+                            if *s == stream
+                    ),
+                    "{seen:?}"
+                );
+                assert!(ss.user(stream).is_err());
+                assert!(written(&mut ss, conn).ends_with(
+                    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+                ));
+                // the upgrade's request is stream 1, a stream of its own
+                read(&mut ss, conn, &[PREFACE, &settings(&[])].concat());
+                assert_eq!(serve(&mut ss, true), []);
+                drop(written(&mut ss, conn));
+                let more = serve(&mut ss, true);
+                assert!(
+                    matches!(more.first(), Some(Seen::Txn(s, p)) if p == b"/h2c" && s.slot == 1),
+                    "{more:?}"
+                );
+            }
         }
 
         #[test]
