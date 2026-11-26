@@ -221,6 +221,18 @@ half.
   and `transport_up`).
 - An accept pass yields after a bounded time, not after the whole
   backlog (C 2fb4f878a).
+- An event that comes once is kept until it is used.  npro-io's driver
+  dropped a peer's FIN that came while it was flushing, then waited 15
+  seconds for it: a readiness loop would read the FIN again, a reader
+  thread that ends at it never does.  What one adapter repeats, another
+  says once; the core may not lean on the repeat.
+- "Nothing to write now" and "nothing to write" are different, and the
+  place that decides a stream has stopped asking must know which: npro-ss
+  twice dropped a ws message whose turn had not come (its connection's
+  own bytes going first; its frame header taking the last room).
+- A thread that lives with a stream is a task (docs/tasks.md), C's
+  `lib/misc/threadpool`: the stream's state owns its end of it, so the
+  stream going stops it, and nothing is shared, values move.
 
 ## State machines: lessons that apply directly
 
