@@ -478,6 +478,19 @@ impl<'a> Members<'a> {
         }
     }
 
+    /// A number of things this machine is to hold: one too big for it is
+    /// refused, not taken for some other number.
+    fn count(&self, name: &str) -> Result<Option<usize>, PolicyError> {
+        self.number(name)?
+            .map(|n| {
+                usize::try_from(n).map_err(|_| PolicyError::Type {
+                    at: self.path(name),
+                    expected: "a count this machine can hold",
+                })
+            })
+            .transpose()
+    }
+
     fn number(&self, name: &str) -> Result<Option<u64>, PolicyError> {
         match self.get(name) {
             None => Ok(None),
@@ -615,7 +628,7 @@ pub fn policy(v: &Value) -> Result<Policy, PolicyError> {
     let (slots, workers) = match npro {
         Some(n) => {
             n.only(&["slots", "workers"])?;
-            (n.number("slots")?, n.number("workers")?)
+            (n.count("slots")?, n.count("workers")?)
         }
         None => (None, None),
     };
@@ -627,8 +640,8 @@ pub fn policy(v: &Value) -> Result<Policy, PolicyError> {
         logs: Vec::leak(logs),
         dist,
         awaited: Vec::leak(awaited),
-        slots: usize::try_from(slots.unwrap_or(64)).unwrap_or(64),
-        workers: usize::try_from(workers.unwrap_or(2)).unwrap_or(2),
+        slots: slots.unwrap_or(64),
+        workers: workers.unwrap_or(2),
     })
 }
 
