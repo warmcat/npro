@@ -1046,8 +1046,13 @@ where
             }
             // what it waited for
             Stage::HalfClosed { .. } => self.stage = Stage::Done(Outcome::Delivered),
-            // the peer may still take what goes
-            Stage::Flushing { .. } | Stage::HalfCloseDue | Stage::Done(_) => {}
+            // the peer may still take what goes, so the flush and the
+            // half-close go on; but its FIN comes once, and is kept for
+            // half_closed() to find: an adapter whose reader ends at the
+            // FIN never reports it again, and the wait for it would run
+            // its whole time.  The connection, closing, is not told
+            Stage::Flushing { .. } | Stage::HalfCloseDue => self.fin = Fin::Told,
+            Stage::Done(_) => {}
         }
     }
 
@@ -1342,6 +1347,37 @@ mod tests {
         d.half_closed(T0);
         assert!(matches!(
             d.want(T0, &mut nothing()),
+            Want::Release(Outcome::Delivered)
+        ));
+    }
+
+    #[test]
+    fn a_fin_that_comes_while_the_server_is_closing_is_not_waited_for() {
+        // while what was written is still going
+        let mut d = server(256, 256);
+        read(&mut d, T0, &mut nothing(), b"GET /%zz HTTP/1.1\r\n\r\n");
+        assert_eq!(answer(&mut d, T0), []);
+        assert!(matches!(d.want(T0, &mut nothing()), Want::Io(_)));
+        d.read_done(T0, 0);
+        let page = write(&mut d, T0, &mut nothing(), 7);
+        assert!(page.starts_with(b"HTTP/1.0 403 Forbidden\r\n"));
+        assert!(matches!(d.want(T0, &mut nothing()), Want::HalfClose));
+        d.half_closed(T0);
+        assert!(matches!(
+            d.want(T0, &mut nothing()),
+            Want::Release(Outcome::Delivered)
+        ));
+        // and when all has gone, before the half-close is done: the
+        // peer, having its answer, closed first
+        let mut e = server(256, 256);
+        read(&mut e, T0, &mut nothing(), b"GET /%zz HTTP/1.1\r\n\r\n");
+        answer(&mut e, T0);
+        write(&mut e, T0, &mut nothing(), 1024);
+        assert!(matches!(e.want(T0, &mut nothing()), Want::HalfClose));
+        e.read_done(T0, 0);
+        e.half_closed(T0);
+        assert!(matches!(
+            e.want(T0, &mut nothing()),
             Want::Release(Outcome::Delivered)
         ));
     }
