@@ -586,6 +586,30 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> HeaderTable<S> {
         }
     }
 
+    /// Takes the SP and HT ending the fragment being written off it, down
+    /// to `keep` bytes: the OWS after a header's value, which is no part
+    /// of it (RFC 9110 5.5).  `keep` is 1 for a repeated header's
+    /// fragment, whose first byte is the SP joining it to the one before.
+    pub(crate) fn trim_ows(&mut self, keep: u16) {
+        while self.current_len() > keep && self.ends_in_ows() {
+            self.pos = self.pos.saturating_sub(1);
+            self.uncount();
+        }
+    }
+
+    /// Takes the SP and HT ending the table off it, down to `floor`: the
+    /// OWS after the value of a record, which began at `floor`.
+    pub(crate) fn trim_ows_to(&mut self, floor: u16) {
+        while self.pos > floor && self.ends_in_ows() {
+            self.pos = self.pos.saturating_sub(1);
+        }
+    }
+
+    fn ends_in_ows(&self) -> bool {
+        let last = self.pos.checked_sub(1).and_then(|at| self.byte(at));
+        matches!(last, Some(b' ' | b'\t'))
+    }
+
     /// Begins a fragment for `token`, chained on to its last if it is
     /// there already.  Returns whether it was.
     /// Starts a fragment of `token` at [`HeaderTable::pos`], the one

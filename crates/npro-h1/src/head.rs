@@ -19,7 +19,9 @@
 //! state of its own, where C had taken a record at offset 0 for no record
 //! and lost nine bytes of every request's table; a strict server refuses a
 //! header line starting with a bare CR; and a value's leading OWS is not
-//! kept, a repeated header's included.
+//! kept, a repeated header's included.  Nor is the OWS after it, since
+//! lws b93883f89: C's fuzzer comparing h1 with h2 found `If-None-Match:
+//! "x"` followed by a HT never matching the etag it names.
 
 use core::num::NonZeroU16;
 
@@ -642,6 +644,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
             return Err(Cause::BareLf);
         }
         if c == CR || c == LF {
+            // ... nor the whitespace after it
+            self.table.trim_ows_to(value);
             self.table.end_record_value(rec, value);
             self.state = if c == CR {
                 State::SkippingSawCr
@@ -696,6 +700,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Head<S> {
                 if let Some(refusal) = version_refusal(self.table.current()) {
                     return Err(refusal);
                 }
+            }
+            // nor is the OWS after a header's value part of it, as h2,
+            // which cannot carry it at all, would have it: a repeated
+            // header's piece again keeps the SP joining it
+            if t != Token::Http && t != Token::Http10 {
+                self.table.trim_ows(u16::from(!self.table.filling_first(t)));
             }
             if c == LF {
                 if self.strict() {
@@ -1284,15 +1294,21 @@ mod tests {
     }
 
     #[test]
-    fn a_values_leading_ows_is_not_kept() {
+    fn the_ows_around_a_value_is_not_kept() {
         // RFC 9110 5.5, repeated or not: a repeated header's piece keeps
-        // only the SP joining it to the one before
-        let (_, h) = server(b"GET / HTTP/1.1\r\nAccept: \t a\r\nAccept:\t b \r\n\r\n");
-        let v: [&[u8]; 2] = [b"a", b" b "];
+        // only the SP joining it to the one before, and what is inside a
+        // value is the value's
+        let (_, h) = server(
+            b"GET / HTTP/1.1\r\nAccept: \t a\t \r\nAccept:\t b c \t\r\nAccept: \t\r\n\
+              X-Unknown: \t u v\t \r\nX-Empty: \t\r\n\r\n",
+        );
+        let v: [&[u8]; 3] = [b"a", b" b c", b" "];
         assert!(h.table().fragments(Token::Accept).eq(v));
-        let mut joined = [0u8; 8];
-        assert_eq!(h.table().copy(Token::Accept, &mut joined), Ok(5));
-        assert_eq!(&joined[..5], b"a, b ");
+        let mut joined = [0u8; 16];
+        assert_eq!(h.table().copy(Token::Accept, &mut joined), Ok(8));
+        assert_eq!(&joined[..8], b"a, b c, ");
+        assert_eq!(h.table().unknown(b"x-unknown:"), Some(&b"u v"[..]));
+        assert_eq!(h.table().unknown(b"x-empty:"), Some(&b""[..]));
         // the version is no header: a HT before it is no SP
         let (r, _) = server(b"GET /\tHTTP/1.1\r\n\r\n");
         assert!(r.is_err());
