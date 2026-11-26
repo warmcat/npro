@@ -4,8 +4,8 @@ This is distilled from the working notes that coding agents kept while
 working on the C libwebsockets tree with Andy, up to 2026-09-29, and
 refreshed on 2026-10-22 against C main-dev 845ab4c7, after the hundreds of
 fixes of C's security audit (the `G-nnn` in its commit subjects) and the
-C tree's own agent notes, `.agents/`, and again on 2026-10-28 against
-f3a0359f.  It holds
+C tree's own agent notes, `.agents/`, again on 2026-10-28 against
+f3a0359f, and on 2026-11-26 against 4ceb3415f.  It holds
 what an agent starting on lws-rs would otherwise have to rediscover: who you
 are working with, how Andy wants the work done, the decisions already taken
 for this project, and what the C library taught us the hard way.
@@ -93,6 +93,11 @@ These came from real incidents, not taste.
   server).  `lws-core` had been taken by an unrelated project.
   - Wherever this file says `lws`, `lws-core`, `lws-h1` and so on for the
     Rust crates, read `npro`, `npro-core`, `npro-h1`.
+  - The workspace's members today: `npro-core`, `npro-h1`, `npro-h2`,
+    `npro-ws`, `npro-io`, `npro-json`, `npro-ss`, `npro-files`,
+    `npro-proxy`, `npro-cgi`, `npro-certdist` and the facade `npro`;
+    `npro-test` and `npro-fuzz`, which are not published; and `npro-cli`,
+    a workspace of its own.
   - Reserved on crates.io by Andy: `npro`, `npro-core`, `npro-h1`,
     `npro-ws`, `npro-h2`, `npro-h3`, `npro-quic`, `npro-wt`, `npro-io`,
     `npro-mqtt`, `npro-http`, `npro-json` and `npro-ss`, all owned by
@@ -202,6 +207,20 @@ half.
 - An optional IO hook asking permission defaults to allow when absent;
   every other optional hook defaults to "cannot be done".  Say which
   kind each hook is.
+- A write of nothing queued behind a partial write only drains what is
+  held; it is not an error and not new data (C e5132354b).  npro's
+  adapter pulls what to write, so nothing queues behind a partial.
+- Reaping a child does not wait on his pipes: a script's descendants can
+  hold his stdio open long after he has gone, or been killed for his
+  timeout (C ccf735b83, da0ecca6d).  npro-cli's cgi pool reads a
+  script's output with blocking reads, so a killed script whose
+  descendants keep its stdout can still hold a pool worker: open.
+- A deadline starts when what it bounds can start.  A tls server's wait
+  for its first request runs from its handshake's end, not from accept,
+  or a slow handshake uses it up (C 26335c1d1; npro-h1's `Wait::First`
+  and `transport_up`).
+- An accept pass yields after a bounded time, not after the whole
+  backlog (C 2fb4f878a).
 
 ## State machines: lessons that apply directly
 
@@ -260,6 +279,16 @@ half.
 - A client redirect is a transport phase ("restarting") of the same
   connection object, and its tests found three separate defects in the C
   h2 path.  Test redirects over every protocol.
+- A timeout that is cancelled takes its reason with it, and whatever it
+  had decided, a pending close among them (C 8e18b7032, 0e82cb95d).  In
+  npro a deadline is data of the state it bounds, so leaving the state
+  drops both; keep it so.
+- Per-request storage comes with the request, not with the stream: an h2
+  server stream closed before any request bound a protocol has nothing
+  to drop, and must not be told it had (G-690, G-556).
+- A property of the connection is asked of the connection, not of the
+  stream that happens to be asking: C's https to http redirect guard
+  read tls from an h2 stream, which has none (G-699).
 
 ## Protocol traps found in C (each deserves a Rust test)
 
@@ -351,7 +380,8 @@ From C's 2026-10 security audit (each `G-nnn` is in a C commit subject):
   passed on is re-encoded a name and a value at a time, so a decoded `&`
   or `=` cannot change its split (npro_ss::query).
 - **CONNECT** is taken only where something tunnels it, never handed to
-  a protocol that did not ask (G-002); npro refuses every CONNECT, 405.
+  a protocol that did not ask (G-002); npro refuses every CONNECT, 405,
+  but the extended CONNECT that carries ws over h2.
 - **A proxied request's end ends the proxying**: an onward leg lingering
   past its answer must not answer the client's next, pipelined, request
   (C 1f512a1ec; npro's Act::Over).
@@ -366,8 +396,9 @@ From C's 2026-10 security audit (each `G-nnn` is in a C commit subject):
   or shared listeners come.
 - **Credentials across a client redirect** are decided in one place, and
   only follow to https with strict verification, to the same host or a
-  subdomain of it (G-027).  npro does not follow redirects yet: this is
-  a requirement of the day it does.  Resolving any untrusted url needs
+  subdomain of it (G-027).  npro-h1's `Client::redirect` says where a
+  redirect goes, but nothing follows one yet: this is a requirement of
+  the day something does.  Resolving any untrusted url needs
   the caller's own scheme policy: C's resolver passed `file://` through
   (G-088).  Headers the application added are credentials too: C sent
   them on to any redirect's target (G-614).  And a redirect, an auth
@@ -421,6 +452,58 @@ From C's 2026-10 security audit (each `G-nnn` is in a C commit subject):
 - **Where one parser checks a signed payload and another consumes it**,
   the consumer derives the identity again with its own parser and
   compares (G-117).
+- **The same request means the same over every protocol.**  C kept the
+  whitespace after an h1 header's value, which h2 cannot carry
+  (b93883f89), lost a custom header on its second use from h2's dynamic
+  table (82ef664d9), and failed an h2 connection for a query string an
+  h1 one answers 431 (ac9c837ae).  Each is a way past a filter written
+  against one protocol.  They were found by a fuzz target comparing the
+  application's view of one request sent each way; npro's is `xproto`,
+  and npro-h1 had the first.
+- **A header that may come once is used only if it came once**:
+  Retry-After and Date twice are not joined and parsed (6738fd500), and
+  a repeated header handed to the application is handed whole
+  (b78c2c966).
+- **A mount gates every request for its path**: whatever the method
+  (OPTIONS, 9cd7c7f11), however it arrived (an h2c upgrade, 2999c5b62)
+  and whatever it asks to become (fe926b8ca, e697dc913).  A mount whose
+  path ends in `/` covers what is below it.  An h2 or h3 request with an
+  Upgrade field is refused (b17a91485).  npro-ss's routes follow the
+  last two; it has no gates yet, and the day it does they belong where
+  the route is chosen, so nothing reaches a route around them.
+- **A peer cannot name his way onto the server's own vhosts**: a Host
+  naming a vhost the listener does not serve gets the listener's first
+  (d791922b3).  A strict Host check matches the whole name and port, on
+  every protocol and for ws and WebTransport too (G-686, G-492, G-693).
+- **An outside value substituted into an endpoint** cannot bring url
+  structure with it, a `/`, `?`, `#`, `@` or `:` (G-600).  npro-ss has
+  no such substitution yet.
+- **Digest**: parameters the client does not know are ignored, `opaque`
+  is given back, the credentials survive a reset, and the answer is sent
+  on h2 and h3 as on h1 (6e694f232, 5dc88b092, d592a6673, 2495a2075).
+  npro has no digest client.
+- **A ws upgrade redirected by a 303 stays an upgrade** (616ebc124): 303
+  makes a POST a GET, it does not make an upgrade a plain GET.
+- **h2**: a frame refused at its header after GOAWAY is still skipped
+  whole, so the next frame is found (b744c66d1); a stream closed inside
+  a DATA frame does not lose the frame's remaining bytes (85f2e6b42);
+  the peer's DATA shows the connection is alive, as a PING's ack does
+  (1928f6339).
+- **permessage-deflate rx**: the input token moves on only when
+  something was consumed from it, a message's zero length final piece
+  still points into a buffer, and draining what is inflated loses none
+  of it (5781327e2, afb8ee141, 50df91394).  The ws-pmd target's seeds
+  carry C's cases.
+- **A response is bounded by its stall**, not by a time for the whole of
+  it: C's `http_response_stall_secs` is renewed by every piece written,
+  a partial write's remainder too (0fe57ac15, 0beb3aafd).  npro renews
+  per piece pulled; the tail left after the last pull is on the
+  keepalive and flush times, and there is no policy member for the
+  stall: open.
+- **A command line switch longer than one letter matches only exactly**
+  (G-622), never as a prefix of another.
+- **Files made as root** are given away only to the user the server is
+  about to become (92c418ae9).
 
 ## Parsers
 
@@ -445,6 +528,11 @@ From C's 2026-10 security audit (each `G-nnn` is in a C commit subject):
 - A structure parsed from the peer's JSON is not validated by being
   parsed: members the peer left out are absent, numbers unchecked
   (G-437, G-440..G-442).  Its consumer checks each member it uses.
+- A number the member it is for cannot hold is refused, not truncated
+  (C 731c9e28b; npro-cli's policy counts), and an object being ignored
+  does not become the object being filled (e8fa63e5f).
+- "Is under this directory" needs the `/` after the directory's name:
+  `/www-private` begins with `/www`.
 
 ## Logging
 
@@ -487,6 +575,14 @@ peer text is written.  When there is more:
   Targets relevant to the port: h1, h2, ws, ws-pmd, qpack, adns, jose,
   cose, lejp, lecp, tokenize.  Seed the matching cargo-fuzz targets from
   them.
+- C has since grown targets that drive whole connections through the
+  sansIO peer (`fuzz/sansio-peer.h`): a server with mounts, clients, and
+  `fuzz-srv-xproto`, whose oracle is that one request means the same
+  over h1 and h2.  Their inputs are programs of operations, or a request
+  described, not bytes for a parser, so a seed has to be written in the
+  target's own format: read the target before copying seeds.  `run.sh`
+  minimizes a corpus that has doubled and gives those targets room
+  (`-max_len`, `-len_control=0`); scripts/fuzz.sh follows it.
 - Conformance: C lws is checked with h3spec against the minimal quic
   client-server example; autobahn (ws), h2spec and h3spec are the suites
   the Rust crates are expected to pass.
