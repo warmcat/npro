@@ -1255,10 +1255,13 @@ bytes in the encoder itself (G-156, open in C) and drops exactly
 `transfer-encoding`, not every prefix of it; an unknown `:foo` is refused
 however it is encoded (C refuses it only when incrementally indexed);
 repeated fields are joined one way (C puts a space after `;` for a
-literal-named repeat and none for an indexed one); a `:path` that fills
-the table while being normalised is 431 like any other overflow (C closes
-the connection); the dynamic table keeps unknown names, so a field the
-peer indexed is still seen (C loses it).
+literal-named repeat and none for an indexed one).  Two more were
+departures until C's fuzzer comparing h1 with h2 found them there: a
+`:path` that fills the table while being normalised is 431 like any other
+overflow (C closed the connection until ac9c837ae), and the dynamic table
+keeps unknown names, so a field the peer indexed is still seen (C lost it
+until 82ef664d9; a name too long for C's sink is still lost there, and a
+request referring to it answered 431, where npro keeps it however long).
 
 #### Phase 2a: `npro-h2`, the pieces with an oracle of their own
 

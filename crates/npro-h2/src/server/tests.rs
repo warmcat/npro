@@ -903,6 +903,7 @@ fn the_pseudo_header_checks_are_connection_errors() {
             (&b"transfer-encoding"[..], &b"chunked"[..]),
             &b"Transfer-Encoding in h2 request"[..],
         ),
+        ((b"upgrade", b"websocket"), b"Upgrade in h2 request"),
         ((b"te", b"gzip"), b"Illegal TE"),
         ((b"connection", b"close"), b"Pseudoheader checks"),
     ] {
@@ -921,6 +922,28 @@ fn the_pseudo_header_checks_are_connection_errors() {
         );
         assert_eq!(verdict(&bad), reason(why), "{}", field.0.escape_ascii());
     }
+}
+
+#[test]
+fn more_urlargs_than_the_table_holds_is_the_streams_431() {
+    // a request too big to keep, as h1 has it; C took it for an evil URI
+    // and failed every stream of the connection over one query string
+    // (lws ac9c837ae)
+    let mut s = established();
+    let mut path = b"/x?".to_vec();
+    for _ in 0..Token::COUNT {
+        path.extend_from_slice(b"a&");
+    }
+    // the stream is adopted, as any is, and told of no request
+    assert_eq!(feed(&mut s, &get(1, &path)), [(SID1, Owned::Opened)]);
+    let f = frames(&drain(&mut s, &mut NoPayload, None));
+    assert!(f[2].3.starts_with(b"\x00\x07:status\x03431"));
+    assert_eq!(s.close(), None);
+    // and the connection serves the next
+    assert_eq!(
+        feed(&mut s, &get(3, b"/y?a&b")),
+        [(sid(3), Owned::Opened), (sid(3), Owned::Request)]
+    );
 }
 
 #[test]
@@ -994,6 +1017,11 @@ fn the_h2c_request_is_given_once_the_ack_has_gone() {
     assert_eq!(
         s.request(SID1).unwrap().first(Token::GetUri),
         Some(&b"/x"[..])
+    );
+    // its Upgrade is the h1 request's, which an h2 one may not have
+    assert_eq!(
+        s.request(SID1).unwrap().first(Token::Upgrade),
+        Some(&b"h2c"[..])
     );
 }
 

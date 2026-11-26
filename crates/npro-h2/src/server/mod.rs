@@ -2806,6 +2806,14 @@ fn checks<S: AsRef<[u8]> + AsMut<[u8]>>(
     if t.is_present(Token::TransferEncoding) {
         return Dispatch::Goaway(ErrorCode::ProtocolError, "Transfer-Encoding in h2 request");
     }
+    // ... and so is Upgrade: a ws upgrade on h2 is an extended CONNECT
+    // (RFC 8441), never this.  C read it as an h1 ws upgrade wherever it
+    // found it, and once routed such a request past the mount its path is
+    // in (lws b17a91485); the h2c upgrade's own request, which has it by
+    // right, is stream 1's without coming through here
+    if t.is_present(Token::Upgrade) {
+        return Dispatch::Goaway(ErrorCode::ProtocolError, "Upgrade in h2 request");
+    }
     if t.is_present(Token::Te) && t.first(Token::Te) != Some(b"trailers") {
         return Dispatch::Goaway(ErrorCode::ProtocolError, "Illegal TE");
     }

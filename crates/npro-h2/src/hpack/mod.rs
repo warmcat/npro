@@ -19,10 +19,11 @@
 //!
 //! Where the port departs from C, each a deliberate choice in
 //! docs/port-plan.md: an unknown `:name` is refused however it is
-//! represented; a repeated field is chained with no space; a `:path`
-//! that fills the table while being decoded is oversized like any
-//! other field; the dynamic table keeps a name lws does not know, so a
-//! field the peer indexed is still seen.
+//! represented; a repeated field is chained with no space.  As C since
+//! ac9c837ae and 82ef664d9, a `:path` that fills the table while being
+//! decoded is oversized like any other field, and the dynamic table
+//! keeps a name lws does not know, so a field the peer indexed is still
+//! seen.
 
 pub mod dyntable;
 mod encode;
