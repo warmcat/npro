@@ -4,6 +4,7 @@ LRS (none)/-:(zero) -> listen/-:UNCONNECTED role_transition
 LRS (none)/-:(zero) -> netlink/-:UNCONNECTED role_transition
 LRS (none)/-:(zero) -> pipe/-:UNCONNECTED role_transition
 LRS (none)/-:(zero) -> raw-file/-:UNCONNECTED role_transition
+LRS (none)/-:UNCONNECTED -> (none)/-:UNCONNECTED+unusable set_unusable
 LRS (none)/-:UNCONNECTED -> (none)/S:UNCONNECTED role_transition ev=SERVER_SIDE
 LRS (none)/-:UNCONNECTED -> h1/C:UNCONNECTED role_transition ev=CLIENT_BIND
 LRS (none)/-:UNCONNECTED -> mqtt/C:UNCONNECTED role_transition ev=CLIENT_BIND
@@ -75,6 +76,7 @@ LRS h1/C:ISSUE_HTTP_BODY+unusable -> h1/C:ISSUE_HTTP_BODY+closing+unusable set_c
 LRS h1/C:UNCONNECTED -> h1/C:H1C_ISSUE_HANDSHAKE2 set_state ev=TRANSPORT_UP
 LRS h1/C:UNCONNECTED -> h1/C:H2_WAITING_TO_SEND_HEADERS set_state ev=QUEUED
 LRS h1/C:UNCONNECTED -> h1/C:UNCONNECTED+closing set_close ev=CLOSE_ENTERED
+LRS h1/C:UNCONNECTED -> h1/C:UNCONNECTED+failed set_transport ev=CONN_FAILED
 LRS h1/C:UNCONNECTED -> h1/C:WAITING_CONNECT set_transport ev=CONNECT_START
 LRS h1/C:UNCONNECTED -> h1/C:WAITING_DNS set_transport ev=DNS_START
 LRS h1/C:UNCONNECTED -> h2/C:H2_WAITING_TO_SEND_HEADERS role_transition ev=MUX_STREAM_ADOPTED
@@ -108,6 +110,7 @@ LRS h1/C:WAITING_PROXY_REPLY -> h1/C:H1C_ISSUE_HANDSHAKE set_state ev=SOCKET_CON
 LRS h1/C:WAITING_SERVER_REPLY -> h1/C:ESTABLISHED set_state ev=RESP_HDRS
 LRS h1/C:WAITING_SERVER_REPLY -> h1/C:H1C_ISSUE_HANDSHAKE2 set_state ev=REQ_ISSUE
 LRS h1/C:WAITING_SERVER_REPLY -> h1/C:UNCONNECTED+failed set_transport ev=CONN_FAILED
+LRS h1/C:WAITING_SERVER_REPLY -> h1/C:UNCONNECTED+restarting set_transport ev=RETARGET
 LRS h1/C:WAITING_SERVER_REPLY -> h1/C:WAITING_SERVER_REPLY+closing set_close ev=CLOSE_ENTERED
 LRS h1/C:WAITING_SERVER_REPLY -> h1/C:WAITING_SERVER_REPLY+unusable set_unusable
 LRS h1/C:WAITING_SERVER_REPLY -> ws/C:ESTABLISHED role_transition ev=WS_UPGRADED
@@ -214,6 +217,8 @@ LRS h1/S:TXN_COMPLETED+closing -> h1/S:DEAD_SOCKET set_close ev=SOCKET_GONE
 LRS h1/S:TXN_COMPLETED+closing -> h1/S:SHUTDOWN set_close ev=CLOSE_STAGED
 LRS h1/S:TXN_COMPLETING -> h1/S:DISCARD_BODY set_state ev=BODY_DISCARD
 LRS h1/S:TXN_COMPLETING -> h1/S:TXN_COMPLETED set_state ev=TXN_COMPLETED
+LRS h1/S:TXN_COMPLETING -> h1/S:TXN_COMPLETING+closing set_close ev=CLOSE_ENTERED
+LRS h1/S:TXN_COMPLETING+closing -> h1/S:SHUTDOWN set_close ev=CLOSE_STAGED
 LRS h2/C:BODY -> h2/C:BODY+closing set_close ev=CLOSE_ENTERED
 LRS h2/C:BODY -> h2/C:BODY+unusable set_unusable
 LRS h2/C:BODY+closing -> h2/C:DEAD_SOCKET set_close ev=SOCKET_GONE
@@ -260,6 +265,9 @@ LRS h2/C:ISSUE_HTTP_BODY+closing+unusable -> h2/C:DEAD_SOCKET+unusable set_close
 LRS h2/C:ISSUE_HTTP_BODY+unusable -> h2/C:ISSUE_HTTP_BODY+closing+unusable set_close ev=CLOSE_ENTERED
 LRS h2/C:SHUTDOWN -> h2/C:DEAD_SOCKET set_close ev=SOCKET_GONE
 LRS h2/C:UNCONNECTED -> h2/C:H2_WAITING_TO_SEND_HEADERS role_transition ev=MUX_STREAM_ADOPTED
+LRS h2/C:UNCONNECTED -> h2/C:UNCONNECTED+closing set_close ev=CLOSE_ENTERED
+LRS h2/C:UNCONNECTED+closing -> h2/C:UNCONNECTED+closing+unusable set_unusable
+LRS h2/C:UNCONNECTED+closing+unusable -> h2/C:UNCONNECTED+failed+closing+unusable set_transport ev=CONN_FAILED
 LRS h2/C:UNCONNECTED+failed -> h2/C:UNCONNECTED+failed+closing set_close ev=CLOSE_ENTERED
 LRS h2/C:UNCONNECTED+failed+closing -> h2/C:DEAD_SOCKET+failed set_close ev=SOCKET_GONE
 LRS h2/C:UNCONNECTED+failed+closing+unusable -> h2/C:DEAD_SOCKET+failed+unusable set_close ev=SOCKET_GONE
@@ -297,8 +305,11 @@ LRS h2/S:DEFERRING_ACTION -> h2/S:ESTABLISHED set_state ev=ACTION_DEFERRED_RUN
 LRS h2/S:DEFERRING_ACTION+closing+unusable -> h2/S:DEAD_SOCKET+unusable set_close ev=SOCKET_GONE
 LRS h2/S:DEFERRING_ACTION+unusable -> h2/S:DEFERRING_ACTION+closing+unusable set_close ev=CLOSE_ENTERED
 LRS h2/S:DISCARD_BODY -> h2/S:DISCARD_BODY+closing set_close ev=CLOSE_ENTERED
+LRS h2/S:DISCARD_BODY -> h2/S:DISCARD_BODY+unusable set_unusable
 LRS h2/S:DISCARD_BODY -> h2/S:TXN_COMPLETING set_state ev=TXN_COMPLETING
 LRS h2/S:DISCARD_BODY+closing -> h2/S:DEAD_SOCKET set_close ev=SOCKET_GONE
+LRS h2/S:DISCARD_BODY+closing+unusable -> h2/S:DEAD_SOCKET+unusable set_close ev=SOCKET_GONE
+LRS h2/S:DISCARD_BODY+unusable -> h2/S:DISCARD_BODY+closing+unusable set_close ev=CLOSE_ENTERED
 LRS h2/S:DOING_TRANSACTION -> h2/S:BODY set_state ev=BODY_BEGIN
 LRS h2/S:DOING_TRANSACTION -> h2/S:DISCARD_BODY set_state ev=BODY_DISCARD
 LRS h2/S:DOING_TRANSACTION -> h2/S:DOING_TRANSACTION+closing set_close ev=CLOSE_ENTERED
@@ -354,12 +365,14 @@ LRS h2/S:TXN_COMPLETING+closing+unusable -> h2/S:DEAD_SOCKET+unusable set_close 
 LRS h2/S:TXN_COMPLETING+unusable -> h2/S:TXN_COMPLETING+closing+unusable set_close ev=CLOSE_ENTERED
 LRS h2/S:UNCONNECTED -> h2/S:HEADERS set_state ev=STREAM_OPENED
 LRS h3/C:DEAD_SOCKET -> h3/C:DEAD_SOCKET+told set_close ev=USER_TOLD
+LRS h3/C:DEAD_SOCKET -> h3/C:DEAD_SOCKET+unusable set_unusable
 LRS h3/C:DEAD_SOCKET+failed -> h3/C:DEAD_SOCKET+failed+unusable set_unusable
 LRS h3/C:DEAD_SOCKET+failed+unusable -> h3/C:DEAD_SOCKET+failed set_unusable
 LRS h3/C:DEAD_SOCKET+restarting -> h3/C:DEAD_SOCKET+restarting+unusable set_unusable
 LRS h3/C:DEAD_SOCKET+restarting+unusable -> h1/C:UNCONNECTED role_transition ev=RESTART
 LRS h3/C:DEAD_SOCKET+told -> h3/C:DEAD_SOCKET+told+unusable set_unusable
 LRS h3/C:DEAD_SOCKET+told+unusable -> h3/C:DEAD_SOCKET+told set_unusable
+LRS h3/C:DEAD_SOCKET+unusable -> h3/C:DEAD_SOCKET set_unusable
 LRS h3/C:DEAD_SOCKET+unusable -> h3/C:DEAD_SOCKET+told+unusable set_close ev=USER_TOLD
 LRS h3/C:ESTABLISHED -> h3/C:ESTABLISHED+closing set_close ev=CLOSE_ENTERED
 LRS h3/C:ESTABLISHED -> h3/C:ESTABLISHED+unusable set_unusable
@@ -387,9 +400,13 @@ LRS h3/C:UNCONNECTED+failed+closing -> h3/C:DEAD_SOCKET+failed set_close ev=SOCK
 LRS h3/C:UNCONNECTED+failed+closing+unusable -> h3/C:DEAD_SOCKET+failed+unusable set_close ev=SOCKET_GONE
 LRS h3/C:UNCONNECTED+failed+unusable -> h3/C:UNCONNECTED+failed+closing+unusable set_close ev=CLOSE_ENTERED
 LRS h3/C:UNCONNECTED+restarting -> h3/C:UNCONNECTED+restarting+closing set_close ev=CLOSE_ENTERED
+LRS h3/C:UNCONNECTED+restarting -> h3/C:UNCONNECTED+restarting+unusable set_unusable
 LRS h3/C:UNCONNECTED+restarting+closing -> h3/C:DEAD_SOCKET+restarting set_close ev=SOCKET_GONE
+LRS h3/C:UNCONNECTED+restarting+closing+unusable -> h3/C:DEAD_SOCKET+restarting+unusable set_close ev=SOCKET_GONE
+LRS h3/C:UNCONNECTED+restarting+unusable -> h3/C:UNCONNECTED+restarting+closing+unusable set_close ev=CLOSE_ENTERED
 LRS h3/C:WAITING_SERVER_REPLY -> h3/C:ESTABLISHED set_state ev=RESP_HDRS
 LRS h3/C:WAITING_SERVER_REPLY -> h3/C:UNCONNECTED+failed set_transport ev=CONN_FAILED
+LRS h3/C:WAITING_SERVER_REPLY -> h3/C:UNCONNECTED+restarting set_transport ev=RETARGET
 LRS h3/C:WAITING_SERVER_REPLY -> h3/C:WAITING_SERVER_REPLY+unusable set_unusable
 LRS h3/C:WAITING_SERVER_REPLY -> ws/Ce:ESTABLISHED role_transition ev=WS_UPGRADED
 LRS h3/C:WAITING_SERVER_REPLY -> wt/C:ESTABLISHED role_transition ev=WT_SESSION
@@ -407,8 +424,10 @@ LRS h3/S:BODY -> h3/S:TXN_COMPLETING set_state ev=TXN_COMPLETING
 LRS h3/S:BODY+closing+unusable -> h3/S:DEAD_SOCKET+unusable set_close ev=SOCKET_GONE
 LRS h3/S:BODY+unusable -> h3/S:BODY+closing+unusable set_close ev=CLOSE_ENTERED
 LRS h3/S:DEAD_SOCKET -> h3/S:DEAD_SOCKET+told set_close ev=USER_TOLD
+LRS h3/S:DEAD_SOCKET -> h3/S:DEAD_SOCKET+unusable set_unusable
 LRS h3/S:DEAD_SOCKET+told -> h3/S:DEAD_SOCKET+told+unusable set_unusable
 LRS h3/S:DEAD_SOCKET+told+unusable -> h3/S:DEAD_SOCKET+told set_unusable
+LRS h3/S:DEAD_SOCKET+unusable -> h3/S:DEAD_SOCKET set_unusable
 LRS h3/S:DEAD_SOCKET+unusable -> h3/S:DEAD_SOCKET+told+unusable set_close ev=USER_TOLD
 LRS h3/S:DEFERRING_ACTION -> h3/S:ESTABLISHED set_state ev=ACTION_DEFERRED_RUN
 LRS h3/S:DISCARD_BODY -> h3/S:DISCARD_BODY+closing set_close ev=CLOSE_ENTERED
@@ -497,13 +516,14 @@ LRS pipe/-:DEAD_SOCKET+unusable -> pipe/-:DEAD_SOCKET set_unusable
 LRS pipe/-:UNCONNECTED -> pipe/-:UNCONNECTED+closing set_close ev=CLOSE_ENTERED
 LRS pipe/-:UNCONNECTED+closing -> pipe/-:DEAD_SOCKET set_close ev=SOCKET_GONE
 LRS quic/C:DEAD_SOCKET -> quic/C:DEAD_SOCKET+failed set_transport ev=CONN_FAILED
-LRS quic/C:DEAD_SOCKET -> quic/C:DEAD_SOCKET+told set_close ev=USER_TOLD
+LRS quic/C:DEAD_SOCKET -> quic/C:DEAD_SOCKET+unusable set_unusable
 LRS quic/C:DEAD_SOCKET+failed -> quic/C:DEAD_SOCKET+failed+unusable set_unusable
 LRS quic/C:DEAD_SOCKET+failed+unusable -> quic/C:DEAD_SOCKET+failed set_unusable
 LRS quic/C:DEAD_SOCKET+restarting -> quic/C:DEAD_SOCKET+restarting+unusable set_unusable
 LRS quic/C:DEAD_SOCKET+restarting+unusable -> h1/C:UNCONNECTED role_transition ev=RESTART
 LRS quic/C:DEAD_SOCKET+told -> quic/C:DEAD_SOCKET+told+unusable set_unusable
 LRS quic/C:DEAD_SOCKET+told+unusable -> quic/C:DEAD_SOCKET+told set_unusable
+LRS quic/C:DEAD_SOCKET+unusable -> quic/C:DEAD_SOCKET set_unusable
 LRS quic/C:DEAD_SOCKET+unusable -> quic/C:DEAD_SOCKET+told+unusable set_close ev=USER_TOLD
 LRS quic/C:ESTABLISHED -> h3/C:H2_WAITING_TO_SEND_HEADERS role_transition ev=ALPN_DONE
 LRS quic/C:ESTABLISHED -> quic/C:ESTABLISHED+closing set_close ev=CLOSE_ENTERED
@@ -521,6 +541,8 @@ LRS quic/C:UNCONNECTED -> h3/C:ESTABLISHED role_transition ev=STREAM_OPENED
 LRS quic/C:UNCONNECTED -> h3/C:H2_WAITING_TO_SEND_HEADERS role_transition ev=MUX_STREAM_ADOPTED
 LRS quic/C:UNCONNECTED -> quic/C:H2_WAITING_TO_SEND_HEADERS set_state ev=QUEUED
 LRS quic/C:UNCONNECTED -> quic/C:WAITING_DNS set_transport ev=DNS_START
+LRS quic/C:UNCONNECTED+failed -> quic/C:UNCONNECTED+failed+closing set_close ev=CLOSE_ENTERED
+LRS quic/C:UNCONNECTED+failed+closing -> quic/C:DEAD_SOCKET+failed set_close ev=SOCKET_GONE
 LRS quic/C:UNCONNECTED+failed+closing+unusable -> quic/C:DEAD_SOCKET+failed+unusable set_close ev=SOCKET_GONE
 LRS quic/C:UNCONNECTED+failed+unusable -> quic/C:UNCONNECTED+failed+closing+unusable set_close ev=CLOSE_ENTERED
 LRS quic/C:UNCONNECTED+restarting -> quic/C:UNCONNECTED+restarting+closing set_close ev=CLOSE_ENTERED
@@ -529,6 +551,7 @@ LRS quic/C:WAITING_CONNECT -> quic/C:WAITING_SSL set_transport ev=TLS_START
 LRS quic/C:WAITING_DNS -> quic/C:WAITING_CONNECT set_transport ev=CONNECT_START
 LRS quic/C:WAITING_SSL -> h3/C:H2_WAITING_TO_SEND_HEADERS role_transition ev=ALPN_DONE
 LRS quic/C:WAITING_SSL -> quic/C:ESTABLISHED set_state ev=TRANSPORT_UP
+LRS quic/C:WAITING_SSL -> quic/C:UNCONNECTED+failed set_transport ev=CONN_FAILED
 LRS quic/C:WAITING_SSL -> quic/C:UNCONNECTED+restarting set_transport ev=RETARGET
 LRS quic/C:WAITING_SSL -> quic/C:WAITING_CONNECT set_transport ev=CONNECT_START
 LRS quic/C:WAITING_SSL -> quic/C:WAITING_SSL+closing set_close ev=CLOSE_ENTERED
@@ -601,9 +624,12 @@ LRS raw-skt/C:UNCONNECTED+failed+closing -> raw-skt/C:UNCONNECTED+failed+closing
 LRS raw-skt/C:UNCONNECTED+failed+closing+unusable -> raw-skt/C:DEAD_SOCKET+failed+unusable set_close ev=SOCKET_GONE
 LRS raw-skt/C:WAITING_CONNECT -> raw-skt/C:ESTABLISHED set_state ev=TRANSPORT_UP
 LRS raw-skt/C:WAITING_CONNECT -> raw-skt/C:UNCONNECTED+failed set_transport ev=CONN_FAILED
+LRS raw-skt/C:WAITING_CONNECT -> raw-skt/C:WAITING_CONNECT+closing set_close ev=CLOSE_ENTERED
 LRS raw-skt/C:WAITING_CONNECT -> raw-skt/C:WAITING_PROXY_REPLY set_transport ev=PROXY_CONNECT_SENT
 LRS raw-skt/C:WAITING_CONNECT -> raw-skt/C:WAITING_SOCKS_GREETING_REPLY set_transport ev=SOCKS_GREETING_SENT
 LRS raw-skt/C:WAITING_CONNECT -> raw-skt/C:WAITING_SSL set_transport ev=TLS_START
+LRS raw-skt/C:WAITING_CONNECT+closing -> raw-skt/C:WAITING_CONNECT+closing+unusable set_unusable
+LRS raw-skt/C:WAITING_CONNECT+closing+unusable -> raw-skt/C:UNCONNECTED+failed+closing+unusable set_transport ev=CONN_FAILED
 LRS raw-skt/C:WAITING_DNS -> raw-skt/C:WAITING_CONNECT set_transport ev=CONNECT_START
 LRS raw-skt/C:WAITING_PROXY_REPLY -> raw-skt/C:ESTABLISHED set_state ev=TRANSPORT_UP
 LRS raw-skt/C:WAITING_PROXY_REPLY -> raw-skt/C:WAITING_SSL set_transport ev=TLS_START
@@ -646,6 +672,7 @@ LRS ws/C:ESTABLISHED+unusable -> ws/C:ESTABLISHED+closing+unusable set_close ev=
 LRS ws/C:FLUSHING_BEFORE_CLOSE -> ws/C:DEAD_SOCKET set_close ev=SOCKET_GONE
 LRS ws/C:RETURNED_CLOSE -> ws/C:FLUSHING_BEFORE_CLOSE set_close ev=CLOSE_FLUSH
 LRS ws/C:WAITING_TO_SEND_CLOSE -> ws/C:AWAITING_CLOSE_ACK set_close ev=WS_CLOSE_SENT
+LRS ws/C:WAITING_TO_SEND_CLOSE -> ws/C:DEAD_SOCKET set_close ev=SOCKET_GONE
 LRS ws/C:WAITING_TO_SEND_CLOSE -> ws/C:WAITING_TO_SEND_CLOSE+unusable set_unusable
 LRS ws/C:WAITING_TO_SEND_CLOSE+unusable -> ws/C:DEAD_SOCKET+unusable set_close ev=SOCKET_GONE
 LRS ws/Ce:AWAITING_CLOSE_ACK -> ws/Ce:AWAITING_CLOSE_ACK+unusable set_unusable
