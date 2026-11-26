@@ -32,6 +32,7 @@ mod proxy;
 mod ss;
 mod targets;
 mod ws;
+mod xproto;
 
 pub use certdist::certdist_update;
 pub use cgi::cgi_head;
@@ -45,6 +46,7 @@ pub use proxy::proxy;
 pub use ss::ss_server;
 pub use targets::{base64, sha1, transcript, utf8};
 pub use ws::{ws_client, ws_pmd, ws_server};
+pub use xproto::xproto;
 
 /// A fuzz target: its name is the libFuzzer target's, the seed directory's
 /// under `fuzz/seeds/`, and the corpus's under `corpus-<name>`.
@@ -101,11 +103,14 @@ pub enum Target {
     /// [`h2_server`]: the h2 server connection, its streams adopted and
     /// answered, driven by frames.
     H2Server,
+    /// [`xproto`]: one request over h1 and over h2, which must mean the
+    /// same.
+    Xproto,
 }
 
 impl Target {
     /// Every target.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Utf8,
         Self::Sha1,
         Self::Base64,
@@ -125,6 +130,7 @@ impl Target {
         Self::CertdistUpdate,
         Self::H2Hpack,
         Self::H2Server,
+        Self::Xproto,
     ];
 
     /// The target's name.
@@ -150,6 +156,7 @@ impl Target {
             Self::CertdistUpdate => "certdist-update",
             Self::H2Hpack => "h2-hpack",
             Self::H2Server => "h2-server",
+            Self::Xproto => "xproto",
         }
     }
 
@@ -180,6 +187,7 @@ impl Target {
             Self::CertdistUpdate => certdist_update(data),
             Self::H2Hpack => h2_hpack(data),
             Self::H2Server => h2_server(data),
+            Self::Xproto => xproto(data),
         }
     }
 }

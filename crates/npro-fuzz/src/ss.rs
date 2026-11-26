@@ -101,15 +101,15 @@ const H2_VHOSTS: [Vhost<'static>; 3] = [VHOST_A, VHOST_B, VHOST_WS];
 
 /// The h2 listeners' dynamic table: C's default, not its stock 64K, so
 /// the slots stay small.
-const H2_TABLE: u32 = 4096;
+pub(crate) const H2_TABLE: u32 = 4096;
 
 /// How the h2 listeners take h2: C's stock settings, but the table.
-fn h2_config() -> H2Config {
+pub(crate) fn h2_config(target: &str) -> H2Config {
     let mut s = Settings::STOCK;
     s.set(Id::HeaderTableSize, H2_TABLE);
     H2Config::new()
         .with_settings(s)
-        .unwrap_or_else(|e| finding(TARGET, format_args!("h2 settings refused: {e:?}")))
+        .unwrap_or_else(|e| finding(target, format_args!("h2 settings refused: {e:?}")))
 }
 
 /// The listeners: h1, and ws, as `accept`'s `arg % 2` picks, and the two
@@ -138,7 +138,7 @@ fn listeners() -> [Listener<'static>; 4] {
             bind: "unix:/h2",
             tls: Tls::Plain,
             h1: Config::default(),
-            h2: H2::PriorKnowledge(h2_config()),
+            h2: H2::PriorKnowledge(h2_config(TARGET)),
             vhosts: &H2_VHOSTS,
         },
         Listener {
@@ -146,7 +146,7 @@ fn listeners() -> [Listener<'static>; 4] {
             bind: "unix:/h2c",
             tls: Tls::Plain,
             h1: Config::default(),
-            h2: H2::Negotiated(h2_config()),
+            h2: H2::Negotiated(h2_config(TARGET)),
             vhosts: &H2_VHOSTS,
         },
     ]

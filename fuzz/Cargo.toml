@@ -157,3 +157,10 @@ path  = "fuzz_targets/h2_server.rs"
 test  = false
 doc   = false
 bench = false
+
+[[bin]]
+name  = "xproto"
+path  = "fuzz_targets/xproto.rs"
+test  = false
+doc   = false
+bench = false

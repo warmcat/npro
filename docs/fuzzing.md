@@ -37,6 +37,7 @@ Fuzzing runs in three places:
 | `certdist-update` | `npro_certdist::Update`, the distribution server's message: the input, behind a control byte choosing the pieces, fed whole and in pieces into small storage, so the caps are reached | both come to the same: taken or refused alike, the message's end at the same byte, the same chain, key and name held, each plausible PEM, a pair with neither side empty; reset, nothing is kept |
 | `h2-hpack` | `npro_h2`'s frames, settings and hpack: the input, behind a control byte choosing the pieces and the table sizes, is h2 frames as C's `fuzz-h2` seeds are, taken a byte at a time; HEADERS and CONTINUATION payloads go to the decoder with a header table per block, the rest through their fixed payloads and the peer's settings | a model hpack decoder, written from RFC 7541 over `Vec`s with the rules C adds, must agree: refusing a block alike, and for a block both take, the same header table (built by the model with the table's public writers) and the same dynamic table entries and size.  Not judged, since the two decode at a different grain: a refusal mid-field until the model has the field; a bad `:path` once a block is oversized; the header table of a block one side took oversized, whose dynamic table alone is compared |
 | `h2-server` | `npro_h2::server::Server`, the h2 server connection past an h2c upgrade as C's `fuzz-h2` starts it, the input the frames after the preface, arriving in pieces, every stream the peer opens adopted with small storage and every request answered with a short body, its payload going as the stream's window allows.  The control byte's top bits choose the room each write gets, 16K down to 80 bytes; bit 5 whether time passes, 3s at each empty read and, once the input is in, the peer quiet until the connection closes, each deadline told as it falls due; bit 4 whether answers wait for the next piece, and with the peer quiet, for ever | nothing panics; a look at the connection with no new input comes to an end; what it writes fits the room; a deadline told is no longer due; a quiet peer's connection closes within two minutes; every storage lent comes back, by the end if not before, its stream saying it was told its request exactly when it was, and answered with the host's status when it was; a closed connection tells nothing of what comes |
+| `xproto` | `npro_ss::ss::Ss` taking one request four ways, as C's `fuzz-srv-xproto` does: as h1, its names' case, the whitespace around its values and the pieces it arrives in chosen by the input; as h2 on a prior-knowledge listener with the same vhost, each field's hpack representation chosen by the input; as h2 with every field entered in the dynamic table; and on that connection again, every field, the pseudo-headers too, a reference to its entry.  The input is C's description of a request, a method, a path, up to six headers known or `x-` custom, and a body, each byte taken into what both protocols can carry | what the application is told each way, its method, path, arguments, vhost, route and rest, each of twenty headers a request may carry and six it may not, its custom ones and its body, and the status it is answered, are the same; a request refused before the application hears of it is refused each way; 413, 414 and 431 are left out, the room running out at different places.  A body the application was not given all of need only be the start of the same one |
 
 A target that splits its input to feed it in pieces takes the split from
 the input's first byte, so libFuzzer explores the split like the rest of
@@ -46,6 +47,15 @@ What the h1 targets cannot see, a verdict that is wrong the same way
 whole and in pieces, is what `crates/npro-test/tests/h1_c.rs` checks:
 npro's parser against C's over thousands of heads
 ([its README](../crates/npro-test/h1/README.md)).
+
+`xproto` is for what none of the others can see either, since none of it
+panics: two ways of saying one request that do not arrive as one
+request, which is where request smuggling and path bypasses live.  In C
+it found, within seconds, the whitespace after an h1 header's value that
+h2 cannot carry, a custom header lost on its second use from h2's
+dynamic table, and a query string that ended an h2 connection (lws
+b93883f89, 82ef664d9, ac9c837ae); with npro-h1's parser as it was before
+the first of those, C's own `get-sub-chunked` seed fails here at once.
 
 ## Guiding the fuzzer
 

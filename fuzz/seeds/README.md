@@ -142,6 +142,11 @@ The protocol crates' targets start from the C library's corpora
   `regress-sink-list-size` is a HEADERS frame on stream 0 past the list
   size, a block decoded into nothing which the decoder refuses for the
   connection, as C does, and the model once took.
+- `xproto`: C's `fuzz/fuzz-srv-xproto/seeds` as they are, named as
+  there: the target's input is C's (`crates/npro-fuzz/src/xproto.rs`),
+  a request described, not written out.  Their paths are of C's
+  harness' mounts, some of which the target's routes are named for;
+  `gate-*` ask for mounts C gates, and are plain requests here.
 
 A `tight-*` seed's control byte has its top bit set, choosing the small
 table with token limits.  A seed named `regress-*` is an input the fuzzer

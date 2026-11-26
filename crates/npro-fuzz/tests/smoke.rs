@@ -369,6 +369,11 @@ fn proxy() {
 }
 
 #[test]
+fn xproto() {
+    smoke(Target::Xproto, seeded).unwrap();
+}
+
+#[test]
 fn every_target_has_a_smoke_test() {
     // the tests above, by name: a new target needs its own
     let tested = [
@@ -391,6 +396,7 @@ fn every_target_has_a_smoke_test() {
         "certdist-update",
         "h2-hpack",
         "h2-server",
+        "xproto",
     ];
     assert_eq!(Target::ALL.map(Target::name), tested);
 }

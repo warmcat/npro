@@ -501,6 +501,12 @@ impl Target {
                 d.add(WWW.default);
                 h1(&mut d);
             }
+            Self::Xproto => {
+                // the request is described, not written out: what helps
+                // is what goes in its path and values
+                vhosts(&mut d, &crate::xproto::VHOSTS);
+                d.add_all(URI_WORDS);
+            }
             Self::Proxy => {
                 use crate::proxy::{UP, VHOSTS};
                 vhosts(&mut d, &VHOSTS);
