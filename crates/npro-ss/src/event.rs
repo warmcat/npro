@@ -739,34 +739,45 @@ where
         } = self;
         // what is still wanted after, unless this fill ends the asking
         let mut next = asked;
-        if let TxWant::Message(len) = asked {
-            let kind = match payload {
-                Payload::Text => WsKind::Text,
-                Payload::Binary => WsKind::Binary,
-            };
-            // busy with the one going: it goes on, this one waits
-            let begun = match (driver.conn().role_mut(), target) {
-                (RoleMut::WsServer(ws), _) => ws.send(kind, len).is_ok(),
-                (RoleMut::WsClient(ws), _) => ws.send(kind, len).is_ok(),
-                (RoleMut::H2Server(s), TxTarget::Stream(sid)) => {
-                    s.ws_mut(sid).is_some_and(|ws| ws.send(kind, len).is_ok())
-                }
-                (RoleMut::H1Server(_) | RoleMut::H1Client(_) | RoleMut::Raw(_), _)
-                | (RoleMut::H2Server(_), TxTarget::Connection) => false,
-            };
-            if begun {
-                next = TxWant::Wanted;
-            }
-        }
         let mut pull = Pull {
             f,
             asked: false,
             last: false,
             total: 0,
         };
-        driver.request_write_for(target);
-        // what it wants of the adapter is the adapter's to ask
-        let _ = driver.want(now, &mut pull);
+        // A message asked for is begun, then the connection takes what
+        // it will.  One not begun because the connection's own bytes
+        // were still in its way, the 101 or a pong, is begun once that
+        // has moved them on: the second pass.  Busy with a message
+        // going, that one is pulled, and this one waits
+        let mut begun_now = false;
+        for _ in 0..2 {
+            if let TxWant::Message(len) = next {
+                let kind = match payload {
+                    Payload::Text => WsKind::Text,
+                    Payload::Binary => WsKind::Binary,
+                };
+                let begun = match (driver.conn().role_mut(), target) {
+                    (RoleMut::WsServer(ws), _) => ws.send(kind, len).is_ok(),
+                    (RoleMut::WsClient(ws), _) => ws.send(kind, len).is_ok(),
+                    (RoleMut::H2Server(s), TxTarget::Stream(sid)) => {
+                        s.ws_mut(sid).is_some_and(|ws| ws.send(kind, len).is_ok())
+                    }
+                    (RoleMut::H1Server(_) | RoleMut::H1Client(_) | RoleMut::Raw(_), _)
+                    | (RoleMut::H2Server(_), TxTarget::Connection) => false,
+                };
+                if begun {
+                    next = TxWant::Wanted;
+                    begun_now = true;
+                }
+            }
+            driver.request_write_for(target);
+            // what it wants of the adapter is the adapter's to ask
+            let _ = driver.want(now, &mut pull);
+            if pull.asked || next == TxWant::Wanted || next == TxWant::Idle {
+                break;
+            }
+        }
         if pull.last {
             match (driver.conn().role_mut(), target) {
                 (RoleMut::H1Server(s), _) => s.complete(now),
@@ -787,12 +798,13 @@ where
             // buffer by itself): it keeps asking, and is offered the room
             // once there is some
             *want = TxWant::Idle;
-        } else if !pull.asked && !driver.conn().wants_write() {
+        } else if !pull.asked && !driver.conn().wants_write() && !begun_now {
             // the connection takes no payload now
             *want = TxWant::Idle;
         } else {
             // it gave some, or the connection's own bytes went first and
-            // filled the room: it is asked again once there is more
+            // filled the room, a message just begun's frame header among
+            // them: it is asked again once there is more
             *want = next;
         }
         pull.total

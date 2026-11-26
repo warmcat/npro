@@ -3894,6 +3894,87 @@ mod tests {
     }
 
     #[test]
+    fn a_message_asked_for_behind_the_connections_own_bytes_still_goes() {
+        let ls = [listener!(ws(None))];
+        let mut sl = slots(1);
+        let mut ss = Ss::new(&ls, &mut sl).unwrap();
+        let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+        read(&mut ss, conn, UPGRADE);
+        assert_eq!(serve(&mut ss, true).len(), 1);
+        let stream = StreamId {
+            slot: 0,
+            generation: 0,
+        };
+        // asked for at once, as a stream with something to say on
+        // connecting asks: the 101 has not been written yet
+        ss.request_tx_len(stream, 2).unwrap();
+        assert_eq!(serve(&mut ss, true), [Seen::Tx]);
+        let first = written(&mut ss, conn);
+        assert!(first.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(
+            first.ends_with(b"\r\n\r\n\x81\x02ok"),
+            "{}",
+            first.escape_ascii()
+        );
+        // with a pong owed for a ping, both go
+        read(&mut ss, conn, b"\x89\x80\0\0\0\0");
+        assert_eq!(serve(&mut ss, true), []);
+        ss.request_tx_len(stream, 2).unwrap();
+        assert_eq!(serve(&mut ss, true), [Seen::Tx]);
+        assert_eq!(written(&mut ss, conn), b"\x81\x02ok\x8a\x00");
+        // nothing is asked of a stream with no more to say
+        assert_eq!(serve(&mut ss, true), []);
+    }
+
+    #[test]
+    fn a_message_whose_frame_header_took_the_last_room_is_still_asked_for() {
+        // a message that, with its frame header of 4, leaves the tx
+        // buffer of 1024 room for 2
+        const LONG: usize = 1018;
+        let ls = [listener!(ws(None))];
+        let mut sl = slots(1);
+        let mut ss = Ss::new(&ls, &mut sl).unwrap();
+        let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+        read(&mut ss, conn, UPGRADE);
+        assert_eq!(serve(&mut ss, true).len(), 1);
+        assert!(written(&mut ss, conn).starts_with(b"HTTP/1.1 101 "));
+        let stream = StreamId {
+            slot: 0,
+            generation: 0,
+        };
+        // a slow peer's: given, and not written yet
+        ss.request_tx_len(stream, u64::try_from(LONG).unwrap())
+            .unwrap();
+        let mut given = 0usize;
+        while let Some(ev) = ss.poll_event(T0) {
+            let Kind::Tx(t) = ev.kind else {
+                panic!("not a chance to write");
+            };
+            t.fill(|buf| {
+                buf.fill(b'a');
+                given = given.saturating_add(buf.len());
+                if given == LONG {
+                    Filled::Last(buf.len())
+                } else {
+                    Filled::More(buf.len())
+                }
+            });
+        }
+        assert_eq!(given, LONG);
+        // the next message's frame header is those 2: it is begun, and
+        // there is no room to ask for its payload
+        ss.request_tx_len(stream, 2).unwrap();
+        assert_eq!(serve(&mut ss, true), [Seen::Tx]);
+        let first = written(&mut ss, conn);
+        assert_eq!(first.len(), 1024);
+        assert!(first.ends_with(b"aa\x81\x02"));
+        // so it is asked for once there is room, without asking again
+        assert_eq!(serve(&mut ss, true), [Seen::Tx]);
+        assert_eq!(written(&mut ss, conn), b"ok");
+        assert_eq!(serve(&mut ss, true), []);
+    }
+
+    #[test]
     fn ws_not_taken_is_a_request_like_any_and_one_not_had_is_refused() {
         let ls = [listener!(WsPolicy::NotTaken), listener!(ws(None))];
         let mut sl = slots(2);
