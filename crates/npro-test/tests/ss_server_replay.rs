@@ -64,6 +64,9 @@ mod ss_server_replay {
         Uri,
         /// The `sansio-h2ws` vhost.
         H2Ws,
+        /// Whichever of `sansio` and `sansio-uri` the request's `Host`
+        /// chose, `sansio` being the listener's first.
+        Hosts,
     }
 
     /// What an h1 transaction waits on.
@@ -141,7 +144,7 @@ mod ss_server_replay {
     fn listener(is: Is, deflate: Deflate, h2: H2) -> Listener<'static> {
         // the sansio-uri vhost's context limits
         let h1 = match is {
-            Is::Sansio | Is::H2Ws => head::Config::new(),
+            Is::Sansio | Is::H2Ws | Is::Hosts => head::Config::new(),
             Is::Uri => head::Config::new()
                 .with_limit(Token::GetUri, NonZeroU16::new(33).unwrap())
                 .with_limit(Token::UserAgent, NonZeroU16::new(16).unwrap()),
@@ -164,17 +167,21 @@ mod ss_server_replay {
                     payload: Payload::Text,
                     deflate,
                 }),
-                Is::Uri => Ws::NotTaken,
+                Is::Uri | Is::Hosts => Ws::NotTaken,
             },
             headers: &[],
         }]
         .leak();
-        let vhosts: &'static [Vhost<'static>] = vec![Vhost {
-            name: "sansio",
+        let vhost = |name| Vhost {
+            name,
             routes,
             headers: &[],
             not_found: None,
-        }]
+        };
+        let vhosts: &'static [Vhost<'static>] = match is {
+            Is::Sansio | Is::Uri | Is::H2Ws => vec![vhost("sansio")],
+            Is::Hosts => vec![vhost("sansio"), vhost("sansio-uri")],
+        }
         .leak();
         Listener {
             name: "sansio",
@@ -237,8 +244,9 @@ mod ss_server_replay {
                 Kind::ServerTxn(mut txn) => {
                     let answered = match user.is {
                         Is::Uri => user.uri(&mut txn),
+                        Is::Hosts if txn.vhost().name == "sansio-uri" => user.uri(&mut txn),
                         // the h2ws vhost serves nothing but ws
-                        Is::Sansio | Is::H2Ws => {
+                        Is::Sansio | Is::H2Ws | Is::Hosts => {
                             user.answer(&mut txn, 10, b"sansio ok\n");
                             true
                         }
@@ -509,6 +517,21 @@ mod ss_server_replay {
             "h1-body-done",
         ] {
             replay(&transcript(&all, case), Is::Uri, Deflate::Off, H2::Off);
+        }
+    }
+
+    /// A peer cannot name his way off the vhosts his listener has (lws
+    /// d791922b3): a `Host` naming one of the vhosts lws makes for its own
+    /// use, `system` and `_ss_default`, or none at all, is served by the
+    /// first.  npro makes no vhosts of its own, and a listener's are the
+    /// only ones a `Host` chooses among, so all three are a `Host` it does
+    /// not know; `sansio-uri` is there to be the one not chosen.
+    #[test]
+    #[cfg_attr(miri, ignore = "reads the transcripts: native runs keep it")]
+    fn a_host_the_listener_does_not_know_is_served_by_its_first_vhost() {
+        let all = vendored().unwrap();
+        for case in ["h1-host-system", "h1-host-ss-default", "h1-host-unknown"] {
+            replay(&transcript(&all, case), Is::Hosts, Deflate::Off, H2::Off);
         }
     }
 
