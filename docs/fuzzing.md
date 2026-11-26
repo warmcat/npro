@@ -51,7 +51,7 @@ npro's parser against C's over thousands of heads
 
 Mutating a byte at a time, libFuzzer has to hit on `transfer-encoding:`, a
 whole h2 frame header or the path a route serves by chance before it can
-explore what they lead to.  Two things shorten that:
+explore what they lead to.  These shorten that, and keep it short:
 
 - **Dictionaries.**  Each target whose format has tokens gets one, the
   tokens libFuzzer splices in whole: `Target::dictionary` in
@@ -73,6 +73,25 @@ explore what they lead to.  Two things shorten that:
 The smoke tests check every dictionary reads back as libFuzzer reads it,
 and run each target over its seeds with the dictionary's entries spliced
 in.
+
+- **Room for a session.**  The targets whose input is a session
+  (`ss-server`, `h2-server`, `proxy`, `files` and the three ws ones) run
+  with `-max_len=16384 -len_control=0`: libFuzzer otherwise starts with
+  inputs no longer than the corpus' longest and lets them grow only
+  after a long time finding nothing new, which a slice of minutes never
+  reaches.  As C's connection targets, since its 023f8eb49.
+- **Corpus minimizing.**  With value profiling libFuzzer keeps a great
+  many inputs, and each run begins by replaying them all.  Before a
+  target fuzzes, a corpus grown to more than twice what it was last
+  minimized to (or to 1000 inputs, the first time) is minimized with
+  `-merge=1`, under value profiling so the progress it counted is kept:
+  the inputs that add no coverage are deleted, those that arrived
+  meanwhile are left, and a merge cut short by the end of an idle slice
+  changes nothing and carries on next time from its control file.  With
+  a pool, sai is told to replace the shared corpus, so every builder
+  gets the smaller one.  `FUZZ_MINIMIZE=off` stops it;
+  `FUZZ_MINIMIZE=only` minimizes every target's corpus, however big,
+  and does not fuzz.  As C's `fuzz/run.sh` since e6780e2b9.
 
 ## Where things are
 
@@ -197,5 +216,3 @@ that needs a new crate is a dependency decision like any other
   `<core::`, `<alloc::` impls), `libfuzzer_sys::`, `pthread_kill`, and
   `npro_fuzz::targets::finding`, and to stop at `rust_fuzzer_test_input`.
 - **Coverage reports** (`cargo fuzz coverage`) are not wired up.
-- **Corpus minimizing** (`-merge=1`, and sai's pool replace) is not done;
-  the corpora only grow.

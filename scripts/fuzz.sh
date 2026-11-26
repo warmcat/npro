@@ -40,6 +40,21 @@
 #    unfixed security bugs, and CI logs are public.  An idle slice reports
 #    its findings that way, but does not fail.
 #
+# libFuzzer keeps every input that reached anything new, and with value
+# profiling that is a lot of them, so left alone the corpora only grow, and
+# each target spends more and more of its time replaying its corpus before it
+# fuzzes anything.  So before a target fuzzes, if its corpus has grown to more
+# than twice the size it was last minimized to (or this machine has never
+# minimized it, and it has at least MINIMIZE_MIN_FILES inputs), it is
+# minimized with libFuzzer's -merge=1 first: only the inputs that add
+# coverage are kept.  With a sai pool, the minimized corpus replaces the
+# shared one through the pool (README-pool.md), so every builder gets it.
+# FUZZ_MINIMIZE=off stops that, and FUZZ_MINIMIZE=only minimizes the
+# targets' corpora (all of them, however big) without fuzzing, eg, by hand
+# on a builder, for corpora grown too big to minimize in an idle slice:
+#
+#   SAI_POOL_DIR=~/pools/<pool>/corpus FUZZ_MINIMIZE=only scripts/fuzz.sh
+#
 # Findings (crash-*, leak-*, timeout-*, oom-*, slow-unit-*) are written into
 # <build>/artifacts/ with each target's output in log-<target>.txt; those
 # this run produced are listed at the end, and make it exit nonzero.
@@ -98,6 +113,22 @@ IDLE_MIN_TARGET_SECS=120
 # time an idle slice keeps back for runs starting and stopping, and reporting
 IDLE_MARGIN_SECS=30
 IDLE_PER_TARGET_OVERHEAD_SECS=5
+# how long one input may run while minimizing before libFuzzer calls it a
+# hang; its default of 20 minutes would just use up the slice
+MINIMIZE_UNIT_TIMEOUT_SECS=60
+# a target with less of its share left than this after minimizing its corpus
+# does not fuzz this slice: it would only be replaying its corpus
+IDLE_MIN_FUZZ_SECS=30
+
+MINIMIZE="${FUZZ_MINIMIZE:-auto}"
+case "$MINIMIZE" in
+	auto|only|off) ;;
+	*) echo "FUZZ_MINIMIZE must be auto, only or off" >&2; exit 1 ;;
+esac
+# a corpus smaller than this is not worth minimizing on a first look
+MINIMIZE_MIN_FILES=1000
+# a lock left by a minimize that was killed is taken as stale after this
+MINIMIZE_STALE_MINS=1440
 
 # the fuzz workspace's dependencies are let in only by name, like the main
 # workspace's (docs/dependencies.md): check before building anything
@@ -235,6 +266,187 @@ replay_known() {
 	done
 }
 
+# the names of the inputs in corpus dir $1, sorted.  Corpus inputs are named
+# by the sha1 of their content, by libFuzzer and by the sai pool, which only
+# syncs names like that; anything else in there is left alone.
+corpus_list() {
+	ls "$1" | grep -E '^[0-9a-f]{40}$' | LC_ALL=C sort
+}
+
+# whether target $1's corpus should be minimized before it fuzzes
+needs_minimize() {
+	case "$MINIMIZE" in
+		only) return 0 ;;
+		off) return 1 ;;
+		*) ;;
+	esac
+
+	have=$(corpus_list "$CORPUS/corpus-$1" | wc -l)
+	last=0
+	if [ -r "$CORPUS/.minimized-$1" ]; then
+		read -r last < "$CORPUS/.minimized-$1" || last=0
+		case "$last" in
+			''|*[!0-9]*) last=0 ;;
+		esac
+	fi
+
+	if [ "$last" -eq 0 ]; then
+		[ "$have" -ge "$MINIMIZE_MIN_FILES" ]
+		return
+	fi
+
+	[ "$have" -gt $(( last * 2 )) ]
+}
+
+# Minimize target $1's corpus: libFuzzer's -merge=1 copies into an empty dir
+# just the inputs that add coverage, with value profiling as when fuzzing, so
+# the progress it counted is not thrown away.  Then the inputs we listed
+# before the merge that it did not keep are deleted.  Inputs that arrived
+# during the merge, from a fuzzer sharing the corpus on this machine or a
+# pool sync, are left alone: they were not judged.  With a pool, the replace
+# marker tells sai to drop the same inputs everywhere: everything it had
+# synced up to the cursor we read before listing, that is not in the corpus
+# now.
+#
+# If the merge does not finish, eg, it is stopped at the end of the target's
+# share of an idle slice ($MCAP), nothing is changed, but its control file is
+# kept with the corpora: it says what coverage each input it got through
+# had, so the next try only has to run the rest.  That only holds for the
+# same binary, so it is thrown away when the binary changes.  (Hidden names
+# in the pool dir are not synced.)
+minimize() {
+	cdir="$CORPUS/corpus-$1"
+	work="$BUILD/minimize-$1"
+	lock="$CORPUS/.minimizing-$1"
+	control="$CORPUS/.minimize-$1.control"
+	mstart=$(date +%s)
+
+	# another task sharing the corpus on this machine may be at it
+	find "$CORPUS" -maxdepth 1 -type d -name ".minimizing-$1" \
+		-mmin +"$MINIMIZE_STALE_MINS" -exec rmdir {} \; 2>/dev/null || true
+	if ! mkdir "$lock" 2>/dev/null; then
+		echo "$1: corpus is being minimized by another task"
+		return 0
+	fi
+
+	seq=""
+	if [ -n "${SAI_POOL_DIR:-}" ] && [ "$CORPUS" = "$SAI_POOL_DIR" ]; then
+		if [ -r "$CORPUS/.sai-pool-seq" ]; then
+			read -r seq < "$CORPUS/.sai-pool-seq" || seq=""
+		fi
+		case "$seq" in
+			''|*[!0-9]*)
+				echo "$1: no pool cursor, not minimizing"
+				rmdir "$lock"
+				return 0
+				;;
+		esac
+	fi
+
+	bsum=$(cksum < "$BIN/$1")
+	osum=""
+	if [ -r "$control.bin" ]; then
+		read -r osum < "$control.bin" || osum=""
+	fi
+	if [ "$bsum" != "$osum" ]; then
+		rm -f "$control"
+		echo "$bsum" > "$control.bin"
+	fi
+
+	rm -rf "$work"
+	mkdir -p "$work/new"
+	corpus_list "$cdir" > "$work/before"
+
+	# A merge stopped after it had run every input, while it was copying
+	# out the ones it keeps, leaves a control file that says it is done:
+	# carrying on from that copies nothing, and says so.  Then it has to
+	# start again from scratch.
+	tries=2
+	while [ "$tries" -gt 0 ]; do
+		tries=$(( tries - 1 ))
+		st=0
+		# shellcheck disable=SC2086
+		$MCAP "$BIN/$1" -merge=1 -use_value_profile=1 \
+			-timeout="$MINIMIZE_UNIT_TIMEOUT_SECS" \
+			-merge_control_file="$control" \
+			"$work/new" "$cdir" > "$work/log" 2>&1 || st=$?
+		if [ "$st" -ne 0 ] ||
+		   ! grep -aq 'MERGE-OUTER: nothing to do' "$work/log"; then
+			break
+		fi
+		rm -f "$control"
+	done
+
+	# only a merge that says it wrote out the inputs it keeps is believed:
+	# anything else would have us delete the corpus
+	if [ "$st" -eq 0 ] &&
+	   ! grep -aqE 'MERGE-OUTER: [0-9]+ new files with' "$work/log"; then
+		echo "$1: minimizing did not say what it kept, corpus unchanged"
+		rm -rf "$work" "$control" "$control.bin"
+		rmdir "$lock"
+		return 0
+	fi
+
+	if [ "$st" -ne 0 ]; then
+		echo "$1: minimizing stopped after $(( $(date +%s) - mstart ))s" \
+		     "(exit $st), corpus unchanged, it carries on next time"
+		rm -rf "$work"
+		rmdir "$lock"
+		return 0
+	fi
+	rm -f "$control" "$control.bin"
+
+	corpus_list "$work/new" > "$work/kept"
+
+	# the first input of a corpus always adds coverage, so nothing kept
+	# from something means the merge went wrong
+	if [ -s "$work/before" ] && [ ! -s "$work/kept" ]; then
+		echo "$1: minimizing kept nothing, corpus unchanged"
+		rm -rf "$work"
+		rmdir "$lock"
+		return 0
+	fi
+
+	# an input kept under a name it did not have in the corpus goes in
+	# first, so nothing that adds coverage is ever missing
+	LC_ALL=C comm -13 "$work/before" "$work/kept" |
+		while read -r f; do
+			[ -e "$cdir/$f" ] || cp "$work/new/$f" "$cdir/$f"
+		done
+	LC_ALL=C comm -23 "$work/before" "$work/kept" |
+		(cd "$cdir" && xargs rm -f)
+
+	if [ -n "$seq" ]; then
+		echo "$seq" > "$CORPUS/.tmp-replace-$1"
+		mv "$CORPUS/.tmp-replace-$1" "$CORPUS/.sai-replace-corpus-$1"
+	fi
+
+	kept=$(wc -l < "$work/kept")
+	echo "$kept" > "$CORPUS/.minimized-$1"
+	echo "$1: minimized $(wc -l < "$work/before") inputs to $kept" \
+	     "in $(( $(date +%s) - mstart ))s"
+	rm -rf "$work"
+	rmdir "$lock"
+}
+
+# A target whose input is a session, a program of what happens on a
+# connection or a run of frames, needs room to say a lot: several requests, a
+# flow control window's worth of frames, a header block in CONTINUATIONs.
+# libFuzzer starts each run with inputs no longer than the corpus' longest,
+# and lets them grow only after a long time finding nothing new, which a
+# slice of a few minutes never gets to.  So these may use up to
+# FUZZ_SESSION_MAX_LEN at once, as C's connection targets do.
+FUZZ_SESSION_MAX_LEN=16384
+
+len_opts() {
+	case "$1" in
+		ss-server|h2-server|proxy|files|ws-server|ws-client|ws-pmd)
+			echo "-max_len=$FUZZ_SESSION_MAX_LEN -len_control=0"
+			;;
+		*) ;;
+	esac
+}
+
 # the first corpus dir receives new discoveries; the seed dirs are only
 # read.  A target with a dictionary gets it, so the mutator can splice in
 # whole header names, frame headers and the harness' paths instead of
@@ -249,18 +461,48 @@ run_target() {
 
 	# shellcheck disable=SC2046,SC2086
 	"$BIN/$1" "$CORPUS/corpus-$1" $(seeds "$1") \
-		-max_total_time="$SECS" \
+		-max_total_time="$TSECS" \
 		-print_final_stats=1 \
 		-artifact_prefix="$ARTIFACTS/" \
 		-use_value_profile=1 \
 		$dict \
+		$(len_opts "$1") \
 		${FUZZ_OPTS:-}
 }
 
 for t in $TARGETS; do
-	echo
-	echo "=== $t: ${SECS}s ==="
 	mkdir -p "$CORPUS/corpus-$t"
+	# this target's share, which minimizing its corpus comes out of
+	TSECS=$SECS
+	# in an idle slice a merge is stopped at the end of the share, and
+	# carries on from its control file next time
+	MCAP=""
+	if [ -n "$IDLE_SECS" ] && command -v timeout >/dev/null 2>&1; then
+		MCAP="timeout -s INT -k 15 $TSECS"
+	fi
+
+	if [ "$MINIMIZE" = only ]; then
+		echo
+		echo "=== $t: minimizing ==="
+		minimize "$t"
+		continue
+	fi
+
+	if needs_minimize "$t"; then
+		echo
+		MSTART=$(date +%s)
+		minimize "$t"
+		if [ -n "$IDLE_SECS" ]; then
+			TSECS=$(( TSECS - ($(date +%s) - MSTART) ))
+			if [ "$TSECS" -lt "$IDLE_MIN_FUZZ_SECS" ]; then
+				echo "$t: no time left to fuzz this slice"
+				continue
+			fi
+		fi
+	fi
+
+	echo
+	echo "=== $t: ${TSECS}s ==="
 	log="$ARTIFACTS/log-$t.txt"
 
 	if [ -n "${SAI_POOL_KNOWN:-}" ] && [ -n "${SAI_POOL_FINDINGS:-}" ] &&
