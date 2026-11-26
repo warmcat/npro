@@ -193,6 +193,11 @@ impl core::error::Error for NewError {}
 /// What an idle connection waits for, and until when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wait {
+    /// A new connection's first request, none of it here yet: its head is
+    /// due as [`Wait::Head`]'s is, and counted again from the transport
+    /// coming up, if it has a handshake of its own to do first
+    /// ([`Server::transport_up`]).
+    First(Instant),
     /// A request's first byte, idle between requests:
     /// `PENDING_TIMEOUT_HTTP_KEEPALIVE_IDLE`, or for ever.
     Idle(Option<Instant>),
@@ -293,7 +298,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// A connection whose request heads are kept in `storage`'s table,
     /// and its answers composed in its `out`.  The connection starts at
     /// `now`, and its first request's head must be whole within
-    /// [`Timeouts::head`] of it.
+    /// [`Timeouts::head`] of it, or of [`Server::transport_up`].
     ///
     /// # Errors
     ///
@@ -307,7 +312,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             head: Head::new(storage.table, Side::Server, config.head)
                 .map_err(NewError::Capacity)?,
             config,
-            phase: Phase::Head(Wait::Head(now.saturating_add(config.timeouts.head))),
+            phase: Phase::Head(Wait::First(now.saturating_add(config.timeouts.head))),
             own: Own::new(storage.out),
             version: Version::Http10,
             answered: None,
@@ -464,9 +469,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     pub const fn next_deadline(&self) -> Option<Instant> {
         match self.phase {
             Phase::Head(Wait::Idle(until)) => until,
-            Phase::Head(Wait::Head(until)) | Phase::Refusing(until) | Phase::Switching(until) => {
-                Some(until)
-            }
+            Phase::Head(Wait::First(until) | Wait::Head(until))
+            | Phase::Refusing(until)
+            | Phase::Switching(until) => Some(until),
             Phase::Request(t) => t.t.next_deadline(),
             Phase::Closed(_) | Phase::Switched => None,
         }
@@ -482,7 +487,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         }
         let close = match self.phase {
             Phase::Head(Wait::Idle(_)) => Close::Shutdown,
-            Phase::Head(Wait::Head(_))
+            Phase::Head(Wait::First(_) | Wait::Head(_))
             | Phase::Request(_)
             | Phase::Refusing(_)
             | Phase::Switching(_) => Close::Abort,
@@ -492,6 +497,41 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         };
         self.own.clear();
         self.phase = Phase::Closed(close);
+    }
+
+    /// The connection's transport is up at `now`, having had a handshake
+    /// of its own to do since the connection was made, as tls has: the
+    /// first request's head is due within [`Timeouts::head`] of this, not
+    /// of the accept.  The adapter says so before giving any of the peer's
+    /// bytes; said later, it changes nothing.
+    ///
+    /// C attaches a tls connection's ah, whose hold `head` is, when its
+    /// handshake completes (lws 26335c1d1): held from the accept, a
+    /// handshake that took 9.8s of a busy server's time left its request
+    /// 0.2s to arrive in.  The handshake has a deadline of its own, the
+    /// adapter's.
+    ///
+    /// ```
+    /// use core::time::Duration;
+    /// use npro_core::time::Instant;
+    /// use npro_h1::Storage;
+    /// use npro_h1::server::{Config, Server};
+    ///
+    /// let t0 = Instant::from_micros(0);
+    /// let storage = Storage { table: [0u8; 1024], out: [0u8; 1024] };
+    /// let mut s = Server::new(storage, Config::default(), t0)?;
+    /// assert_eq!(s.next_deadline(), t0.checked_add(Duration::from_secs(10)));
+    /// // tls took nine seconds
+    /// let up = t0.saturating_add(Duration::from_secs(9));
+    /// s.transport_up(up);
+    /// assert_eq!(s.next_deadline(), up.checked_add(Duration::from_secs(10)));
+    /// # Ok::<(), npro_h1::server::NewError>(())
+    /// ```
+    pub fn transport_up(&mut self, now: Instant) {
+        if let Phase::Head(Wait::First(_)) = self.phase {
+            let until = now.saturating_add(self.config.timeouts.head);
+            self.phase = Phase::Head(Wait::First(until));
+        }
     }
 
     /// The application drops the connection: nothing more is written,
@@ -551,9 +591,16 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     fn rx_head<'a>(&mut self, now: Instant, w: Wait, input: &'a [u8]) -> Rx<'a> {
         // an idle connection's next request has begun: C attaches a table
         // to it, under PENDING_TIMEOUT_HOLDING_AH
-        if matches!(w, Wait::Idle(_)) && !input.is_empty() {
-            let until = now.saturating_add(self.config.timeouts.head);
-            self.phase = Phase::Head(Wait::Head(until));
+        if !input.is_empty() {
+            match w {
+                Wait::Idle(_) => {
+                    let until = now.saturating_add(self.config.timeouts.head);
+                    self.phase = Phase::Head(Wait::Head(until));
+                }
+                // the first request has begun: its deadline stands
+                Wait::First(until) => self.phase = Phase::Head(Wait::Head(until)),
+                Wait::Head(_) => {}
+            }
         }
         match self.head.rx(input) {
             Ok(Progress::More) => Rx {

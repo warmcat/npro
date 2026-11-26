@@ -742,15 +742,17 @@ where
         let until = match self.stage {
             Stage::Done(o) => return Want::Release(o),
             Stage::HalfCloseDue => return Want::HalfClose,
-            Stage::Live => self.conn.next_deadline(),
+            // the connection's own deadlines wait for its transport: the
+            // handshake has its own
+            Stage::Live => match self.handshake_due() {
+                Some(_) => None,
+                None => self.conn.next_deadline(),
+            },
             Stage::Flushing { until, .. } | Stage::HalfClosed { until } => Some(until),
         };
-        let until = match &self.wire {
-            Wire::Tls(Tls {
-                handshake: Handshake::Due(h),
-                ..
-            }) => Some(until.map_or(*h, |u| u.min(*h))),
-            Wire::Plain | Wire::Tls(_) => until,
+        let until = match self.handshake_due() {
+            Some(h) => Some(until.map_or(h, |u| u.min(h))),
+            None => until,
         };
         // a closing connection reads what comes and drops it, as C keeps
         // the kernel's rx drained; a live one reads while it has room and
@@ -828,8 +830,9 @@ where
                 break;
             }
         }
-        if t.layer.is_established() {
+        if matches!(t.handshake, Handshake::Due(_)) && t.layer.is_established() {
             t.handshake = Handshake::Done;
+            self.conn.transport_up(now);
         }
         self.drop_if_closing();
         if closed {
@@ -878,8 +881,9 @@ where
                 break;
             }
         }
-        if t.layer.is_established() {
+        if matches!(t.handshake, Handshake::Due(_)) && t.layer.is_established() {
             t.handshake = Handshake::Done;
+            self.conn.transport_up(now);
         }
     }
 
@@ -1075,21 +1079,40 @@ where
         }
     }
 
+    /// When a tls handshake still under way is due.
+    const fn handshake_due(&self) -> Option<Instant> {
+        match &self.wire {
+            Wire::Tls(Tls {
+                handshake: Handshake::Due(h),
+                ..
+            }) => Some(*h),
+            Wire::Plain
+            | Wire::Tls(Tls {
+                handshake: Handshake::Done,
+                ..
+            }) => None,
+        }
+    }
+
     /// It is `now`, which may be past what [`Driver::want`] said.
     pub fn timer(&mut self, now: Instant) {
         self.let_go();
-        if let Wire::Tls(Tls {
-            handshake: Handshake::Due(until),
-            ..
-        }) = self.wire
-        {
+        let handshaking = self.handshake_due();
+        if let Some(until) = handshaking {
             if now >= until && !matches!(self.stage, Stage::Done(_)) {
                 self.drop_all();
                 return;
             }
         }
         match self.stage {
-            Stage::Live => self.conn.deadline_passed(now),
+            // a connection whose transport is not up is held to the
+            // handshake's deadline, not yet to its own: C's ah, and its
+            // hold, come at the handshake's completion (lws 26335c1d1)
+            Stage::Live => {
+                if handshaking.is_none() {
+                    self.conn.deadline_passed(now);
+                }
+            }
             Stage::Flushing { until, .. } => {
                 if now >= until {
                     self.drop_all();
@@ -2156,6 +2179,51 @@ mod tls_tests {
         s.timer(at);
         assert!(matches!(
             s.want(at, &mut Text(Vec::new())),
+            Want::Release(Outcome::Dropped)
+        ));
+    }
+
+    #[test]
+    fn a_servers_wait_for_its_first_request_starts_once_tls_is_up() {
+        // C's defaults: 10s for a request's head, and the handshake's 15s
+        let head = npro_h1::server::Timeouts::DEFAULT.head;
+        assert!(head < HANDSHAKE_TIMEOUT);
+        let mut s = tls(server(), Toy::new(Side::Server));
+        let mut src = Text(Vec::new());
+        // under way, only the handshake's deadline counts
+        let Want::Io(first) = s.want(T0, &mut src) else {
+            panic!("not io");
+        };
+        assert_eq!(first.until, T0.checked_add(HANDSHAKE_TIMEOUT));
+        // past where the head's would have been, counted from the accept
+        let late = T0.checked_add(head).unwrap();
+        s.timer(late);
+        assert!(matches!(s.want(late, &mut src), Want::Io(_)));
+        // the peer's hello comes 12s in: the head is due 10s from there
+        let up = T0.checked_add(Duration::from_secs(12)).unwrap();
+        let mut hello = [0u8; 7];
+        let mut at = 0;
+        assert!(record(&mut hello, &mut at, HANDSHAKE, b"hello"));
+        assert_eq!(s.received(up, &hello), 7);
+        let Want::Io(established) = s.want(up, &mut src) else {
+            panic!("not io");
+        };
+        assert_eq!(established.until, up.checked_add(head));
+        let olleh = established.write.map_or(0, <[u8]>::len);
+        s.write_done(up, olleh);
+        assert_eq!(s.conn.next_deadline(), up.checked_add(head));
+        // and is not counted again once the request has begun
+        let later = up.checked_add(Duration::from_secs(1)).unwrap();
+        let mut get = [0u8; 16];
+        let mut len = 0;
+        assert!(record(&mut get, &mut len, DATA, b"GET / HTTP"));
+        assert_eq!(s.received(later, &get[..len]), len);
+        let _ = s.want(later, &mut src);
+        assert_eq!(s.conn.next_deadline(), up.checked_add(head));
+        let due = up.checked_add(head).unwrap();
+        s.timer(due);
+        assert!(matches!(
+            s.want(due, &mut src),
             Want::Release(Outcome::Dropped)
         ));
     }

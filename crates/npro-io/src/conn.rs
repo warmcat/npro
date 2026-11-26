@@ -584,6 +584,22 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
         }
     }
 
+    /// The transport is up at `now`, its own handshake done: what the
+    /// connection counts from its start is counted from here, which is an
+    /// h1 server's wait for its first request
+    /// ([`Server::transport_up`]).
+    pub(crate) fn transport_up(&mut self, now: Instant) {
+        match &mut self.inner {
+            Inner::H1Server(s) => s.transport_up(now),
+            // a client writes nothing, and so waits on nothing, until its
+            // transport is up; the others are what an h1 connection
+            // becomes, with the transport long up
+            Inner::H1Client(_) | Inner::WsServer(_) | Inner::WsClient(_) | Inner::Raw(_) => {}
+            #[cfg(feature = "h2")]
+            Inner::H2Server(_) => {}
+        }
+    }
+
     /// Tells the connection it is `now`, which may be past its
     /// [`Conn::next_deadline`].
     pub fn deadline_passed(&mut self, now: Instant) {
