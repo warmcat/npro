@@ -1,8 +1,10 @@
 # Tasks: a thread that lives with a stream
 
-**Draft, for iteration.**  It records what was decided with Andy on
-2026-11-26 and marks what is still open.  Nothing here is built yet.
-[io-model.md](io-model.md) is the layer it sits in.
+**Built (2026-11-26)** as `npro_io::threads::tasks`, as decided with
+Andy that day; what is still open is marked.
+[io-model.md](io-model.md) is the layer it sits in, and npro-cli's
+`counter` service (`npro-cli/src/counter.rs`) is the example of one in
+use.
 
 ## What it is for
 
@@ -115,8 +117,8 @@ impl<'j, H> Jobs<'j, H> {
     where
         I: Send + 'j,
         O: Send + 'j,
-        F: FnOnce(Task<I, O>) + Send + 'j,
-        W: Fn(&mut H, Instant) + Send + Sync + 'j;
+        F: for<'t> FnOnce(Task<'t, I, O>) + Send + 'j,
+        W: Fn(&mut H, Instant) + Send + 'j;
 }
 ```
 
@@ -130,7 +132,9 @@ bounds what a value may hold.
 ### The task's end
 
 ```rust
-pub struct Task<I, O> { /* its end of the two queues */ }
+/// 't: it borrows its thread's way back to the host, so it cannot be
+/// kept past the task's end or sent to another thread.  A Waker can.
+pub struct Task<'t, I, O> { /* its end of the two queues */ }
 
 /// The stream has gone, the Link was dropped, or the adapter is
 /// stopping: return as soon as may be.
@@ -151,7 +155,7 @@ pub enum TrySend<O> {
     Stopped,
 }
 
-impl<I, O> Task<I, O> {
+impl<I, O> Task<'_, I, O> {
     /// Sends `o` to the stream, waiting while there is no room: the
     /// peer is slow.  C's SYNC.
     pub fn send(&self, o: O) -> Result<(), Stopped>;
@@ -160,7 +164,8 @@ impl<I, O> Task<I, O> {
     /// one with no room for a tile sends a newer one later.
     pub fn try_send(&self, o: O) -> Result<(), TrySend<O>>;
 
-    /// Waits for the stream to send something, or for its Waker.
+    /// Waits for the stream to send something, or for its Waker; what
+    /// the stream sent comes first.
     pub fn recv(&self) -> Result<Recv<I>, Stopped>;
 
     /// As recv(), for no longer than `wait`.
@@ -191,7 +196,7 @@ impl Waker {
 The task for the case in hand:
 
 ```rust
-jobs.task(room, wake, move |task: Task<Viewport, Tile>| {
+jobs.task(room, wake, move |task: Task<'_, Viewport, Tile>| {
     db.on_change(task.waker());               // the database's thread wakes it
     let mut view = Viewport::default();
     loop {
@@ -240,6 +245,9 @@ impl<I, O> Link<I, O> {
     /// What the task sent, oldest first, if anything.
     pub fn take(&mut self) -> Option<O>;
 
+    /// Whether the task sent something not yet taken.
+    pub fn has_output(&self) -> bool;
+
     pub fn state(&self) -> State;
 }
 
@@ -267,13 +275,20 @@ is woken; the application gives what it kept and takes the peer's again
 (`Flow::Given`).  So a task that is slow holds its own peer back and
 nobody else.
 
-**Wakes are coalesced.**  A task sending a hundred tiles into a queue the
-stream has not looked at yet wakes it once, not a hundred times: a wake
-is owed or it is not.  The stream is woken when
+**Wakes are few.**  A task sending a hundred tiles into a queue the
+stream has not looked at yet wakes it once, not a hundred times: only
+the change the stream could be waiting for wakes it.  The wake is
+applied on the task's own thread, which takes the adapter's lock for
+it.  The stream is woken when
 
 - the task sent into an empty queue;
 - the task took from a full one;
 - the task ended.
+
+So the stream's side is a loop it runs on each wake and after each
+value it has written: give what it kept, if there is room now; take
+the next value, if none is being written.  `counter::pump` is that
+loop.
 
 **Stopping.**  Dropping the `Link` marks the task stopped and wakes it
 from whatever it waits in.  Every call on its `Task` then fails with
@@ -312,26 +327,51 @@ connection.  That suits hundreds of streams with tasks.  Tens of
 thousands want a readiness adapter and tasks that are not threads, and
 are not what this is.
 
-## What changes
+## What was built
 
-- `npro_io::threads`: `Tasks`, `Room`, `Task`, `Link`, `Waker`, and
-  `Jobs::task`; `serve()` takes a `Tasks` beside its `Workers`.
+- `npro_io::threads::tasks`: `Tasks`, `Room`, `Task`, `Link`, `Waker`,
+  and in `npro_io::threads`, `Jobs::task`; `serve()` takes a `Tasks`
+  beside its `Workers`.  A blocked task looks whether the adapter is
+  stopping every 100ms, as an idle worker does.
 - npro-cli's runner passes it through, and the policy's `npro` object
-  gains `tasks` and `task-queue` beside `workers`
-  ([ss-policy.md](ss-policy.md)).
-- Tests, in `crates/npro-io/tests`: over a real socket, a task's output
-  arriving in order; a slow reader holding the task in `send()` with no
-  more queued than its room; a full `to_task` holding the peer back, and
-  letting go; the stream closing with the task blocked in each of
-  `send()` and `recv()`; `Stop` with tasks running; the pool and the
-  queue full, refused; a queued task whose `Link` is dropped never
-  starting; a task that panics; a `Waker` used from another thread, and
-  after the task ended.  The queues themselves get property tests
-  against a model: any interleaving of the two ends keeps order, loses
-  nothing while both live, and never holds more than its room.
-- An example, the case in hand cut down: a ws server whose every stream
-  has a task sending it a counter, at a rate the peer sets by sending a
-  number.  It is C's `minimal-ws-server-threadpool`, made bidi.
+  has `tasks` and `task-queue` beside `workers`, both 0 unless given.
+- The example is a service of npro-cli's, `counter`
+  (`npro-cli/src/counter.rs`, npro-cli/README.md), since npro-cli is
+  where npro's examples live: a ws route whose every stream has a task
+  sending it a count each period, the peer setting the period by
+  sending a number.  It is C's `minimal-ws-server-threadpool`, made to
+  go both ways.  A policy with a counter and no `tasks` is refused.
+- Tests.  In `tasks.rs`, against a real pool of threads and a host
+  that counts its wakes: order; a stream that takes nothing holding its
+  task at its room, woken once; `try_send` giving back; a full
+  `to_task` and its wake; the `Link` dropped with the task in `recv()`
+  and in `send()`; the adapter stopping; the pool and the queue full,
+  and a queued task whose `Link` went never starting; a task that
+  panics; a `Waker` from another thread, twice, and after the end; and
+  the queues against a model over 40 seeded interleavings of the two
+  ends.  In `npro-cli/tests/counter.rs`, through a real server over
+  sockets: counts in order; the peer setting the period; a stream
+  closed, and one dropped, freeing its thread; no thread, closed 1013;
+  a peer that does not read holding its task back, 30000 counts in
+  order with nothing lost, its own periods held back meanwhile; what is
+  not a period, closed 1008; a request that is not ws, 426.
+
+## What building it found
+
+A task writes to its stream at moments nothing else did, and the
+counter's tests, run a hundred times over under load, found three
+things below it, each fixed apart from this with its own test:
+
+- npro-ss lost a ws message asked for (`request_tx_len`) while the
+  connection's own bytes, the 101 above all, were still to go: a
+  stream with something to say on connecting never said it;
+- npro-ss stopped asking a stream for a message's payload when the
+  message's frame header took exactly the last of the tx buffer's
+  room, which a slow peer brings about: the header went, and the
+  payload never;
+- npro-io's driver forgot a FIN that came while it was flushing or
+  about to half-close, and then waited its 15 seconds for it: a peer
+  that closed first, by a hair, held its slot that long.
 
 ## Decided
 
@@ -341,17 +381,21 @@ are not what this is.
   start, as in C.
 - 2026-11-26: both ways: the stream can send its task things.
 - 2026-11-26: a task cannot outlive its stream, to begin with.
+- 2026-11-26: no newest-wins `give` to begin with: a reliable way
+  through to the thread first.  A task that is behind takes what
+  waits (`try_recv`) before going on with what it was sending, so a
+  viewport countermanded mid-send is dropped by the task itself.
+- 2026-11-26: the example is a service of npro-cli's, not an examples
+  directory.
+- 2026-11-26: the policy's names are `npro.tasks` and
+  `npro.task-queue`.
 
 ## Open
 
-- **Where the example lives.**  The tree has no examples directory yet;
-  npro-cli is the only program.  A `crates/npro-io/examples/`, or the
-  start of a `minimal-examples` of npro's own?
-- **A newest-wins `give`.**  For a viewport, only the latest matters:
-  with `to_task` of 1 and the peer held back, the task sees every one in
-  order, late.  A `Link::replace(i)`, putting `i` in place of what
-  waits, would let the stream keep reading and the task skip to where
-  the user is now.  Small to add; is it wanted?
+- **A newest-wins `give`**, `Link::replace(i)`, putting `i` in place
+  of what waits.  Left out on purpose (Decided); the day a storm of
+  viewport changes shows the peer held back for nothing, it is small
+  to add.
 - **Outliving the stream** (C's `OUTLIVE`).  It needs a way to find the
   task again from a later stream, which is a feature of its own.
 - **Other adapters.**  A mio adapter could carry the same `Task` and

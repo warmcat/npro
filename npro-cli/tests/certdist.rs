@@ -26,6 +26,7 @@ mod certdist {
     use npro_core::time::Instant;
     use npro_h1::server::Config;
     use npro_io::driver::{Buffers, NetBuffers};
+    use npro_io::threads::tasks::Tasks;
     use npro_io::threads::{self, Jobs, Listening, Stop, Workers};
     use npro_io::tls::rustls::RustlsAny;
     use npro_ss::event::{End, Filled, Kind};
@@ -304,6 +305,7 @@ mod certdist {
                     4,
                     |ss: &mut Streams<'_, Front>, now, jobs| act(&mut app, ss, now, jobs),
                     Workers::default(),
+                    Tasks::default(),
                     &stop,
                 )
             });
@@ -353,6 +355,7 @@ mod certdist {
                     &make,
                     |ss: &mut ServerSs<'_>, now, jobs| serve_dist(ss, now, jobs, heard, pair),
                     Workers::default(),
+                    Tasks::default(),
                     stop,
                 )
             });

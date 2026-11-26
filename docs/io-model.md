@@ -239,6 +239,8 @@ impl Driver {
     fn poll_event(&mut self, now: Instant) -> Option<Delivery<'_, S, R>>;
     fn sent(&self) -> u64;  // plaintext the roles wrote, for the access log's count
 }
+// the threads adapter's tasks, threads that live with a stream:
+// Jobs::task(room, wake, task) -> Link (2026-11-26, docs/tasks.md)
 // the threads adapter's Jobs: spawn(job -> apply) off the turn, and
 // after(delay, apply), a timer (2026-10-15); the application's first
 // turn comes as serve() starts

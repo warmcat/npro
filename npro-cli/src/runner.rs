@@ -23,6 +23,7 @@ use npro_core::time::Instant;
 use npro_h2::settings::Id as SettingId;
 use npro_io::driver::{Buffers, NetBuffers};
 use npro_io::threads::Makes;
+use npro_io::threads::tasks::Tasks;
 use npro_io::threads::{self, Jobs, Listening, Stop, Workers};
 use npro_io::tls::rustls::RustlsAny;
 use npro_ss::id::ListenerId;
@@ -247,8 +248,9 @@ impl Bound<'_> {
     /// Carries the listeners' streams, in `slots` slots, until `stop` is
     /// stopped, `app` acting on them after anything changed, as npro-io's
     /// threads adapter gives it them, with the jobs it may give `workers`
-    /// threads to do off its turn.  An accepted stream starts with `U`'s
-    /// default.
+    /// threads to do off its turn, and the tasks it may start, threads
+    /// that live with a stream, of which `tasks` says how many.  An
+    /// accepted stream starts with `U`'s default.
     ///
     /// # Errors
     ///
@@ -258,6 +260,7 @@ impl Bound<'_> {
         slots: usize,
         mut app: A,
         workers: Workers,
+        tasks: Tasks,
         stop: &Stop,
     ) -> Result<(), RunError>
     where
@@ -312,6 +315,7 @@ impl Bound<'_> {
             &maker,
             |ss: &mut Streams<'_, U>, now, jobs| app(ss, now, jobs),
             workers,
+            tasks,
             stop,
         );
         Ok(())

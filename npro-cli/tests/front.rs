@@ -24,6 +24,7 @@ mod front {
     use npro_cli::runner::{Streams, bind};
     use npro_files::{Cache, Intermediaries, Mount, Revalidate};
     use npro_h1::server::Config;
+    use npro_io::threads::tasks::Tasks;
     use npro_io::threads::{Stop, Workers};
     use npro_proxy::Upstream;
     use npro_ss::id::ListenerId;
@@ -217,6 +218,7 @@ mod front {
                         act(&mut app, ss, now, jobs);
                     },
                     Workers::default(),
+                    Tasks::default(),
                     &stop,
                 )
             });
@@ -374,6 +376,7 @@ mod front {
                         act(&mut app, ss, now, jobs);
                     },
                     Workers::default(),
+                    Tasks::default(),
                     &stop,
                 )
             });
@@ -436,6 +439,7 @@ mod front {
                         act(&mut app, ss, now, jobs);
                     },
                     Workers::default(),
+                    Tasks::default(),
                     &stop,
                 )
             });
@@ -498,6 +502,7 @@ mod front {
                         act(&mut app, ss, now, jobs);
                     },
                     Workers::default(),
+                    Tasks::default(),
                     &stop,
                 )
             });
@@ -648,6 +653,7 @@ mod front {
                         act(&mut app, ss, now, jobs);
                     },
                     Workers::default(),
+                    Tasks::default(),
                     &stop,
                 )
             });

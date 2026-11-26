@@ -22,6 +22,7 @@ mod threads {
     use npro_h1::client::{Connection, Request, RequestBody, Scheme};
     use npro_h1::server::Config;
     use npro_io::driver::{Buffers, NetBuffers};
+    use npro_io::threads::tasks::Tasks;
     use npro_io::threads::{Jobs, Listening, Stop, Workers, bind, serve};
     use npro_ss::event::{End, Filled, Kind, Response};
     use npro_ss::id::{ListenerId, StreamId};
@@ -276,6 +277,7 @@ mod threads {
                     &|_| None,
                     |ss: &mut S<'_>, now, jobs| app(ss, now, jobs, &self_addr),
                     Workers::default(),
+                    Tasks::default(),
                     &stop,
                 )
             });

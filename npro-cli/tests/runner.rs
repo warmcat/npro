@@ -23,6 +23,7 @@ mod runner {
     use npro_cli::tls::{CHECK_EVERY, CertError, Certs, Offer, Presence};
     use npro_core::time::Instant;
     use npro_h1::server::Config;
+    use npro_io::threads::tasks::Tasks;
     use npro_io::threads::{Jobs, Stop, Workers};
     use npro_ss::event::{Filled, Kind, Response};
     use npro_ss::id::ListenerId;
@@ -228,7 +229,8 @@ mod runner {
         let tls = bound.local_addr(ListenerId::new(1)).unwrap();
         let stop = Stop::new();
         thread::scope(|scope| {
-            let server = scope.spawn(|| bound.serve(4, app, Workers::default(), &stop));
+            let server =
+                scope.spawn(|| bound.serve(4, app, Workers::default(), Tasks::default(), &stop));
 
             // h2 from the first byte
             let mut c = TcpStream::connect(plain).unwrap();
@@ -276,7 +278,8 @@ mod runner {
         let tls = bound.local_addr(ListenerId::new(1)).unwrap();
         let stop = Stop::new();
         thread::scope(|scope| {
-            let server = scope.spawn(|| bound.serve(4, app, Workers::default(), &stop));
+            let server =
+                scope.spawn(|| bound.serve(4, app, Workers::default(), Tasks::default(), &stop));
 
             let mut c = TcpStream::connect(plain).unwrap();
             c.write_all(GET).unwrap();

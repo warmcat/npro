@@ -10,6 +10,8 @@
 //!   rustls over aws-lc for tls listeners;
 //! - [`front`]: the server's application, answering each request from the
 //!   service its route names: files, the proxy, a redirect, or a script;
+//! - [`counter`]: a ws service whose every stream has a task, a thread
+//!   that lives with it: the example of one, and what tests them;
 //! - [`certdist`]: the certificate distribution client, its links kept
 //!   up from the front, and what the server sends installed;
 //! - [`policy`]: the policy from JSON, its layers merged, made into the
@@ -25,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 pub mod certdist;
+pub mod counter;
 pub mod front;
 pub mod policy;
 pub mod privileges;

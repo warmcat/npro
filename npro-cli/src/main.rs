@@ -113,6 +113,7 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
         awaited,
         slots,
         workers,
+        tasks,
     } = policy::policy(&merged).map_err(|e| format!("policy: {e}"))?;
     if listeners.is_empty() {
         return Err("policy: no listeners: nothing to serve".into());
@@ -164,6 +165,7 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
             slots,
             move |ss: &mut Streams<'_, Front>, now, jobs| act(&mut app, ss, now, jobs),
             Workers(workers),
+            tasks,
             &stop,
         )
         .map_err(|e| e.to_string())

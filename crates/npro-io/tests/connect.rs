@@ -24,6 +24,7 @@ mod connect {
     use npro_io::conn::{Conn, Event};
     use npro_io::driver::{Buffers, Driver, Want};
     use npro_io::host::{Connect, Gone, Host};
+    use npro_io::threads::tasks::Tasks;
     use npro_io::threads::{Stop, Workers, serve};
     use npro_io::tls::NoTls;
 
@@ -201,6 +202,7 @@ mod connect {
                         }
                     },
                     Workers(1),
+                    Tasks::default(),
                     &stop,
                 )
             });
@@ -270,6 +272,7 @@ mod connect {
                         }
                     },
                     Workers(1),
+                    Tasks::default(),
                     stop,
                 )
             });

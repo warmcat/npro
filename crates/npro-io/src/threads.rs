@@ -27,6 +27,13 @@
 //!   under the lock, followed by the application's turn, as C's
 //!   `LWS_WITH_ASYNC_QUEUE` takes the file server's reads off the service
 //!   thread;
+//! - **tasks** are threads that live with a stream ([`tasks`]): what
+//!   C's `lib/misc/threadpool` is for.  The application starts one with
+//!   [`Jobs::task`] and keeps its end of it in the stream's state; the
+//!   task sends the stream things and is sent things by it, through two
+//!   bounded queues, and is told to stop when the stream's end of it is
+//!   dropped.  They have threads of their own, as many as
+//!   [`serve`] is told, so a task that lives for hours holds up no job;
 //! - **connects** the host asks for ([`Host::next_connect`]) are made by
 //!   a thread each, since std's connect blocks, resolving a name with the
 //!   platform's resolver on the way; a connection made gets its reader
@@ -67,6 +74,10 @@ use npro_core::time::Instant;
 use crate::driver::Want;
 use crate::host::Host;
 
+pub mod tasks;
+
+use tasks::{Back, Link, Pool, Refused, Room, Task, Tasks};
+
 /// How much the reader reads, and the writer writes, at a time.
 const CHUNK: usize = 4096;
 
@@ -89,6 +100,8 @@ type Job<'j, H> = Box<dyn FnOnce() -> Done<'j, H> + Send + 'j>;
 pub struct Jobs<'j, H> {
     tx: Sender<Job<'j, H>>,
     timers: Sender<(Duration, Done<'j, H>)>,
+    tasks: Pool<'j, H>,
+    stop: &'j Stop,
 }
 
 impl<'j, H> Jobs<'j, H> {
@@ -141,6 +154,58 @@ impl<'j, H> Jobs<'j, H> {
         if let Err(not_sent) = self.timers.send((delay, boxed)) {
             drop(not_sent);
         }
+    }
+
+    /// Starts `task` on a thread of its own, or queues it to start when
+    /// one is free, and gives the stream's end of it: see [`tasks`].
+    /// The task and its stream have `room` between them.  `wake` is
+    /// applied to the host, under the lock, with the application's turn
+    /// after, when the [`Link`] has something new to say: the task sent
+    /// where there was nothing, took what the stream gave where there
+    /// was no room, or ended.  It asks for the stream's chance to
+    /// write, say.
+    ///
+    /// Keep the `Link` in the stream's own state: the task is told to
+    /// stop when it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused::Full`]: every thread [`serve`] was given for tasks is
+    /// busy, and as many tasks wait as may.  [`Refused::Stopping`]: the
+    /// adapter is stopping.
+    ///
+    /// ```no_run
+    /// # use core::num::NonZeroUsize;
+    /// # use npro_io::threads::Jobs;
+    /// # use npro_io::threads::tasks::{Link, Recv, Refused, Room};
+    /// # fn example<H>(jobs: &Jobs<'_, H>) -> Result<(), Refused> {
+    /// let one = NonZeroUsize::MIN;
+    /// let link: Link<u32, String> = jobs.task(
+    ///     Room::new(one, one),
+    ///     |_host: &mut H, _now| { /* ask for the stream's tx */ },
+    ///     |task| {
+    ///         while let Ok(Recv::Input(n)) = task.recv() {
+    ///             if task.send(format!("{n} squared is {}", u64::from(n).pow(2))).is_err() {
+    ///                 return;
+    ///             }
+    ///         }
+    ///     },
+    /// )?;
+    /// # drop(link);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn task<I, O, F, W>(&self, room: Room, wake: W, task: F) -> Result<Link<I, O>, Refused>
+    where
+        I: Send + 'j,
+        O: Send + 'j,
+        F: for<'t> FnOnce(Task<'t, I, O>) + Send + 'j,
+        W: Fn(&mut H, Instant) + Send + 'j,
+    {
+        if self.stop.is_stopping() {
+            return Err(Refused::Stopping);
+        }
+        self.tasks.start(room, wake, task)
     }
 }
 
@@ -433,6 +498,21 @@ impl<'a, H: Host, A: FnMut(&mut H, Instant, &Jobs<'a, H>)> Shared<'a, H, A> {
     }
 }
 
+/// A task's way back to the host: its wake applied under the lock, as a
+/// job's result is.
+impl<'a, H: Host, A: FnMut(&mut H, Instant, &Jobs<'a, H>)> Back<H> for Shared<'a, H, A> {
+    fn apply(&self, wake: &dyn Fn(&mut H, Instant)) {
+        let mut s = lock(&self.state);
+        let now = self.clock.now();
+        wake(&mut s.host, now);
+        self.acted(&mut s, now);
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.is_stopping()
+    }
+}
+
 /// What makes a connection's tls, for [`serve`]: a listener's, given
 /// the listener, and an outbound connection's, given the server name.
 /// A closure from a listener makes only the first, and refuses every
@@ -480,13 +560,15 @@ impl Default for Workers {
 /// is given the host, at that time, to act on: to loop on the host's
 /// events, and answer them.  It runs under the lock, so it must not
 /// block: what would, it gives to the [`Jobs`] it is given, done by
-/// `workers` threads (at least one).
+/// `workers` threads (at least one); and what is to live with a stream
+/// it starts as a task, of which `tasks` says how many there may be.
 pub fn serve<'a, H, A, M>(
     host: H,
     listeners: Vec<(H::Listener, Listening)>,
     tls: &M,
     app: A,
     workers: Workers,
+    tasks: Tasks,
     stop: &'a Stop,
 ) -> H
 where
@@ -503,7 +585,12 @@ where
         changed: Condvar::new(),
         clock: Clock::new(),
         stop,
-        jobs: Jobs { tx, timers },
+        jobs: Jobs {
+            tx,
+            timers,
+            tasks: Pool::new(tasks),
+            stop,
+        },
     };
     let mut accepting = Vec::new();
     for (id, l) in listeners {
@@ -528,6 +615,10 @@ where
         for _ in 0..workers.0.max(1) {
             let (shared, rx) = (&shared, &rx);
             scope.spawn(move || work(shared, rx));
+        }
+        for _ in 0..shared.jobs.tasks.threads() {
+            let shared = &shared;
+            scope.spawn(move || shared.jobs.tasks.work(shared));
         }
         let shared = &shared;
         scope.spawn(move || connector(scope, shared, tls));

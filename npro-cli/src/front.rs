@@ -19,6 +19,9 @@
 //! request's body and its stdout read, a chunk at a time by the
 //! adapter's jobs as a file is, the head parsed and the payload passed
 //! to the client ([`Running`]).
+//!
+//! A counter service ([`Service::Counter`]) is the front's example of a
+//! task, a thread that lives with a ws stream: [`crate::counter`].
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -33,6 +36,7 @@ use npro_cgi::{DEFAULT_DIR, Head, Progress, Script, Vars};
 use npro_core::time::Instant;
 use npro_files::{Fs, Mount, Opened, Scheme, Served, Serving, serve};
 use npro_io::threads::Jobs;
+use npro_io::tls::rustls::RustlsAny;
 use npro_proxy::{Act, Asked, CAPACITY, Side, Storage, Upstream};
 use npro_ss::access::{MAX_LINE, Record};
 use npro_ss::event::{End, Ended, Filled, Flow, Kind, Response, Txn};
@@ -40,6 +44,8 @@ use npro_ss::id::StreamId;
 use npro_ss::policy::{Listener, Tls};
 
 use crate::certdist::{self, Dist};
+use crate::counter::{self, Counter, Counting};
+use crate::random::ProviderRandom;
 use crate::runner::Streams;
 
 /// The front as a whole: what [`act`] is given on every turn.
@@ -64,6 +70,8 @@ pub enum Service<'p> {
     Redirect(Redirect<'p>),
     /// npro-cgi, each request answered by this script.
     Cgi(Script<'p>),
+    /// The counter, for a route that takes ws: each stream has a task.
+    Counter(Counter),
 }
 
 /// A redirect: every request on the route is answered 301 to `to`, with
@@ -322,6 +330,11 @@ impl Front {
         }
     }
 
+    /// What it is sending, to change.
+    pub(crate) const fn state_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+
     /// A stream that is the certificate distribution client's link `i`.
     pub(crate) const fn dist(i: usize) -> Self {
         Self {
@@ -350,13 +363,21 @@ pub enum State {
     Cgi(Box<Running>),
     /// The certificate distribution client's link, by index.
     Dist(usize),
+    /// A ws stream of the counter's, with its task: boxed, as the
+    /// others that hold buffers are.
+    Task(Box<Counting>),
 }
 
 /// The proxy's side of a front stream, if it is one.
 fn proxy_side(u: &mut Front) -> Option<&mut Side<Vec<u8>>> {
     match &mut u.state {
         State::Proxy(s) => Some(s),
-        State::Idle | State::Answered | State::File(_) | State::Cgi(_) | State::Dist(_) => None,
+        State::Idle
+        | State::Answered
+        | State::File(_)
+        | State::Cgi(_)
+        | State::Dist(_)
+        | State::Task(_) => None,
     }
 }
 
@@ -666,6 +687,12 @@ enum Then {
     Start(Upstream<'static>, Box<Asked>),
     /// The client is answered with this status page.
     Status(u16),
+    /// A ws stream on a counter's route: start its task.
+    Count(Counter),
+    /// A counting stream's message has gone: on to its next.
+    Pump,
+    /// Close the stream's ws with this code.
+    Close(u16),
     /// The proxy's calls.
     Acts(npro_proxy::Acts),
 }
@@ -829,6 +856,8 @@ fn answer(services: &Services<'static>, txn: &mut Txn<'_, Vec<u8>>, user: &mut S
             }
             None => Then::Status(500),
         },
+        // it serves ws, and this did not ask for it
+        Some(Service::Counter(_)) => Then::Status(426),
         None => match txn.status(404) {
             Ok(()) => {
                 *user = State::Answered;
@@ -836,6 +865,51 @@ fn answer(services: &Services<'static>, txn: &mut Txn<'_, Vec<u8>>, user: &mut S
             }
             Err(_) => Then::Nothing,
         },
+    }
+}
+
+/// A counting stream's event: its peer's messages are periods for its
+/// task, its chances to write are its task's counts, and its end lets
+/// its state go, which stops its task.
+fn counting(
+    user: &mut State,
+    kind: Kind<'_, Vec<u8>, ProviderRandom, RustlsAny>,
+    log: &mut Option<(usize, Record)>,
+    logs: &mut Logs,
+) -> Then {
+    let State::Task(c) = user else {
+        return Then::Nothing;
+    };
+    match kind {
+        Kind::Rx { data, end } => match c.rx(data, end) {
+            counter::Rx::Nothing => Then::Nothing,
+            counter::Rx::Hold => Then::Flow(Flow::Held),
+            counter::Rx::Refuse => Then::Close(1008),
+        },
+        Kind::Tx(tx) => {
+            tx.fill(|buf| c.fill(buf));
+            Then::Pump
+        }
+        Kind::ServerTxnEnd(ended) => {
+            if let Some((at, record)) = log.take() {
+                logs.write(at, &record, ended);
+            }
+            *user = State::Answered;
+            Then::Nothing
+        }
+        Kind::Disconnected => {
+            *user = State::Answered;
+            Then::Nothing
+        }
+        Kind::ServerTxn(_)
+        | Kind::ServerUpgrade { .. }
+        | Kind::UpgradeRefused(_)
+        | Kind::ClientUpgraded { .. }
+        | Kind::NotUpgraded { .. }
+        | Kind::Pong
+        | Kind::PeerClose { .. }
+        | Kind::Response(_)
+        | Kind::ConnectFailed => Then::Nothing,
     }
 }
 
@@ -887,6 +961,15 @@ pub fn act<'s>(
                 Then::Reap
             }
             (State::Cgi(_), Kind::Disconnected) => Then::Reap,
+            // a ws stream on a counter's route gets its task
+            (State::Idle, Kind::ServerUpgrade { route, .. }) => match services.find(route.to) {
+                Some(Service::Counter(c)) => Then::Count(*c),
+                Some(
+                    Service::Files(_) | Service::Proxy(_) | Service::Redirect(_) | Service::Cgi(_),
+                )
+                | None => Then::Nothing,
+            },
+            (user @ State::Task(_), kind) => counting(user, kind, log, logs),
             (State::Proxy(side), kind) => Then::Acts(npro_proxy::on_event(stream, side, kind)),
             (user, Kind::ServerTxn(mut txn)) => {
                 *log = logs.record(&txn);
@@ -899,17 +982,25 @@ pub fn act<'s>(
                     }
                     State::File(s) => s.fill(buf),
                     State::Cgi(r) => r.fill(buf),
+                    // not so: a counting stream's events are counting()'s
+                    State::Task(c) => c.fill(buf),
                 });
                 match user {
-                    State::File(serving) => read_off_the_turn(serving, stream, jobs),
+                    State::File(serving) => {
+                        read_off_the_turn(serving, stream, jobs);
+                        Then::Nothing
+                    }
                     State::Cgi(r) => {
                         if r.wants_read() {
                             read_cgi_off_the_turn(r, stream, jobs);
                         }
+                        Then::Nothing
                     }
-                    State::Idle | State::Answered | State::Proxy(_) | State::Dist(_) => {}
+                    State::Task(_) => Then::Pump,
+                    State::Idle | State::Answered | State::Proxy(_) | State::Dist(_) => {
+                        Then::Nothing
+                    }
                 }
-                Then::Nothing
             }
             // the request's body goes to the script
             (State::Cgi(r), Kind::Rx { data, end }) => {
@@ -977,6 +1068,17 @@ fn carry_out<'s>(
                 let _ = ss.destroy(now, stream);
             }
             Then::Status(code) => status(ss, now, stream, code),
+            Then::Count(c) => match Counting::start(c, stream, jobs) {
+                Ok(counting) => {
+                    if let Ok(u) = ss.user(stream) {
+                        u.state = State::Task(Box::new(counting));
+                    }
+                }
+                // C's 1013: try again later
+                Err(why) => counter::close(ss, now, stream, 1013, why.to_string().as_bytes()),
+            },
+            Then::Pump => counter::pump(ss, now, stream),
+            Then::Close(code) => counter::close(ss, now, stream, code, b""),
             Then::Start(up, asked) => {
                 let storage = || Storage {
                     staging: vec![0; CAPACITY],

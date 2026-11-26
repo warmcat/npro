@@ -16,7 +16,8 @@ npro --help | --version
 `serve` serves everything the policy says until it is killed.  The
 policy is read in layers, each over the last:
 
-1. what is built in: `{"npro": {"slots": 64, "workers": 2}}`;
+1. what is built in:
+   `{"npro": {"slots": 64, "workers": 2, "tasks": 0, "task-queue": 0}}`;
 2. `/etc/npro/defaults.json`, if there;
 3. `~/.config/npro/defaults.json`, if there;
 4. `--policy FILE`, or `/etc/npro/policy.json` if none is named (which
@@ -59,7 +60,9 @@ authority come after; nothing here stops them):
         { "path": "/",     "to": "www" },
         { "path": "/git",  "to": "git", "headers": { "x-git": "1" } },
         { "path": "/chat", "to": "www", "exact": true,
-          "ws": { "protocols": ["chat"], "default": "chat", "binary": false, "deflate": true } }
+          "ws": { "protocols": ["chat"], "default": "chat", "binary": false, "deflate": true } },
+        { "path": "/count", "to": "count", "exact": true,
+          "ws": { "protocols": ["count"], "default": "count" } }
       ]
     },
     "example.com-http": { "routes": [ { "path": "/", "to": "to-https" } ] }
@@ -73,9 +76,10 @@ authority come after; nothing here stops them):
     "repo":     { "type": "cgi", "exec": "/usr/libexec/git-core/git-http-backend",
                   "env": { "GIT_PROJECT_ROOT": "/srv/git", "GIT_HTTP_EXPORT_ALL": "" },
                   "dir": "/tmp", "timeout": 30 },
-    "to-https": { "type": "redirect", "to": "https://example.com", "append-path": true }
+    "to-https": { "type": "redirect", "to": "https://example.com", "append-path": true },
+    "count":    { "type": "counter", "period": 1000 }
   },
-  "npro": { "slots": 64, "workers": 2 },
+  "npro": { "slots": 64, "workers": 2, "tasks": 16, "task-queue": 0 },
   "cert-dist": {
     "server": "wss://distribution.example.com",
     "ca": "/etc/npro/dist-server-ca.pem",
@@ -131,8 +135,24 @@ authority come after; nothing here stops them):
     body, while which the body's own timeout stands in.  Its stderr is this process' stderr.  Each read
     of its output occupies a worker thread while it waits, so `workers`
     should allow for the scripts expected at once.
+  - `counter`: for a route that takes ws, the example of a task, a
+    thread that lives with a stream (docs/tasks.md, C's
+    `minimal-ws-server-threadpool`): each stream is sent a count, a
+    text message every `period` milliseconds (1000 if not given), and
+    sets the period itself by sending the milliseconds in decimal; 0
+    counts as fast as the peer reads.  Anything else it sends closes
+    it, 1008.  Each stream occupies one of `npro.tasks` threads for as
+    long as it lives; one there is no thread for is closed, 1013.  A
+    request on its route that does not ask for ws is answered 426.
+    `src/counter.rs` is what to read before writing a service with a
+    task of its own.
 - **npro**: `slots`, how many streams at once; `workers`, how many
-  threads for what is done off the loop (file reads).
+  threads for what is done off the loop (file reads); `tasks`, how many
+  threads for tasks, each a stream's own for as long as the stream
+  lives, and `task-queue`, how many more tasks may wait for one (0:
+  none wait, which suits tasks that live as long as their streams).
+  Both are 0 unless given, and a policy with a `counter` and no `tasks`
+  is refused.
 - **cert-dist**: the certificate distribution client, lws'
   `lws-cert-dist-client` as `npro serve` runs it in its own process:
   for each of `certs`, by name, a ws link kept open to `server`

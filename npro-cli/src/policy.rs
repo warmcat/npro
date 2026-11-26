@@ -42,9 +42,10 @@
 //!                   "cache": { "max-age": 172800, "revalidate": false, "public": false },
 //!                   "mimes": { ".tar.gz": "application/x-gtar" } },
 //!     "git":      { "type": "proxy", "address": "unix:/var/run/gitohashi", "path": "/git" },
-//!     "to-https": { "type": "redirect", "to": "https://example.com", "append-path": true }
+//!     "to-https": { "type": "redirect", "to": "https://example.com", "append-path": true },
+//!     "chat":     { "type": "counter", "period": 1000 }
 //!   },
-//!   "npro": { "slots": 64, "workers": 2 }
+//!   "npro": { "slots": 64, "workers": 2, "tasks": 16, "task-queue": 0 }
 //! }
 //! ```
 //!
@@ -63,15 +64,17 @@ use npro_files::{Cache, Intermediaries, Mount, Revalidate};
 use npro_h1::server::Config as H1Config;
 use npro_h2::server::Config as H2Config;
 use npro_h2::settings::{Id as SettingId, Settings};
+use npro_io::threads::tasks::Tasks;
 use npro_json::{Config, Event, Parser, Storage};
 use npro_proxy::Upstream;
 use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
 
 use crate::certdist::{DEFAULT_PKI, Server};
+use crate::counter::Counter;
 use crate::front::{Append, Redirect, Service, Services};
 
 /// The lowest layer: what npro does with no policy at all.
-pub const BUILT_IN: &str = r#"{"npro": {"slots": 64, "workers": 2}}"#;
+pub const BUILT_IN: &str = r#"{"npro": {"slots": 64, "workers": 2, "tasks": 0, "task-queue": 0}}"#;
 
 /// The system's defaults.
 pub const SYSTEM_DEFAULTS: &str = "/etc/npro/defaults.json";
@@ -377,6 +380,9 @@ pub struct Policy {
     pub slots: usize,
     /// How many worker threads for the application's jobs.
     pub workers: usize,
+    /// How many tasks, threads that live with a stream, may run at
+    /// once, and how many more may wait to.
+    pub tasks: Tasks,
 }
 
 /// The certificate distribution client, as the policy's `cert-dist`
@@ -625,13 +631,28 @@ pub fn policy(v: &Value) -> Result<Policy, PolicyError> {
         })
         .unwrap_or_default();
     let npro = top.object("npro")?;
-    let (slots, workers) = match npro {
+    let (slots, workers, tasks) = match npro {
         Some(n) => {
-            n.only(&["slots", "workers"])?;
-            (n.count("slots")?, n.count("workers")?)
+            n.only(&["slots", "workers", "tasks", "task-queue"])?;
+            let tasks = Tasks {
+                threads: n.count("tasks")?.unwrap_or(0),
+                queue: n.count("task-queue")?.unwrap_or(0),
+            };
+            (n.count("slots")?, n.count("workers")?, tasks)
         }
-        None => (None, None),
+        None => (None, None, Tasks::default()),
     };
+    // a service whose every stream needs a thread, and none to give it
+    if tasks.threads == 0
+        && services
+            .iter()
+            .any(|(_, s)| matches!(s, Service::Counter(_)))
+    {
+        return Err(PolicyError::Type {
+            at: "npro.tasks".into(),
+            expected: "at least 1: a counter service gives each of its streams a task",
+        });
+    }
     Ok(Policy {
         listeners: Vec::leak(listeners),
         services: Services {
@@ -642,7 +663,53 @@ pub fn policy(v: &Value) -> Result<Policy, PolicyError> {
         awaited: Vec::leak(awaited),
         slots: slots.unwrap_or(64),
         workers: workers.unwrap_or(2),
+        tasks,
     })
+}
+
+/// A files service: the directory it serves, and how.
+fn files(m: &Members<'_>) -> Result<Service<'static>, PolicyError> {
+    m.only(&["type", "root", "default", "cache", "mimes"])?;
+    let cache = match m.object("cache")? {
+        None => Cache::NoStore,
+        Some(c) => {
+            c.only(&["no-cache", "max-age", "revalidate", "public"])?;
+            if c.bool("no-cache")? == Some(true) {
+                Cache::NoCache
+            } else {
+                match c.number("max-age")? {
+                    None => Cache::NoStore,
+                    Some(age) => Cache::For {
+                        max_age: u32::try_from(age).map_err(|_| PolicyError::Type {
+                            at: c.path("max-age"),
+                            expected: "seconds, up to 4294967295",
+                        })?,
+                        revalidate: if c.bool("revalidate")? == Some(true) {
+                            Revalidate::Must
+                        } else {
+                            Revalidate::NotNeeded
+                        },
+                        intermediaries: if c.bool("public")? == Some(true) {
+                            Intermediaries::Public
+                        } else {
+                            Intermediaries::Private
+                        },
+                    },
+                }
+            }
+        }
+    };
+    let mimes: Vec<(&'static str, &'static str)> = m
+        .pairs("mimes")?
+        .iter()
+        .map(|(s, t)| (keep(s), keep(t)))
+        .collect();
+    Ok(Service::Files(Mount {
+        root: keep(m.required("root")?),
+        default: keep(m.string("default")?.unwrap_or("index.html")),
+        cache,
+        mimes: Vec::leak(mimes),
+    }))
 }
 
 fn services(top: &Members<'_>) -> Result<Vec<(&'static str, Service<'static>)>, PolicyError> {
@@ -654,49 +721,7 @@ fn services(top: &Members<'_>) -> Result<Vec<(&'static str, Service<'static>)>, 
         let m = Members::of(all.path(name), v)?;
         let kind = m.required("type")?;
         let service = match kind {
-            "files" => {
-                m.only(&["type", "root", "default", "cache", "mimes"])?;
-                let cache = match m.object("cache")? {
-                    None => Cache::NoStore,
-                    Some(c) => {
-                        c.only(&["no-cache", "max-age", "revalidate", "public"])?;
-                        if c.bool("no-cache")? == Some(true) {
-                            Cache::NoCache
-                        } else {
-                            match c.number("max-age")? {
-                                None => Cache::NoStore,
-                                Some(age) => Cache::For {
-                                    max_age: u32::try_from(age).map_err(|_| PolicyError::Type {
-                                        at: c.path("max-age"),
-                                        expected: "seconds, up to 4294967295",
-                                    })?,
-                                    revalidate: if c.bool("revalidate")? == Some(true) {
-                                        Revalidate::Must
-                                    } else {
-                                        Revalidate::NotNeeded
-                                    },
-                                    intermediaries: if c.bool("public")? == Some(true) {
-                                        Intermediaries::Public
-                                    } else {
-                                        Intermediaries::Private
-                                    },
-                                },
-                            }
-                        }
-                    }
-                };
-                let mimes: Vec<(&'static str, &'static str)> = m
-                    .pairs("mimes")?
-                    .iter()
-                    .map(|(s, t)| (keep(s), keep(t)))
-                    .collect();
-                Service::Files(Mount {
-                    root: keep(m.required("root")?),
-                    default: keep(m.string("default")?.unwrap_or("index.html")),
-                    cache,
-                    mimes: Vec::leak(mimes),
-                })
-            }
+            "files" => files(&m)?,
             "proxy" => {
                 m.only(&["type", "address", "path", "host"])?;
                 Service::Proxy(Upstream {
@@ -730,6 +755,14 @@ fn services(top: &Members<'_>) -> Result<Vec<(&'static str, Service<'static>)>, 
                     timeout: script_timeout(m.number("timeout")?),
                 })
             }
+            "counter" => {
+                m.only(&["type", "period"])?;
+                Service::Counter(Counter {
+                    period: m
+                        .number("period")?
+                        .map_or(Counter::DEFAULT_PERIOD, Duration::from_millis),
+                })
+            }
             other => {
                 return Err(PolicyError::NoSuch {
                     at: m.path("type"),
@@ -739,6 +772,7 @@ fn services(top: &Members<'_>) -> Result<Vec<(&'static str, Service<'static>)>, 
                         "proxy".into(),
                         "redirect".into(),
                         "cgi".into(),
+                        "counter".into(),
                     ],
                 });
             }
@@ -1158,7 +1192,7 @@ mod tests {
         );
         assert_eq!(
             bad(r#"{"services": {"s": {"type": "php"}}}"#),
-            "services.s.type: no \"php\"; there is files, proxy, redirect, cgi"
+            "services.s.type: no \"php\"; there is files, proxy, redirect, cgi, counter"
         );
         assert_eq!(
             bad(r#"{"services": {"s": {"type": "files"}}}"#),
@@ -1179,6 +1213,59 @@ mod tests {
         assert_eq!(
             bad(r#"{"listeners": {"l": {"bind": "x", "h2": "h3", "vhosts": ["v"]}}}"#),
             "listeners.l.h2: no \"h3\"; there is off, on, prior-knowledge"
+        );
+    }
+
+    #[test]
+    fn a_counter_is_read_and_wants_a_thread_for_its_tasks() {
+        let with = |npro: &str, service: &str| {
+            let text = format!(r#"{{"services": {{"c": {service}}}, "npro": {npro}}}"#);
+            policy(&parse("t", text.as_bytes()).unwrap())
+        };
+        let p = with(
+            r#"{"tasks": 16, "task-queue": 2}"#,
+            r#"{"type": "counter", "period": 250}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            p.tasks,
+            Tasks {
+                threads: 16,
+                queue: 2
+            }
+        );
+        assert_eq!(
+            p.services.by_name[0].1,
+            Service::Counter(Counter {
+                period: Duration::from_millis(250)
+            })
+        );
+        let plain = with(r#"{"tasks": 1}"#, r#"{"type": "counter"}"#).unwrap();
+        assert_eq!(
+            plain.services.by_name[0].1,
+            Service::Counter(Counter {
+                period: Counter::DEFAULT_PERIOD
+            })
+        );
+        assert_eq!(plain.tasks.queue, 0);
+        // each of its streams has a task: with no thread for one, every
+        // stream would be refused
+        for npro in ["{}", r#"{"tasks": 0}"#] {
+            assert_eq!(
+                with(npro, r#"{"type": "counter"}"#)
+                    .unwrap_err()
+                    .to_string(),
+                "npro.tasks: expected at least 1: a counter service gives each of its streams a task"
+            );
+        }
+        // and with no such service, none is the default
+        let none = policy(&parse("t", BUILT_IN.as_bytes()).unwrap()).unwrap();
+        assert_eq!(none.tasks, Tasks::default());
+        assert_eq!(
+            with("{}", r#"{"type": "counter", "every": 1}"#)
+                .unwrap_err()
+                .to_string(),
+            "services.c.every: nothing is declared under that name"
         );
     }
 
