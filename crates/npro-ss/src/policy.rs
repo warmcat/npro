@@ -167,7 +167,8 @@ pub struct Route<'p> {
 /// How a request's path matches a route's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Match {
-    /// The route's path, or it followed by `/` and more: C's mount.
+    /// The route's path, or it followed by `/` and more, or by anything
+    /// if it ends in `/` itself: C's mount.
     Prefix,
     /// The route's path alone: C's `exact-match`.
     Exact,
@@ -265,7 +266,11 @@ pub fn find_vhost<'p>(vhosts: &'p [Vhost<'p>], host: Option<&[u8]>) -> Option<us
         .or_else(|| (!vhosts.is_empty()).then_some(0))
 }
 
-/// Whether `path` matches the route `r`: C's `lws_find_mount()` rules.
+/// Whether the route `r` covers `path`: C's `lws_mount_covers()`.  A
+/// route whose path ends in `/` covers what is below it, `/` being the
+/// one that covers everything: C took only `/` so until fe926b8ca, and
+/// a request for `/admin/x` passed a mount at `/admin/` by, for a less
+/// specific one and its gates.
 fn matches(r: &Route<'_>, path: &[u8]) -> bool {
     let mount = r.path.as_bytes();
     let Some(rest) = path.strip_prefix(mount) else {
@@ -273,7 +278,7 @@ fn matches(r: &Route<'_>, path: &[u8]) -> bool {
     };
     match r.matching {
         Match::Exact => rest.is_empty(),
-        Match::Prefix => rest.is_empty() || rest.first() == Some(&b'/') || mount == b"/",
+        Match::Prefix => rest.is_empty() || rest.first() == Some(&b'/') || mount.ends_with(b"/"),
     }
 }
 
@@ -341,6 +346,7 @@ mod tests {
             route("/docrepo", Match::Prefix),
             route("/docrepo/get", Match::Prefix),
             route("/only", Match::Exact),
+            route("/adm/", Match::Prefix),
         ];
         for (path, want) in [
             (&b"/"[..], Some((0, &b""[..]))),
@@ -357,6 +363,13 @@ mod tests {
             (b"/docrepo/getx", Some((4, b"getx"))),
             (b"/only", Some((6, b""))),
             (b"/only/x", Some((0, b"only/x"))),
+            // a path ending in "/" covers what is below it, and not the
+            // name without it
+            (b"/adm/", Some((7, b""))),
+            (b"/adm/x", Some((7, b"x"))),
+            (b"/adm/x/y", Some((7, b"x/y"))),
+            (b"/adm", Some((0, b"adm"))),
+            (b"/admx", Some((0, b"admx"))),
             (b"", None),
             (b"x", None),
         ] {

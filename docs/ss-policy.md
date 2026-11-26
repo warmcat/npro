@@ -415,7 +415,7 @@ parameter bound at the scope named.
 
 | lejp-conf | npro |
 |---|---|
-| mountpoint, exact-match, append-path | the route's path and how it matches; the longest matching path wins |
+| mountpoint, exact-match, append-path | the route's path and how it matches; the longest matching path wins, and one ending in `/` covers what is below it |
 | origin `file://`, `gzip://` | the files service, with precompressed variants as its param |
 | origin `http://`, `https://` | the proxy service: a route bridged to a client stream |
 | origin `>http://`, `>https://` | a redirect route |
