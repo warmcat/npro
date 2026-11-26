@@ -103,9 +103,14 @@ impl Fs for Tree {
         if path.len() > MAX_PATH {
             finding(TARGET, format_args!("a path of {} bytes", path.len()));
         }
-        let under = [WWW.root, DOCS.root]
-            .iter()
-            .any(|root| path.starts_with(root.as_bytes()));
+        // under a mount is its root, or its root, a `/` and more:
+        // `/srv/www-private` starts with `/srv/www` too, and is where C's
+        // harness keeps a secret, for the check that forgets the `/`
+        // (lws c0b24695a)
+        let under = [WWW.root, DOCS.root].iter().any(|root| {
+            path.strip_prefix(root.trim_end_matches('/').as_bytes())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+        });
         if !under {
             finding(
                 TARGET,

@@ -34,7 +34,13 @@ The protocol crates' targets start from the C library's corpora
 - `ws-server`: C's `fuzz/fuzz-ws/seeds`, each behind a control byte of 0,
   named as there;
 - `ws-pmd`: C's `fuzz/fuzz-ws-pmd/seeds`, each behind a control byte of
-  0, named as there, `bomb-2mb-zeros.ws` among them;
+  0, named as there, `bomb-2mb-zeros.ws` among them; and the cases of
+  two of C's `fuzz/fuzz-srv-h1/seeds`, which are programs for C's
+  connection harness and not frames: the two frames of
+  `regress-ws-pmd-drain-null-token` as they are (lws 5781327e2), and
+  `empty-fin-after-compressed.ws`, written for what
+  `regress-ws-pmd-empty-fin-null-in` found, a compressed message whose
+  last piece is an empty FIN (lws afb8ee141);
 - `ws-client`: C has no client corpus, so what the server sent after the
   101 in each of the `ws-client-*` transcripts but the pmd ones, behind a
   control byte of 0, named for the transcript;
@@ -75,8 +81,10 @@ The protocol crates' targets start from the C library's corpora
 - `files`: written for it, a control byte then the request: a file, a
   directory's default document, a route asked for without its `/`, a
   HEAD with a matching `if-none-match`, a large file, a path reaching
-  outside the mount, a request for what is not there followed by one
-  for the 404 document, and a request for the application's route.
+  outside the mount, one reaching for a directory beside the mount
+  whose name the mount's begins (C's `www-private`, lws c0b24695a), a
+  request for what is not there followed by one for the 404 document,
+  and a request for the application's route.
 - `proxy`: written for it, a control byte (the split between the
   client's bytes and the origin's, in sixteenths; whether the connect
   fails; the client's write pace), a second (the origin's pace, how
