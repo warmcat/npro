@@ -30,6 +30,7 @@ mod ws;
 use core::time::Duration;
 
 use npro_core::close::Close;
+use npro_core::log::Cx;
 use npro_core::time::Instant;
 use npro_h1::Storage;
 use npro_h1::fields::content_length;
@@ -469,8 +470,11 @@ enum Took {
 /// What a verdict on the peer's bytes comes to for the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fail {
-    /// Dropped with nothing said: C's parser returning 1.
-    Drop,
+    /// Dropped with nothing said to the peer: C's parser returning 1.
+    /// What was wrong, for the log.
+    Drop(&'static str),
+    /// The peer ended the connection itself, with a GOAWAY of this code.
+    PeerGoaway(u32),
 }
 
 /// What the end of a request's block comes to.
@@ -478,12 +482,13 @@ enum Fail {
 enum Dispatch {
     /// The request is given.
     Request,
-    /// The stream answers with this status page itself.
-    Status(u16, &'static [u8]),
+    /// The stream answers with this status page itself: what the
+    /// request had that it may not, for the log.
+    Status(u16, &'static [u8], &'static str),
     /// A connection error.
     Goaway(ErrorCode, &'static str),
-    /// A stream error.
-    Rst(ErrorCode),
+    /// A stream error, and what it was, for the log.
+    Rst(ErrorCode, &'static str),
     /// The connection is dropped with nothing said.
     Drop,
 }
@@ -543,6 +548,8 @@ pub struct Server<S> {
     idle_until: Option<Instant>,
     /// The h2c upgrade's stream 1 is yet to be dispatched.
     h2c_due: bool,
+    /// Where it says what happens to it.
+    cx: Cx,
 }
 
 impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
@@ -671,7 +678,17 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             ack_queued: false,
             idle_until: config.timeouts.keepalive.map(|k| now.saturating_add(k)),
             h2c_due: false,
+            cx: Cx::none(),
         })
+    }
+
+    /// What happens to the connection is said to `cx` from here
+    /// ([`npro_core::log`](mod@npro_core::log)): what the peer sent that
+    /// h2 does not allow and the GOAWAY or reset it was answered with, a
+    /// stream whose deadline passed, the peer's own GOAWAY.  Until then
+    /// nothing is said.
+    pub const fn set_log(&mut self, cx: Cx) {
+        self.cx = cx;
     }
 
     /// The dynamic table's storage back, the connection being done with.
@@ -789,6 +806,20 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         #[cfg(not(feature = "ws"))]
         let idle = true;
         if idle && self.idle_until.is_some_and(|u| now >= u) {
+            let kept = self.config.timeouts.keepalive.map_or(0, |k| k.as_secs());
+            // with nothing going on it is how connections end; with
+            // streams live, they are lost to it
+            if self.streams.iter().flatten().any(|s| s.done.is_none()) {
+                npro_core::warn!(
+                    in self.cx,
+                    "nothing came from the peer for the {kept}s it is kept alive: closing, its streams with it"
+                );
+            } else {
+                npro_core::debug!(
+                    in self.cx,
+                    "nothing came from the peer for the {kept}s it is kept alive: closing"
+                );
+            }
             self.pps.clear();
             self.closed(Close::Shutdown);
             self.end_every_stream(now);
@@ -803,6 +834,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                 .and_then(Option::as_ref)
                 .is_some_and(|s| s.done.is_none() && s.next_deadline().is_some_and(|d| now >= d));
             if due {
+                let timeouts = self.config.timeouts;
+                if let Some((sid, Some(what))) = self
+                    .streams
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .map(|s| (s.sid, s.txn().and_then(|t| t.overdue(&timeouts))))
+                {
+                    npro_core::warn!(in self.cx, "stream {}: {what}: reset", sid.value());
+                }
                 self.close_stream(i, now, true, None);
             }
         }
@@ -1173,7 +1213,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             Ok(Some((_, Event::StreamOpened | Event::Body(_) | Event::BodyEnd)) | None) => {}
             #[cfg(feature = "ws")]
             Ok(Some((_, Event::Ws(_)))) => {}
-            Err(Fail::Drop) => self.fail(now),
+            Err(why @ (Fail::Drop(_) | Fail::PeerGoaway(_))) => self.fail(now, why),
         }
     }
 
@@ -1238,6 +1278,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         if self.goaway_queued {
             return;
         }
+        // the reason is C's word for it, which goes in the GOAWAY too
+        npro_core::warn!(
+            in self.cx,
+            "ending the connection with a GOAWAY, {code}: {reason}"
+        );
         self.goaway_queued = true;
         if let FrameState::Payload(f) = &mut self.frame {
             f.target = Target::Ignore;
@@ -1255,7 +1300,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// Resets the stream at `slot` with `code`: C's `lws_h2_rst_stream()`.
     /// A stream already reset gets no other.  One reset with other than
     /// `NO_ERROR` counts on the connection's reset budget.
-    fn rst_stream(&mut self, slot: usize, code: ErrorCode, now: Instant) {
+    fn rst_stream(&mut self, slot: usize, code: ErrorCode, why: &str, now: Instant) {
         let Some(s) = self.at(slot) else {
             return;
         };
@@ -1265,6 +1310,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         s.rst_queued = true;
         s.state = State::Closed;
         let sid = s.sid;
+        npro_core::warn!(in self.cx, "stream {}: {why}: reset with {code}", sid.value());
         self.queue(Pps::RstStream { sid, code });
         if code != ErrorCode::NoError {
             self.spend_reset(now);
@@ -1408,7 +1454,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         }
         if self.frame_whole() {
             match self.end_of_frame(now) {
-                Err(Fail::Drop) => self.fail(now),
+                Err(why @ (Fail::Drop(_) | Fail::PeerGoaway(_))) => self.fail(now, why),
                 Ok(Some(ev)) => {
                     return Rx {
                         consumed: 0,
@@ -1431,7 +1477,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                     if self.preface_byte(at, c) {
                         continue;
                     }
-                    Err(Fail::Drop)
+                    Err(Fail::Drop("what came is not the h2 preface"))
                 }
                 Phase::AwaitSettings | Phase::Established => match self.frame {
                     FrameState::Header(hb) => {
@@ -1456,8 +1502,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                                 return self.ws_piece(now, &f, input, i, end, out, slot, w);
                             }
                             match self.data_piece(now, &f, i, end) {
-                                Err(Fail::Drop) => {
-                                    self.fail(now);
+                                Err(why @ (Fail::Drop(_) | Fail::PeerGoaway(_))) => {
+                                    self.fail(now, why);
                                     break;
                                 }
                                 Ok(event) => {
@@ -1483,8 +1529,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                 },
             };
             match step {
-                Err(Fail::Drop) => {
-                    self.fail(now);
+                Err(why @ (Fail::Drop(_) | Fail::PeerGoaway(_))) => {
+                    self.fail(now, why);
                     break;
                 }
                 Ok(Some(ev)) => {
@@ -1564,7 +1610,25 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     }
 
     /// The connection is dropped with nothing said: C's parser failing.
-    fn fail(&mut self, now: Instant) {
+    fn fail(&mut self, now: Instant, why: Fail) {
+        match why {
+            Fail::Drop(what) => {
+                npro_core::warn!(in self.cx, "{what}: closing, with no GOAWAY");
+            }
+            Fail::PeerGoaway(code) => match ErrorCode::from_u32(code) {
+                Some(ErrorCode::NoError) => {
+                    npro_core::debug!(in self.cx, "the peer ended the connection with a GOAWAY");
+                }
+                Some(known) => npro_core::warn!(
+                    in self.cx,
+                    "the peer ended the connection with a GOAWAY, {known}"
+                ),
+                None => npro_core::warn!(
+                    in self.cx,
+                    "the peer ended the connection with a GOAWAY, its error code {code:#x}"
+                ),
+            },
+        }
         self.pps.clear();
         self.closed(Close::Shutdown);
         self.end_every_stream(now);
@@ -1803,15 +1867,17 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                 FrameType::Priority
                 | FrameType::RstStream
                 | FrameType::WindowUpdate
-                | FrameType::Ping,
+                | FrameType::Ping
+                // its last stream and its code are kept, to say why the
+                // peer went; the debug data after them finds no room
+                | FrameType::Goaway,
             ) => {
                 f.fixed.push(c);
                 self.frame = FrameState::Payload(f);
             }
-            // body bytes are taken as pieces; a GOAWAY's payload is
-            // dropped; the rest were refused at their header
-            Kind::Known(FrameType::Data | FrameType::Goaway | FrameType::PushPromise)
-            | Kind::Unknown(_) => {}
+            // body bytes are taken as pieces; the rest were refused at
+            // their header
+            Kind::Known(FrameType::Data | FrameType::PushPromise) | Kind::Unknown(_) => {}
         }
         self.frame_end_if_whole(now)
     }
@@ -2013,7 +2079,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             FrameType::Goaway => {}
             FrameType::RstStream => {
                 if sid.is_connection() {
-                    return Err(Fail::Drop);
+                    return Err(Fail::Drop(
+                        "a RST_STREAM for stream 0, the connection itself",
+                    ));
                 }
                 let Some(i) = slot else {
                     if sid.value() <= self.highest_sid_opened {
@@ -2267,7 +2335,16 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                 self.window_update_rx(sid, inc, now);
                 Ok(None)
             }
-            FrameType::Goaway => Err(Fail::Drop),
+            FrameType::Goaway => {
+                // the last stream it took, then its error code
+                let code = f
+                    .fixed
+                    .taken()
+                    .get(4..8)
+                    .and_then(|c| <[u8; 4]>::try_from(c).ok())
+                    .map_or(0, u32::from_be_bytes);
+                Err(Fail::PeerGoaway(code))
+            }
             FrameType::RstStream => {
                 let Target::Stream(i) = f.target else {
                     return Ok(None);
@@ -2316,7 +2393,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         // it ended its side owing body its content-length promised
         if let Some(Body::Length(left)) = s.body() {
             if left > 0 {
-                self.rst_stream(slot, ErrorCode::ProtocolError, now);
+                self.rst_stream(
+                    slot,
+                    ErrorCode::ProtocolError,
+                    "it ended its side short of the body its content-length promised",
+                    now,
+                );
                 return;
             }
         }
@@ -2358,7 +2440,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         };
         if cr.saturating_add(i64::from(inc)) > 0x7fff_ffff {
             match slot {
-                Some(i) => self.rst_stream(i, ErrorCode::FlowControlError, now),
+                Some(i) => self.rst_stream(
+                    i,
+                    ErrorCode::FlowControlError,
+                    "a WINDOW_UPDATE takes its window past the most there is",
+                    now,
+                ),
                 None => self.goaway(ErrorCode::FlowControlError, "Flow control exceeded max"),
             }
             return;
@@ -2400,7 +2487,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                 // trailers on a live stream
                 if let Some(i) = self.slot_of(sid) {
                     if ended.list_overflow {
-                        self.rst_stream(i, ErrorCode::EnhanceYourCalm, now);
+                        self.rst_stream(
+                            i,
+                            ErrorCode::EnhanceYourCalm,
+                            "its trailers are more than a header list may hold",
+                            now,
+                        );
                         return Ok(None);
                     }
                     self.peer_ended_stream(i, now);
@@ -2443,16 +2535,21 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         let sid = s.sid;
         let verdict = checks(s, ended, max_body, now, &timeouts);
         match verdict {
-            Dispatch::Drop => Err(Fail::Drop),
+            Dispatch::Drop => Err(Fail::Drop("a request's content-length is not one number")),
             Dispatch::Goaway(code, reason) => {
                 self.goaway(code, reason);
                 Ok(None)
             }
-            Dispatch::Rst(code) => {
-                self.rst_stream(slot, code, now);
+            Dispatch::Rst(code, why) => {
+                self.rst_stream(slot, code, why, now);
                 Ok(None)
             }
-            Dispatch::Status(code, text) => {
+            Dispatch::Status(code, text, why) => {
+                npro_core::warn!(
+                    in self.cx,
+                    "stream {}: request refused: {why}; answering {code}",
+                    sid.value()
+                );
                 if let Some(st) = self.at(slot) {
                     let _ = st.status(code, text, &[], max_frame);
                 }
@@ -2790,7 +2887,11 @@ fn checks<S: AsRef<[u8]> + AsMut<[u8]>>(
             budget: 0,
             end_due: false,
         };
-        return Dispatch::Status(431, b"Oversized headers");
+        return Dispatch::Status(
+            431,
+            b"Oversized headers",
+            "a head with more in it than its table takes",
+        );
     }
     let t = &s.table;
     if !t.is_present(Token::ColonPath)
@@ -2823,7 +2924,10 @@ fn checks<S: AsRef<[u8]> + AsMut<[u8]>>(
         && t.is_present(Token::ColonAuthority)
         && t.first(Token::Host) != t.first(Token::ColonAuthority)
     {
-        return Dispatch::Rst(ErrorCode::ProtocolError);
+        return Dispatch::Rst(
+            ErrorCode::ProtocolError,
+            "a Host naming another authority than its :authority",
+        );
     }
     // :path into the method's own URI token, so the request reads as an
     // h1 one does
@@ -2841,42 +2945,59 @@ fn checks<S: AsRef<[u8]> + AsMut<[u8]>>(
                 budget: 0,
                 end_due: false,
             };
-            return Dispatch::Status(431, b"Oversized headers");
+            return Dispatch::Status(
+                431,
+                b"Oversized headers",
+                "a head with more in it than its table takes",
+            );
         }
     }
     let head_request = s.table.is_present(Token::HeadUri);
     // C's request body framing, as lws_http_action_gates() runs it for a
     // stream: the refusals are status pages from the stream
-    let tbl = &s.table;
-    let refusal = if tbl.fragments(Token::Host).nth(1).is_some() {
-        Some(400)
-    } else if tbl.is_present(Token::Expect)
-        && tbl
-            .first(Token::Expect)
-            .is_none_or(|e| !e.eq_ignore_ascii_case(b"100-continue"))
-    {
-        Some(417)
-    } else if tbl.fragments(Token::ContentLength).nth(1).is_some() {
-        Some(400)
-    } else if cl.is_some_and(|n| n > max_body) {
-        Some(413)
-    } else {
-        None
-    };
+    let refusal = gates(&s.table, cl, max_body);
     let body = body_of(s, cl);
     s.phase = StreamPhase::Http {
         txn: Transaction::new(body, head_request, now, timeouts),
         budget: if cl.is_none() { max_body } else { 0 },
         end_due: false,
     };
-    if let Some(code) = refusal {
-        return Dispatch::Status(code, b"");
+    if let Some((code, why)) = refusal {
+        return Dispatch::Status(code, b"", why);
     }
     // the peer ended its side owing the body its content-length promised
     if s.peer_ended && matches!(body, Body::Length(n) if n > 0) {
-        return Dispatch::Rst(ErrorCode::ProtocolError);
+        return Dispatch::Rst(
+            ErrorCode::ProtocolError,
+            "it ended its side short of the body its content-length promised",
+        );
     }
     Dispatch::Request
+}
+
+/// C's `lws_http_action_gates()` for a stream's request: the status it
+/// is refused with, if it is, and what it had that it may not, for the
+/// log.
+fn gates<S: AsRef<[u8]> + AsMut<[u8]>>(
+    tbl: &HeaderTable<S>,
+    cl: Option<u64>,
+    max_body: u64,
+) -> Option<(u16, &'static str)> {
+    if tbl.fragments(Token::Host).nth(1).is_some() {
+        Some((400, "more than one Host"))
+    } else if tbl.is_present(Token::Expect)
+        && tbl
+            .first(Token::Expect)
+            .is_none_or(|e| !e.eq_ignore_ascii_case(b"100-continue"))
+    {
+        Some((417, "an Expect that is not 100-continue"))
+    } else if tbl.fragments(Token::ContentLength).nth(1).is_some() {
+        Some((400, "more than one content-length"))
+    } else if cl.is_some_and(|n| n > max_body) {
+        Some((413, "a body longer than is taken"))
+    } else {
+        None
+    }
 }
 
 /// The request methods, each with the token holding its target: C's

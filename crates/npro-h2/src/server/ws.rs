@@ -103,11 +103,13 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     pub fn accept_ws(
         &mut self,
         sid: StreamId,
-        ws: Ws<AsServer>,
+        mut ws: Ws<AsServer>,
         protocol: Option<&[u8]>,
         extensions: Option<&[u8]>,
         now: Instant,
     ) -> Result<(), AcceptWsError> {
+        // what it has to say is the connection's to say
+        ws.set_log(self.cx);
         if !self.asks_ws(sid) {
             return Err(AcceptWsError::NotNow);
         }
@@ -347,8 +349,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         self.advance_frame(taken32);
         if self.frame_whole() {
             // the end of a DATA frame on a ws stream tells nothing
-            if self.end_of_frame(now).is_err() {
-                self.fail(now);
+            if let Err(why) = self.end_of_frame(now) {
+                self.fail(now, why);
             }
         }
         self.ws_settle(slot, index, now);
