@@ -1,0 +1,325 @@
+# Generic crypto and JOSE
+
+**Proposed (2026-11-27)**, not built: the design of `npro-gencrypto`
+and `npro-jose`, for Andy to decide; what he is asked is at the end.
+They come before the login and oauth2 work (ss-design.md, "Login and
+oauth2"), which is built on them.
+
+## Why
+
+npro links no crypto: tls is rustls with a provider the application
+binds (io-model.md, "tls").  The first plan for JWTs was to verify
+ES256 through rustls' provider, because that is the one thing the
+deployed key needs.  That does not go far:
+
+| JOSE needs | through rustls' `CryptoProvider` |
+|---|---|
+| verify ECDSA, RSA PKCS#1 and PSS, Ed25519 | yes, webpki's algorithms |
+| sign | only with a key loaded from PKCS#8 |
+| a hash, an HMAC | not as such: inside a cipher suite |
+| AES-GCM with the caller's iv and aad | no: tls records only |
+| AES-CBC, AES key wrap, RSA-OAEP, static ECDH, key generation | no |
+
+A tls provider is shaped like tls.  C has the same problem with each
+tls library and answers it with gencrypto: one api over whichever
+library is there, so nobody asks "which algorithm did I want today".
+npro does the same.
+
+## What it is in C
+
+- **gencrypto** (`include/libwebsockets/lws-gen*.h`, `lib/tls/<lib>/`):
+  `genhash` (MD5, SHA-1, SHA-256/384/512, HMAC, HKDF), `genaes` (CBC,
+  CFB128, CFB8, CTR, ECB, OFB, XTS, GCM, KW), `genrsa` (PKCS#1 v1.5 and
+  OAEP/PSS, key generation, DER), `genec` (ECDH, ECDSA, EdDSA on P-256,
+  P-384, P-521, Ed25519, Ed448), `genchacha` (ChaCha20-Poly1305 and the
+  raw stream), `genkem` (ML-KEM), `gendtls`.  A key is an array of
+  `lws_gencrypto_keyelem` indexed by an enum per key type.  What a tls
+  library cannot do returns an error at run time (no OAEP on GnuTLS, no
+  EdDSA on mbedTLS, no key wrap on BoringSSL), and where none can, lws
+  carries its own (`chacha.c`, `poly1305.c`, `mlkem.c`).
+- **JOSE** (`lib/jose/`, `lws-jwk.h`, `lws-jws.h`, `lws-jwe.h`,
+  `lws-jose.h`): JWK import, export, generation and thumbprint; JWS
+  and JWE in compact and flattened JSON form; JWT signing, validation
+  and the claims' sanity; and `lws_jwt_auth`, the session a cookie
+  holds, which is login's and not described here.
+- **Tests**: `api-test-gencrypto` and `api-test-jose`, 5.1k lines of
+  the RFCs' examples and regression cases, each built per tls library.
+- **Tools**: `lws-crypto-jwk`, `-jws`, `-jwe`, `-x509`.
+
+## What it is here
+
+```
+npro-jose        JWK, JWS, JWE, JWT        no_std, sans-IO
+    |
+npro-gencrypto   the traits and key types  no_std, no dependency
+    ^
+    | implemented by
+npro-aws-lc      aws-lc-rs                 its own workspace, as now
+```
+
+npro's own graph still holds no crypto library.  A backend is a crate
+outside it that implements the traits; the first is in the `npro-aws-lc`
+workspace, on aws-lc-rs, which that workspace already admits as rustls'
+provider.  It becomes a direct dependency there, at the version rustls
+resolves; nothing new enters any graph.
+
+### npro-gencrypto
+
+`no_std`, no dependencies, `forbid(unsafe_code)`.  It holds:
+
+- **The traits**, one per family, and `Crypto`, all of them together,
+  which is what the code above is generic over (`fn verify<C: Crypto>`),
+  as the driver is over its tls:
+
+  | trait | what | C |
+  |---|---|---|
+  | `Digest` | SHA-1, SHA-256/384/512, MD5; one-shot over parts, and streaming | `lws_genhash_*` |
+  | `Mac` | HMAC over those | `lws_genhmac_*` |
+  | `Kdf` | HKDF extract, expand, and the tls 1.3 label; PBKDF2; the concat KDF | `lws_genhkdf_*`, `lws_jwa_concat_kdf` |
+  | `Aes` | CBC with and without PKCS#7, CTR, CFB128, CFB8, ECB, OFB, XTS, key wrap | `lws_genaes_*` |
+  | `Aead` | AES-GCM, ChaCha20-Poly1305: iv, aad and tag the caller's | `lws_genaes_*` GCM, `lws_genchacha_crypt` |
+  | `Rsa` | sign and verify, PKCS#1 v1.5 and PSS; OAEP and PKCS#1 v1.5 encryption; generation | `lws_genrsa_*` |
+  | `Ec` | ECDSA sign and verify, signatures as R and S; ECDH; generation | `lws_genecdsa_*`, `lws_genecdh_*` |
+  | `Ed` | EdDSA | `lws_geneddsa_*` |
+  | `Kem` | ML-KEM-512, -768, -1024 | `lws_genkem_*` |
+  | `Random` | bytes for keys, ivs and nonces | `lws_get_random()` |
+
+- **Keys as values**, not an array indexed by an enum: `RsaPublic { n,
+  e }`, `RsaPrivate { public, d, crt: Option<RsaCrt> }`, `EcPublic {
+  curve, x, y }`, `EcPrivate { public, d }`, `OkpPublic { curve, x }`,
+  `OkpPrivate`, `Oct`, the numbers big-endian bytes the caller owns.  A
+  key that cannot exist (CRT terms without `d`, C's import check) cannot
+  be written.  A backend makes its own prepared key from one, once
+  (an associated type), since a guard verifies a token on every request
+  and must not parse the key each time.
+- **Algorithms as enums** (`Hash`, `Curve`, `AesMode`, `RsaPadding`):
+  no strings below JOSE.
+- **`Error`**: `Unsupported(what)`, `Key(why)`, `Failed` (a signature or
+  tag that does not verify, with no more said), `BufferTooSmall`.
+- **What a backend lacks is `Unsupported`**, as C returns an error.
+  `Crypto::supports(Op) -> bool` says so without trying, so that
+  a tool can list it, and a test declares it (below).
+- **What needs no library**, written once, tested against the RFCs'
+  vectors, and constant-time where it compares:
+  - a signature's R and S to and from DER;
+  - a key's parts as PKCS#8, SPKI, `RSAPrivateKey`, `ECPrivateKey`
+    (C's `lws_genrsa_render_pkey_asn1`), which is how a backend that
+    only takes DER is given a key;
+  - the concat KDF over `Digest`, HKDF's extract and label over `Mac`
+    and expand;
+  - AES key wrap (RFC 3394) over the backend's ECB, as a default a
+    backend overrides when it has its own (see "Open", 2);
+  - `ct_eq`.
+- **`NoCrypto`**, the backend whose every operation is `Unsupported`,
+  as `NoTls` is: what parsing tests and fuzzing are built with.
+
+Output goes into the caller's buffers, with the size each needs a
+`const fn` of the key.  Nothing allocates.
+
+Not here: **dtls** (rustls has none); **x.509** (C's `lws_x509_*`: a
+certificate's key as a JWK, its verification), which is a DER reader
+and comes with whatever first needs it; and **ciphers of npro's own**,
+as C carries ChaCha, Poly1305 and ML-KEM for libraries without them.
+A backend in Rust alone, for where aws-lc cannot be built, is a
+dependency decision of its own.
+
+### The aws-lc backend
+
+`npro_aws_lc::crypto::AwsLc`, in the existing crate, `std` as aws-lc-rs
+is.  From its 1.18 source, what it has and has not:
+
+| family | has | `Unsupported` |
+|---|---|---|
+| digest, HMAC | SHA-1, SHA-256/384/512, streaming | MD5 |
+| KDF | HKDF, PBKDF2, the concat KDF (its SSKDF) | |
+| AES | CBC with and without padding, CTR, CFB128, ECB, 128/192/256 | CFB8, OFB, XTS |
+| key wrap | 128 and 256 of its own | 192, but for the default over its ECB |
+| AEAD | AES-128/192/256-GCM, ChaCha20-Poly1305, the tag apart | the raw ChaCha20 stream |
+| RSA | 2048 to 8192 bits; PKCS#1 v1.5 and PSS with SHA-256/384/512; OAEP with SHA-1 and SHA-256; generation at 2048, 3072, 4096, 8192 | under 2048 bits; a private key with no CRT terms; a raw operation |
+| ECDSA | P-256 with SHA-256, P-384 with SHA-384, P-521 with SHA-512, R and S form, which are JOSE's three | P-256 with another hash |
+| ECDH | P-256, P-384, P-521, X25519, the private key kept | |
+| EdDSA | Ed25519 | Ed448 |
+| KEM | ML-KEM-512, -768, -1024 | a key from its seed |
+
+Two of these change what C's tests can be held to:
+
+- **An RSA private key without its CRT terms** (`p`, `q`, `dp`, `dq`,
+  `qi`): aws-lc-rs wants them all, where C signs from `n`, `e`, `d`
+  (`test_jws_RS256_no_crt`).  Finding `p` and `q` from `d` is bignum
+  arithmetic npro would have to carry, on secret values; it is refused
+  instead.
+- **RSA under 2048 bits** is refused by aws-lc-rs, which C leaves to
+  its library (its table's `keybits_min` is read by nothing).
+
+### npro-jose
+
+`no_std`, sans-IO, on npro-core (base64url), npro-json and
+npro-gencrypto.  JSON is parsed by npro-json, so a member named twice
+is refused everywhere, and a claim is found by structure, where C's
+`lws_jwt_token_sanity()` takes the first place the text `"exp":`
+appears.
+
+- **`jwk`**: a key or a `keys` set in, each of `oct`, `RSA`, `EC`
+  (P-256, P-384, P-521), `OKP` (Ed25519, X25519); out as public or
+  private, its members in RFC 7638's order; the thumbprint; generation;
+  the metadata (`kid`, `use`, `key_ops`, `alg`, `x5c`) with C's caps
+  (a `kid` of 256, an element of 512 bytes, so RSA to 4096 bits).  C's
+  rules for what a key must have are the key types' (above).
+- **`jws`**: compact and flattened JSON, signed and verified.  General
+  JSON (`signatures[]`) is refused, as in C.
+
+  | alg | here | C |
+  |---|---|---|
+  | HS256, HS384, HS512 | yes | yes |
+  | RS256, RS384, RS512 | yes | yes |
+  | ES256, ES384, ES512 | yes | yes |
+  | EdDSA | Ed25519 | Ed25519, Ed448 where its library has them |
+  | PS256, PS384, PS512 | yes | no (`#if 0`, though `genrsa` does PSS) |
+  | none | parsed, never verified | the same |
+
+- **`jwe`**: compact and flattened JSON, one recipient, as C.
+
+  | | here | C |
+  |---|---|---|
+  | alg RSA-OAEP, RSA-OAEP-256 | yes | yes |
+  | alg A128KW, A192KW, A256KW | yes | yes |
+  | alg ECDH-ES, ECDH-ES+A128KW, +A192KW, +A256KW | yes, on the P curves | yes |
+  | alg dir | yes | named in its table, done by nothing |
+  | alg RSA1_5 | refused | refused |
+  | alg A*GCMKW, PBES2-* | no | no |
+  | enc A128CBC-HS256, A192CBC-HS384, A256CBC-HS512 | yes | yes |
+  | enc A128GCM, A192GCM, A256GCM | yes, with every alg | with RSA-OAEP only |
+
+  The key management and the content encryption are two steps with the
+  content key between them, so every alg goes with every enc; C ties
+  key wrap and ECDH-ES to CBC-HS.
+- **`jwt`**: a token signed from claims; validated against a key and
+  the algorithms the caller accepts; the claims' sanity (`iss`, `aud`,
+  `nbf`, `exp`, `sub`, as `lws_jwt_token_sanity()`), with the time
+  passed in; and the `__Host-` cookie C keeps one in, composed and
+  read as text.  The session (`lws_jwt_auth`: grants, `sec`, `did`) is
+  npro-login's.
+
+Storage is the caller's, as C's `temp`: what a parse needs at most is
+a `const`, and past it the input is refused.
+
+#### Where it differs from C, on purpose
+
+- **The algorithm is the key's.**  A verification names the algorithms
+  it accepts as a set (an enum, not a comma-separated list), the
+  token's must be one of them, and the key's type and curve must be
+  that algorithm's, as C's `lws_jws_sig_confirm()`.  A key that says
+  its `alg`, `use` or `key_ops` is held to it; C stores them and
+  enforces none.
+- **`crit` is refused**, as C; **`zip` is refused**, where C parses it
+  and does nothing, so hands back what is still compressed.
+- **RSA from 2048 bits.**
+- **`exp`**: as C, a token is good through the second it names, and no
+  skew is allowed; `nbf` is required where C's sanity check requires
+  it.
+- **A public export keeps `encrypt`** among `key_ops` and drops `sign`,
+  `decrypt` and the like; C drops `sign` and `encrypt`, and encrypting
+  is what a public key is for.
+- **A secret is overwritten when dropped** as far as safe Rust can
+  ("Open", 3).
+
+## Tests
+
+A test in Rust is not a program anyone ships: `cargo test` builds each
+crate's harness, runs it, and installs nothing.  So where the sources
+live is the only question, and there are three places:
+
+- **In each crate's `tests/`**, with `NoCrypto` or a stub: everything
+  that needs no library.  The key types' rules, the DER, key wrap over
+  a table-driven ECB, base64url's strictness, compact and JSON forms,
+  every refusal (`none`, `crit`, `zip`, a member twice, four parts,
+  an empty signature, an alg the key is not for, an oversize `kid` or
+  element, C's F-026, F-029, F-030, F-031, F-040, C-633, C-634).  These
+  run in the main gates and under miri.
+- **In `npro-test`**, as library modules a backend is passed to:
+  `npro_test::gencrypto::run(&backend, &expect)` and
+  `npro_test::jose::run(&backend, &expect)`.  They are C's two api
+  tests, by vector: NIST's for AES and GCM, RFC 5869's for HKDF, RFC
+  8439's for ChaCha20-Poly1305, RFC 8017's for PSS and OAEP, RFC 3394's
+  for key wrap, FIPS 203's for ML-KEM; RFC 7515 A.1 to A.5, RFC 7516
+  A.1 to A.4, RFC 7517 A to C, RFC 7518 B and C, RFC 7520, RFC 7638,
+  RFC 8037; and each good vector again with a bit changed in every
+  part.  C's HKDF and ChaCha tests are compiled and never called from
+  its `main.c`; these are run.
+- **In a backend's workspace**, two short files that hand its backend
+  to those: `npro-aws-lc/tests/gencrypto.rs`, `jose.rs`, run by
+  `scripts/aws-lc.sh` and sai's `aws-lc-test`.
+
+`expect` is the list of what the backend says it cannot do.  A vector
+needing something on it must get `Unsupported`; one needing something
+not on it must pass.  So nothing is skipped quietly, and a backend
+that stops supporting something fails.
+
+- **Against C**: tokens, keys and JWEs made by the C tools
+  (`lws-crypto-jwk`, `-jws`, `-jwe`) and by `lws_jwt_sign_compact()`,
+  kept in `npro-test` with how they were made, and what the C tools
+  make of npro's.  This is what says npro reads the tokens the lws auth
+  server signs.
+- **Fuzzing**, with `NoCrypto`, so the fuzz workspace gains no library:
+  JWK import, the JOSE header, compact decoding, JWS and JWE JSON, and
+  the DER writers against a reader; seeded from C's jose corpus.
+
+## The tools
+
+Subcommands of `npro`, not programs of their own, with C's options;
+they are also the worked examples.
+
+| | does | C |
+|---|---|---|
+| `npro jwk` | makes a key (`-t RSA\|OCT\|EC\|OKP`, `-b`, `--curve`, `--kid`, `--use`, `--alg`, `--key-ops`, `--public FILE`) | `lws-crypto-jwk` |
+| `npro jws` | signs stdin (`-s ALG`) or verifies it, with `-k KEY`, flattened with `-f` | `lws-crypto-jws` |
+| `npro jwe` | encrypts stdin (`-e "ALG ENC"`) or decrypts it, with `-k KEY`, `-f` | `lws-crypto-jwe` |
+
+`lws-crypto-x509` waits for x.509.
+
+## In stages
+
+Each a commit or a few, building and passing alone:
+
+1. `npro-gencrypto`: the types, traits, `NoCrypto` and what needs no
+   library, with its tests.
+2. `npro-test`: the gencrypto suite.  `npro-aws-lc`: the backend, and
+   the suite run on it.
+3. `npro-jose`: `jwk`, with its tests and fuzz target.
+4. `jws` and `jwt`, the same, and the suite's part.
+5. `jwe`, the same.
+6. The fixtures from C.
+7. `npro jwk`, `jws`, `jwe`, their `--help`, README and tests.
+
+Login needs 1 to 4.
+
+## Open
+
+For Andy:
+
+1. **Beyond C**: PS256/384/512, `dir`, and GCM content encryption with
+   every alg are proposed, since each is small and the library has it.
+   A*GCMKW and PBES2 are not, as C has neither.
+2. **Key wrap over the backend's ECB.**  aws-lc-rs wraps with 128 and
+   256 bit keys only.  RFC 3394 is a short construction over the block
+   cipher, which aws-lc-rs has at 192, so a default in npro-gencrypto
+   gives A192KW (nine of C's test vectors) on any backend with ECB.
+   The other course is `Unsupported`.  Proposed: the default.
+3. **Overwriting secrets.**  `forbid(unsafe_code)` leaves no way to
+   promise a key's bytes are gone: a plain overwrite before a drop may
+   be removed by the compiler.  The `zeroize` crate does it with a
+   volatile write, in `unsafe`, and would be a dependency of the
+   protocol crates.  Proposed: overwrite through `core::hint::black_box`,
+   say in the docs that it is best effort, and keep secrets in the
+   backend's own types (which aws-lc zeroes) wherever a value need not
+   pass through npro's hands.
+4. **An RSA key without CRT terms** is refused on aws-lc, where C
+   takes it.
+5. **X.509 to JWK** is left for later.
+6. **Seen in C on the way**, for the C tree, not changed by this:
+   `test_genhkdf` and `test_genchacha` are never called;
+   `keybits_min` is read by nothing, so RS256 verifies with a key of
+   any size its library takes; `dir` is in the table with no code
+   behind it; a public export drops `encrypt` from `key_ops`; and
+   `lws_jwt_token_sanity()` finds `exp`, `nbf` and `sub` by the first
+   textual match in the claims.

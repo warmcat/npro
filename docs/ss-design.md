@@ -727,7 +727,11 @@ replaced.
    reached through rustls (its `SignatureVerificationAlgorithm` for
    ECDSA P-256 SHA-256, given the point and a DER signature, which R
    and S are re-encoded as), so the login service in npro's graph links
-   no crypto of its own.
+   no crypto of its own.  *Superseded (2026-11-27)*: rustls' provider
+   offers what tls needs and little else, so JOSE is built whole on a
+   generic crypto layer a backend implements ([crypto.md](crypto.md));
+   npro's graph still links none.  npro.rs is to be served by npro
+   alone, with no lwsws behind it (Andy, 2026-11-27).
 3. **Uploads**: a multipart parser, with its fuzz target, and the
    deaddrop service.
 4. **CGI**, for `/repo`, which serves git over https (Andy,
