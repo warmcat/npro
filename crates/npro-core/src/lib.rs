@@ -10,6 +10,7 @@
 
 pub mod base64;
 pub mod close;
+pub mod log;
 pub mod random;
 pub mod sha1;
 pub mod state;
