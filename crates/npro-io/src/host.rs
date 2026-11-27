@@ -11,8 +11,10 @@
 //! The application is not the host's: it acts on the host between the
 //! adapter's calls, as the adapter is told it may ([`crate::threads`]).
 
+use core::fmt;
 use core::net::SocketAddr;
 
+use npro_core::log::Log;
 use npro_core::time::Instant;
 
 use crate::driver::Want;
@@ -22,8 +24,8 @@ use crate::driver::Want;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gone;
 
-impl core::fmt::Display for Gone {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+impl fmt::Display for Gone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("no such stream or connection")
     }
 }
@@ -55,14 +57,24 @@ pub struct Connect<'a> {
 /// [`Host::connect_failed`]; one that only listens leaves those as they
 /// are.
 pub trait Host {
-    /// A listener, as the host names it.
-    type Listener: Copy;
-    /// A connection, as the host names it.
-    type Conn: Copy;
+    /// A listener, as the host names it; as [`Display`](fmt::Display),
+    /// what an adapter's log says of it.
+    type Listener: Copy + fmt::Display;
+    /// A connection, as the host names it; as [`Display`](fmt::Display),
+    /// what an adapter's log says of it.
+    type Conn: Copy + fmt::Display;
     /// A connection's tls, as the adapter makes it on accepting.
     type Tls;
     /// Why the host would not take a socket accepted.
-    type Refused: core::fmt::Display;
+    type Refused: fmt::Display;
+
+    /// Where the host's log goes, for the adapter to say there what only
+    /// it knows: why an accept, a connect, a read or a write failed.  The
+    /// adapter asks once, before it starts.  A host with no log leaves
+    /// this as it is, and its adapter says nothing.
+    fn log(&self) -> Log {
+        Log::none()
+    }
 
     /// The adapter accepted a socket on `listener` at `now`, with `tls`
     /// its tls if the listener's connections are, and `peer` the address

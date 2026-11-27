@@ -16,6 +16,7 @@ mod connect {
     use std::net::TcpListener;
     use std::thread;
 
+    use npro_core::log::{Level, Log};
     use npro_core::random::SeededRandom;
     use npro_core::time::Instant;
     use npro_h1::Storage;
@@ -24,6 +25,7 @@ mod connect {
     use npro_io::conn::{Conn, Event};
     use npro_io::driver::{Buffers, Driver, Want};
     use npro_io::host::{Connect, Gone, Host};
+    use npro_io::log::Lines;
     use npro_io::threads::tasks::Tasks;
     use npro_io::threads::{Stop, Workers, serve};
     use npro_io::tls::NoTls;
@@ -40,6 +42,8 @@ mod connect {
         body: Vec<u8>,
         /// The response's body is whole.
         done: bool,
+        /// Where the adapter's log goes.
+        log: Log,
     }
 
     impl One {
@@ -51,6 +55,7 @@ mod connect {
                 failed: false,
                 body: Vec::new(),
                 done: false,
+                log: Log::none(),
             }
         }
 
@@ -59,66 +64,80 @@ mod connect {
         }
     }
 
+    /// The one connection, and the listener there is none of.
+    #[derive(Clone, Copy)]
+    struct Only;
+
+    impl core::fmt::Display for Only {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("the connection")
+        }
+    }
+
     impl Host for One {
-        type Listener = ();
-        type Conn = ();
+        type Listener = Only;
+        type Conn = Only;
         type Tls = NoTls;
         type Refused = Gone;
+
+        fn log(&self) -> Log {
+            self.log
+        }
 
         fn accepted(
             &mut self,
             _: Instant,
-            (): (),
+            _: Only,
             _: Option<NoTls>,
             _: Option<SocketAddr>,
-        ) -> Result<(), Gone> {
+        ) -> Result<Only, Gone> {
             Err(Gone)
         }
 
-        fn want(&mut self, now: Instant, (): ()) -> Result<Want<'_>, Gone> {
+        fn want(&mut self, now: Instant, _: Only) -> Result<Want<'_>, Gone> {
             Ok(self.driver()?.want(now, &mut NoPayload))
         }
 
-        fn read_done(&mut self, now: Instant, (): (), n: usize) -> Result<(), Gone> {
+        fn read_done(&mut self, now: Instant, _: Only, n: usize) -> Result<(), Gone> {
             self.driver()?.read_done(now, n);
             Ok(())
         }
 
-        fn received(&mut self, now: Instant, (): (), bytes: &[u8]) -> Result<usize, Gone> {
+        fn received(&mut self, now: Instant, _: Only, bytes: &[u8]) -> Result<usize, Gone> {
             Ok(self.driver()?.received(now, bytes))
         }
 
-        fn write_done(&mut self, now: Instant, (): (), n: usize) -> Result<(), Gone> {
+        fn write_done(&mut self, now: Instant, _: Only, n: usize) -> Result<(), Gone> {
             self.driver()?.write_done(now, n);
             Ok(())
         }
 
-        fn half_closed(&mut self, now: Instant, (): ()) -> Result<(), Gone> {
+        fn half_closed(&mut self, now: Instant, _: Only) -> Result<(), Gone> {
             self.driver()?.half_closed(now);
             Ok(())
         }
 
-        fn timer(&mut self, now: Instant, (): ()) -> Result<(), Gone> {
+        fn timer(&mut self, now: Instant, _: Only) -> Result<(), Gone> {
             self.driver()?.timer(now);
             Ok(())
         }
 
-        fn hangup(&mut self, now: Instant, (): ()) -> Result<(), Gone> {
+        fn hangup(&mut self, now: Instant, _: Only) -> Result<(), Gone> {
             self.driver()?.hangup(now);
             Ok(())
         }
 
-        fn released(&mut self, _now: Instant, (): ()) -> Result<(), Gone> {
+        fn released(&mut self, _now: Instant, _: Only) -> Result<(), Gone> {
             self.driver.take().map(|_| ()).ok_or(Gone)
         }
 
-        fn next_connect(&mut self) -> Option<((), Connect<'_>)> {
+        fn next_connect(&mut self) -> Option<(Only, Connect<'_>)> {
             if self.asked {
                 return None;
             }
             self.asked = true;
             Some((
-                (),
+                Only,
                 Connect {
                     address: &self.address,
                     tls: None,
@@ -127,7 +146,7 @@ mod connect {
             ))
         }
 
-        fn connected(&mut self, _: Instant, (): (), tls: Option<NoTls>) -> Result<(), Gone> {
+        fn connected(&mut self, _: Instant, _: Only, tls: Option<NoTls>) -> Result<(), Gone> {
             // none was asked for
             if tls.is_some() {
                 return Err(Gone);
@@ -161,7 +180,7 @@ mod connect {
             Ok(())
         }
 
-        fn connect_failed(&mut self, _: Instant, (): ()) -> Result<(), Gone> {
+        fn connect_failed(&mut self, _: Instant, _: Only) -> Result<(), Gone> {
             self.failed = true;
             Ok(())
         }
@@ -194,7 +213,7 @@ mod connect {
                 serve(
                     host,
                     Vec::new(),
-                    &|(): ()| None::<NoTls>,
+                    &|_: Only| None::<NoTls>,
                     |h: &mut One, now, _| {
                         app(h, now);
                         if h.done || h.failed {
@@ -258,7 +277,7 @@ mod connect {
                 serve(
                     host,
                     Vec::new(),
-                    &|(): ()| None::<NoTls>,
+                    &|_: Only| None::<NoTls>,
                     move |_: &mut One, _, jobs| {
                         if !asked {
                             asked = true;
@@ -300,8 +319,22 @@ mod connect {
             .local_addr()
             .unwrap();
         let until = AtomicBool::new(false);
-        let host = run(One::new(&addr.to_string()), &until);
+        let said: &'static Lines<Vec<u8>> =
+            Box::leak(Box::new(Lines::new(Level::Warn, Vec::new())));
+        let mut one = One::new(&addr.to_string());
+        one.log = Log::to(said);
+        let host = run(one, &until);
         assert!(host.failed);
         assert!(host.driver.is_none());
+        // and the adapter said why, which the host is not told: the
+        // system's own words for it
+        let said = said.with(|w| String::from_utf8_lossy(w).into_owned());
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(
+            said.contains(&format!(
+                "] W: [the connection] connecting to {addr} failed: "
+            )),
+            "{said}"
+        );
     }
 }

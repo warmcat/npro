@@ -23,7 +23,9 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::sync::Arc;
+use core::any::Any;
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::panic::AssertUnwindSafe;
@@ -31,6 +33,7 @@ use core::time::Duration;
 use std::panic::catch_unwind;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
+use npro_core::log::Log;
 use npro_core::time::Instant;
 
 use super::{ACCEPT_RETRY, lock};
@@ -657,6 +660,24 @@ pub(super) trait Back<H> {
 
     /// Whether the adapter is stopping.
     fn stopping(&self) -> bool;
+
+    /// The adapter's log.
+    fn log(&self) -> Log;
+}
+
+/// What a panic was raised with, as a log says it: its message, if it
+/// had one, as `panic!` gives them.
+struct Panic<'a>(&'a (dyn Any + Send));
+
+impl fmt::Display for Panic<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = self
+            .0
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| self.0.downcast_ref::<String>().map(String::as_str));
+        f.write_str(message.unwrap_or("with no message"))
+    }
 }
 
 /// A task waiting for a thread, its types erased.
@@ -711,7 +732,9 @@ where
         let state = match catch_unwind(AssertUnwindSafe(move || task(end))) {
             Ok(()) => State::Finished,
             Err(why) => {
-                drop(why);
+                // the panic's own message went to stderr by the panic
+                // hook, if the program left it one; the log has it too
+                npro_core::error!(back.log(), "a task panicked: {}", Panic(&*why));
                 State::Panicked
             }
         };
@@ -851,6 +874,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    use npro_core::log::{Level, Record, Sink};
     use npro_core::random::SeededRandom;
 
     use super::*;
@@ -881,7 +905,27 @@ mod tests {
         fn stopping(&self) -> bool {
             self.stop.load(Ordering::Acquire)
         }
+
+        fn log(&self) -> Log {
+            Log::to(&SAID)
+        }
     }
+
+    /// What the pools of every test here said: only a task's panic is
+    /// said at all.
+    struct Said(Mutex<Vec<String>>);
+
+    impl Sink for Said {
+        fn enabled(&self, _: Level, _: &str) -> bool {
+            true
+        }
+
+        fn log(&self, record: &Record<'_>) {
+            lock(&self.0).push(format!("{record:?}"));
+        }
+    }
+
+    static SAID: Said = Said(Mutex::new(Vec::new()));
 
     fn count(h: &mut &Host, _: Instant) {
         let mut w = lock(&h.wakes);
@@ -1136,6 +1180,11 @@ mod tests {
                 })
                 .unwrap();
             host.wait(|| link.state() == State::Panicked);
+            // and the log has what it panicked with
+            assert_eq!(
+                *lock(&SAID.0),
+                ["E npro_io::threads::tasks: a task panicked: a task's bug, on purpose"]
+            );
             // what it sent before is still there
             assert_eq!(link.take(), Some(1));
             assert_eq!(link.give(()), Err(Give::Ended(())));

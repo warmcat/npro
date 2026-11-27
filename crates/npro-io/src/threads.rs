@@ -58,6 +58,7 @@ use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
@@ -69,6 +70,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Scope};
 
+use npro_core::log::Log;
 use npro_core::time::Instant;
 
 use crate::driver::Want;
@@ -488,6 +490,9 @@ struct Shared<'a, H, A> {
     clock: Clock,
     stop: &'a Stop,
     jobs: Jobs<'a, H>,
+    /// The host's log, asked for once: what only the adapter knows goes
+    /// there, an `io::Error` above all.
+    log: Log,
 }
 
 impl<'a, H: Host, A: FnMut(&mut H, Instant, &Jobs<'a, H>)> Shared<'a, H, A> {
@@ -510,6 +515,10 @@ impl<'a, H: Host, A: FnMut(&mut H, Instant, &Jobs<'a, H>)> Back<H> for Shared<'a
 
     fn stopping(&self) -> bool {
         self.stop.is_stopping()
+    }
+
+    fn log(&self) -> Log {
+        self.log
     }
 }
 
@@ -580,7 +589,9 @@ where
 {
     let (tx, rx) = mpsc::channel::<Job<'a, H>>();
     let (timers, due) = mpsc::channel::<(Duration, Done<'a, H>)>();
+    let log = host.log();
     let shared = Shared {
+        log,
         state: Mutex::new(State { host, app }),
         changed: Condvar::new(),
         clock: Clock::new(),
@@ -594,11 +605,21 @@ where
     };
     let mut accepting = Vec::new();
     for (id, l) in listeners {
-        if let Ok(clone) = clone_listening(&l) {
-            lock(&stop.listeners).push(clone);
+        match clone_listening(&l) {
+            Ok(clone) => lock(&stop.listeners).push(clone),
+            // stop() then cannot close it under its accept(), which
+            // sees the stop within ACCEPT_RETRY of the next connection
+            Err(e) => npro_core::warn!(log, on id, "cannot be closed from outside: {e}"),
         }
         accepting.push((id, l));
     }
+    npro_core::debug!(
+        log,
+        "serving: {} listeners, {} workers, {} threads for tasks",
+        accepting.len(),
+        workers.0.max(1),
+        shared.jobs.tasks.threads()
+    );
     let rx = Mutex::new(rx);
     // the application's first turn comes at once: what it does on its
     // own, connect out say, it asks for before anything else happens
@@ -625,6 +646,7 @@ where
         scope.spawn(move || keep_time(shared, &due));
     });
     lock(&stop.listeners).clear();
+    npro_core::debug!(log, "stopped");
     shared
         .state
         .into_inner()
@@ -703,13 +725,26 @@ fn connect_one<'scope, 'a, H, A, M>(
         tls: server_name,
         identity,
     } = a;
+    let log = shared.log;
     let made = connect(&address);
     let layer = match (&server_name, &made) {
-        (Some(name), Ok(_)) => match tls.for_connect(name, identity.as_deref()) {
-            Some(l) => Ok(Some(l)),
-            None => Err(()),
-        },
-        (None, _) | (Some(_), Err(_)) => Ok(None),
+        (Some(name), Ok(_)) => {
+            let made_tls = tls.for_connect(name, identity.as_deref());
+            if made_tls.is_none() {
+                npro_core::warn!(
+                    log,
+                    on conn,
+                    "connecting to {address}: there is no tls to make for {name}{}",
+                    Identity(identity.as_deref())
+                );
+            }
+            made_tls.map(Some).ok_or(())
+        }
+        (None, Ok(_)) => Ok(None),
+        (_, Err(e)) => {
+            npro_core::warn!(log, on conn, "connecting to {address} failed: {e}");
+            Ok(None)
+        }
     };
     let (Ok(socket), Ok(layer)) = (made, layer) else {
         let mut s = lock(&shared.state);
@@ -721,6 +756,13 @@ fn connect_one<'scope, 'a, H, A, M>(
     };
     let (Ok(rd), Some(key)) = (socket.try_clone(), shared.stop.keep(&socket)) else {
         // stopping, or the socket cannot be shared: as a connect failed
+        if !shared.stop.is_stopping() {
+            npro_core::warn!(
+                log,
+                on conn,
+                "connected to {address}, but its socket could not be shared between its threads"
+            );
+        }
         let mut s = lock(&shared.state);
         let now = shared.clock.now();
         if s.host.connect_failed(now, conn).is_ok() {
@@ -743,6 +785,18 @@ fn connect_one<'scope, 'a, H, A, M>(
         write(shared, conn, socket);
         shared.stop.forget(key);
     });
+}
+
+/// The identity a connect was to present, as a log says it.
+struct Identity<'a>(Option<&'a str>);
+
+impl fmt::Display for Identity<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(name) => write!(f, " as {name}"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Connects to `addr`, as [`bind`] reads addresses, resolving a name
@@ -858,6 +912,11 @@ fn accept<'scope, 'a, H, A, M>(
     A: FnMut(&mut H, Instant, &Jobs<'a, H>) + Send,
     M: Makes<H> + Sync,
 {
+    let log = shared.log;
+    // what accept() last failed with, while it goes on failing: said
+    // once, not every ACCEPT_RETRY, as a process out of descriptors
+    // would have it
+    let mut failing: Option<io::ErrorKind> = None;
     loop {
         if shared.stop.is_stopping() {
             return;
@@ -866,12 +925,32 @@ fn accept<'scope, 'a, H, A, M>(
         if shared.stop.is_stopping() {
             return;
         }
-        let Ok(socket) = accepted else {
-            thread::sleep(ACCEPT_RETRY);
-            continue;
+        let socket = match accepted {
+            Ok(socket) => socket,
+            Err(e) => {
+                if failing != Some(e.kind()) {
+                    npro_core::error!(log, on id, "accept failed, and is tried again: {e}");
+                    failing = Some(e.kind());
+                }
+                thread::sleep(ACCEPT_RETRY);
+                continue;
+            }
         };
-        let (Ok(rd), Some(key)) = (socket.try_clone(), shared.stop.keep(&socket)) else {
-            continue;
+        if failing.take().is_some() {
+            npro_core::info!(log, on id, "accepting again");
+        }
+        let (rd, key) = match (socket.try_clone(), shared.stop.keep(&socket)) {
+            (Ok(rd), Some(key)) => (rd, key),
+            (Err(e), _) => {
+                npro_core::error!(
+                    log,
+                    on id,
+                    "a connection accepted is dropped: its socket could not be shared between its threads: {e}"
+                );
+                continue;
+            }
+            // stopping
+            (Ok(_), None) => continue,
         };
         let conn = {
             let mut s = lock(&shared.state);
@@ -917,8 +996,11 @@ where
             }
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => {
+            Err(e) => {
+                // a connection already gone had its socket closed
+                // under this read: that is no failure of the peer's
                 if s.host.hangup(now, conn).is_ok() {
+                    npro_core::debug!(shared.log, on conn, "read failed: {e}");
                     shared.acted(&mut s, now);
                 }
                 return;
@@ -1037,7 +1119,13 @@ where
                 let ok = match wrote {
                     Ok(went) => s.host.write_done(at, conn, went),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(()),
-                    Err(_) => s.host.hangup(at, conn),
+                    Err(e) => {
+                        let hung = s.host.hangup(at, conn);
+                        if hung.is_ok() {
+                            npro_core::debug!(shared.log, on conn, "write failed: {e}");
+                        }
+                        hung
+                    }
                 };
                 if ok.is_ok() {
                     shared.acted(&mut s, at);
