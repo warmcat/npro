@@ -27,6 +27,7 @@
 //! as the role allows, but not put a different role in its place.
 
 use npro_core::close::Close;
+use npro_core::log::Cx;
 use npro_core::random::Random;
 use npro_core::time::Instant;
 use npro_h1::Storage;
@@ -108,6 +109,8 @@ enum Inner<S, R> {
 #[derive(Clone, Debug)]
 pub struct Conn<S, R> {
     inner: Inner<S, R>,
+    /// Where its role says what happens to it, whichever it is.
+    cx: Cx,
 }
 
 /// What the peer's bytes were: the role's event.
@@ -273,6 +276,7 @@ impl<S, R> Conn<S, R> {
     pub const fn h1_server(s: Server<S>) -> Self {
         Self {
             inner: Inner::H1Server(s),
+            cx: Cx::none(),
         }
     }
 
@@ -281,6 +285,7 @@ impl<S, R> Conn<S, R> {
     pub const fn h1_client(c: Client<S>) -> Self {
         Self {
             inner: Inner::H1Client(c),
+            cx: Cx::none(),
         }
     }
 
@@ -290,6 +295,7 @@ impl<S, R> Conn<S, R> {
     pub const fn ws_server(ws: Ws<AsServer>) -> Self {
         Self {
             inner: Inner::WsServer(ws),
+            cx: Cx::none(),
         }
     }
 
@@ -299,6 +305,7 @@ impl<S, R> Conn<S, R> {
     pub const fn ws_client(ws: Ws<AsClient<R>>) -> Self {
         Self {
             inner: Inner::WsClient(ws),
+            cx: Cx::none(),
         }
     }
 
@@ -310,6 +317,53 @@ impl<S, R> Conn<S, R> {
     pub const fn h2_server(s: H2Server<S>) -> Self {
         Self {
             inner: Inner::H2Server(s),
+            cx: Cx::none(),
+        }
+    }
+
+    /// What happens to the connection is said to `cx` from here
+    /// ([`npro_core::log`](mod@npro_core::log)), by whichever role it has
+    /// and whichever it comes to have: a request refused and what was
+    /// wrong with it, which deadline passed, what the peer sent that the
+    /// protocol does not allow.  Until then nothing is said.
+    ///
+    /// ```
+    /// use npro_core::log::{Cx, Log, Tag};
+    /// use npro_core::random::SeededRandom;
+    /// use npro_core::time::Instant;
+    /// use npro_io::conn::Conn;
+    /// use npro_ws::conn::Ws;
+    ///
+    /// let mut conn: Conn<[u8; 0], SeededRandom> =
+    ///     Conn::ws_server(Ws::server(b"", Instant::from_micros(0)));
+    /// // a sink in place of none, and its lines begin "[conn 3.1]"
+    /// conn.set_log(Cx::new(Log::none(), Tag::new("conn", 3, 1)));
+    /// ```
+    pub const fn set_log(&mut self, cx: Cx)
+    where
+        S: AsRef<[u8]> + AsMut<[u8]>,
+        R: Random,
+    {
+        self.cx = cx;
+        self.tell_role();
+    }
+
+    /// Gives the role the connection has now the log the connection has.
+    const fn tell_role(&mut self)
+    where
+        S: AsRef<[u8]> + AsMut<[u8]>,
+        R: Random,
+    {
+        match &mut self.inner {
+            Inner::H1Server(s) => s.set_log(self.cx),
+            Inner::H1Client(c) => c.set_log(self.cx),
+            Inner::WsServer(ws) => ws.set_log(self.cx),
+            Inner::WsClient(ws) => ws.set_log(self.cx),
+            // it has nothing of its own to say: what goes through it is
+            // the application's
+            Inner::Raw(_) => {}
+            #[cfg(feature = "h2")]
+            Inner::H2Server(s) => s.set_log(self.cx),
         }
     }
 
@@ -625,6 +679,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
     /// [`NotNow`], and the connection is as it was, if it is not an h1
     /// server with a request awaiting its answer.
     pub fn accept_ws(&mut self, ws: Ws<AsServer>) -> Result<Storage<S>, NotNow> {
+        let changed = self.accept_ws_role(ws);
+        // whichever role it has now says what happens to it where the
+        // last did
+        self.tell_role();
+        changed
+    }
+
+    /// [`Conn::accept_ws`], without giving the new role the log.
+    fn accept_ws_role(&mut self, ws: Ws<AsServer>) -> Result<Storage<S>, NotNow> {
         match &self.inner {
             Inner::H1Server(s) if s.is_awaiting_answer() => {}
             Inner::H1Server(_)
@@ -663,6 +726,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
     /// [`NotNow`], and the connection is as it was, if it is not an h1
     /// client whose request for an upgrade has had its final response.
     pub fn upgraded_ws(&mut self, ws: Ws<AsClient<R>>) -> Result<Storage<S>, NotNow> {
+        let changed = self.upgraded_ws_role(ws);
+        // whichever role it has now says what happens to it where the
+        // last did
+        self.tell_role();
+        changed
+    }
+
+    /// [`Conn::upgraded_ws`], without giving the new role the log.
+    fn upgraded_ws_role(&mut self, ws: Ws<AsClient<R>>) -> Result<Storage<S>, NotNow> {
         match &self.inner {
             Inner::H1Client(c) if c.is_upgraded() => {}
             Inner::H1Server(_)
@@ -702,6 +774,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
     ///
     /// [`NotNow`], and the connection is as it was, if it is neither.
     pub fn switch_raw(&mut self) -> Result<Storage<S>, NotNow> {
+        let changed = self.switch_raw_role();
+        // whichever role it has now says what happens to it where the
+        // last did
+        self.tell_role();
+        changed
+    }
+
+    /// [`Conn::switch_raw`], without giving the new role the log.
+    fn switch_raw_role(&mut self) -> Result<Storage<S>, NotNow> {
         match &self.inner {
             Inner::H1Server(s) if s.is_switched() => {}
             Inner::H1Client(c) if c.is_upgraded() && c.status() == Some(101) => {}
@@ -744,6 +825,19 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
     /// which C answers by dropping the connection: the host aborts it.
     #[cfg(feature = "h2")]
     pub fn accept_h2c(
+        &mut self,
+        table: S,
+        config: h2::Config,
+        now: Instant,
+    ) -> Result<(), (NotNow, S)> {
+        let changed = self.accept_h2c_role(table, config, now);
+        self.tell_role();
+        changed
+    }
+
+    /// [`Conn::accept_h2c`], without giving the new role the log.
+    #[cfg(feature = "h2")]
+    fn accept_h2c_role(
         &mut self,
         table: S,
         config: h2::Config,
@@ -801,6 +895,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
             // not so, as just checked: the connection is dropped, as C
             // drops one whose upgrade failed
             Err((_, table, _, _)) => {
+                npro_core::warn!(
+                    in self.cx,
+                    "the request's upgrade to h2c could not be made: dropped"
+                );
                 let mut raw = Raw::new();
                 raw.close(Close::Abort);
                 self.inner = Inner::Raw(raw);
@@ -821,6 +919,21 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>, R: Random> Conn<S, R> {
     /// advertises.
     #[cfg(feature = "h2")]
     pub fn select_h2(
+        &mut self,
+        table: S,
+        config: h2::Config,
+        now: Instant,
+    ) -> Result<Storage<S>, (NotNow, S)> {
+        let changed = self.select_h2_role(table, config, now);
+        // whichever role it has now says what happens to it where the
+        // last did
+        self.tell_role();
+        changed
+    }
+
+    /// [`Conn::select_h2`], without giving the new role the log.
+    #[cfg(feature = "h2")]
+    fn select_h2_role(
         &mut self,
         table: S,
         config: h2::Config,
