@@ -258,9 +258,50 @@ impl Refused {
     }
 }
 
+/// What the head had that it may not, as a log says it.
+impl core::fmt::Display for Cause {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Nul => f.write_str("a NUL byte in the head"),
+            Self::BareLf => f.write_str("a line feed without its carriage return"),
+            Self::BareCr => f.write_str("a carriage return without its line feed"),
+            Self::NameByte(b) => write!(f, "byte {b:#04x} in a header's name"),
+            Self::DuplicateMethod => f.write_str("a second request method, as a header's name"),
+            Self::NotAFieldName(t) => {
+                write!(f, "a header line named for {t:?}, which is no field name")
+            }
+            Self::NoRequestLine => f.write_str("no request line: this is not http"),
+            Self::Http09 => f.write_str("an HTTP/0.9 request, with no version"),
+            Self::TooManyEmptyLines => {
+                f.write_str("more than eight empty lines before the request line")
+            }
+            Self::BadVersion => f.write_str("a version that is not HTTP/ digit . digit"),
+            Self::VersionNotSupported => f.write_str("an http version that is not 1.x"),
+            Self::MethodNotImplemented => f.write_str("a method that is not implemented"),
+            Self::Uri(fault) => write!(f, "a request target with {fault}"),
+            Self::UriTooLong => f.write_str("a request target longer than its limit"),
+            Self::HeadTooLarge => {
+                f.write_str("a head with more in it than its limits, or its table, take")
+            }
+        }
+    }
+}
+
+/// What is wrong with a request target, as a log says it.
+impl core::fmt::Display for UriFault {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BadEscape => f.write_str("a % not followed by two hex digits"),
+            Self::UnfinishedEscape => f.write_str("a % escape cut short by its end"),
+            Self::ControlByte(b) => write!(f, "the control byte {b:#04x}"),
+            Self::EmptyPath => f.write_str("no path before its ?"),
+        }
+    }
+}
+
 impl core::fmt::Display for Refused {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "h1 head refused: {:?}", self.cause)?;
+        write!(f, "h1 head refused: {}", self.cause)?;
         if let Some(a) = self.answer {
             write!(f, ", answered {}", a.code())?;
         }

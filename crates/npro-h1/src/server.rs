@@ -34,6 +34,7 @@
 
 use core::time::Duration;
 
+use npro_core::log::Cx;
 use npro_core::time::Instant;
 
 use crate::Storage;
@@ -283,6 +284,8 @@ pub struct Server<S> {
     answered: Option<u16>,
     /// A transaction over since this was last taken.
     settled: Option<Settled>,
+    /// Where it says what happens to it.
+    cx: Cx,
 }
 
 /// A transaction that is over: its answer, if it had one, handed to the
@@ -317,7 +320,28 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             version: Version::Http10,
             answered: None,
             settled: None,
+            cx: Cx::none(),
         })
+    }
+
+    /// What happens to the connection is said to `cx` from here
+    /// ([`npro_core::log`](mod@npro_core::log)): each request refused and
+    /// what was wrong with it, each deadline that passed and which, a
+    /// body out of step.  Until then nothing is said.
+    ///
+    /// ```
+    /// use npro_core::log::Cx;
+    /// use npro_core::time::Instant;
+    /// use npro_h1::Storage;
+    /// use npro_h1::server::{Config, Server};
+    ///
+    /// let now = Instant::from_micros(1_000_000);
+    /// let mut s = Server::new(Storage { table: [0u8; 1024], out: [0u8; 1024] }, Config::default(), now)?;
+    /// s.set_log(Cx::none());
+    /// # Ok::<(), Box<dyn core::error::Error>>(())
+    /// ```
+    pub const fn set_log(&mut self, cx: Cx) {
+        self.cx = cx;
     }
 
     /// Gives back the storage the connection was made in.  It is done
@@ -485,12 +509,56 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         if self.next_deadline().is_none_or(|d| now < d) {
             return;
         }
+        let t = self.config.timeouts;
         let close = match self.phase {
-            Phase::Head(Wait::Idle(_)) => Close::Shutdown,
-            Phase::Head(Wait::First(_) | Wait::Head(_))
-            | Phase::Request(_)
-            | Phase::Refusing(_)
-            | Phase::Switching(_) => Close::Abort,
+            Phase::Head(Wait::Idle(_)) => {
+                npro_core::debug!(
+                    in self.cx,
+                    "idle between requests for the {}s it is kept alive: closing",
+                    t.keepalive.map_or(0, |k| k.as_secs())
+                );
+                Close::Shutdown
+            }
+            // which happens whenever something connects and says
+            // nothing, a browser's spare connection among them
+            Phase::Head(Wait::First(_)) => {
+                npro_core::debug!(
+                    in self.cx,
+                    "no request came within {}s of its start: dropped",
+                    t.head.as_secs()
+                );
+                Close::Abort
+            }
+            Phase::Head(Wait::Head(_)) => {
+                npro_core::warn!(
+                    in self.cx,
+                    "a request's head was begun and not whole within {}s: dropped",
+                    t.head.as_secs()
+                );
+                Close::Abort
+            }
+            Phase::Request(txn) => {
+                if let Some(what) = txn.t.overdue(&t) {
+                    npro_core::warn!(in self.cx, "{what}: dropped");
+                }
+                Close::Abort
+            }
+            Phase::Refusing(_) => {
+                npro_core::warn!(
+                    in self.cx,
+                    "the peer did not take the refusal it was sent within {}s: dropped",
+                    t.response.as_secs()
+                );
+                Close::Abort
+            }
+            Phase::Switching(_) => {
+                npro_core::warn!(
+                    in self.cx,
+                    "the peer did not take the 101 it was sent within {}s: dropped",
+                    t.response.as_secs()
+                );
+                Close::Abort
+            }
             // no deadline: not passed
             Phase::Switched => return,
             Phase::Closed(c) => c,
@@ -552,10 +620,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// assert!(!s.wants_write());
     /// # Ok::<(), Box<dyn core::error::Error>>(())
     /// ```
-    pub const fn abort(&mut self) {
+    pub fn abort(&mut self) {
         if let Phase::Closed(_) = self.phase {
             return;
         }
+        npro_core::debug!(in self.cx, "dropped by the application");
         self.own.clear();
         self.phase = Phase::Closed(Close::Abort);
     }
@@ -564,9 +633,16 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// answers by closing.  What the connection already composed goes, then
     /// it shuts down; payload the application has yet to give is not
     /// asked for.
-    pub const fn rx_closed(&mut self) {
+    pub fn rx_closed(&mut self) {
         match self.phase {
-            Phase::Head(_) | Phase::Request(_) | Phase::Refusing(_) | Phase::Switching(_) => {
+            Phase::Request(_) => {
+                npro_core::debug!(
+                    in self.cx,
+                    "the peer closed with its request not yet answered in full"
+                );
+                self.phase = Phase::Closed(Close::Shutdown);
+            }
+            Phase::Head(_) | Phase::Refusing(_) | Phase::Switching(_) => {
                 self.phase = Phase::Closed(Close::Shutdown);
             }
             // the upgraded protocol's to hear
@@ -614,6 +690,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             // the server has no fallback role: a head that would go to
             // one is no request it can answer
             Ok(Progress::Fallback) => {
+                npro_core::warn!(
+                    in self.cx,
+                    "what came is not an http request, and there is nothing else to take it as: closing"
+                );
                 self.phase = Phase::Closed(Close::Shutdown);
                 Rx {
                     consumed: 0,
@@ -634,9 +714,20 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
     /// version it can, and shuts down.
     fn refused_head(&mut self, now: Instant, r: Refused) {
         let Some(a) = r.answer() else {
+            npro_core::warn!(
+                in self.cx,
+                "request refused: {}; closing without an answer",
+                r.cause()
+            );
             self.phase = Phase::Closed(Close::Shutdown);
             return;
         };
+        npro_core::warn!(
+            in self.cx,
+            "request refused: {}; answering {}",
+            r.cause(),
+            a.code()
+        );
         let (code, text): (u16, &[u8]) = match a {
             Answer::UriTooLong => (414, b"Oversized request URI"),
             Answer::HeaderFieldsTooLarge => (431, b"Oversized headers"),
@@ -802,6 +893,19 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         self.refusing(now);
     }
 
+    /// Refuses a request whose head was whole, saying why: `why` is what
+    /// it had that it may not.
+    fn refuse_request(
+        &mut self,
+        now: Instant,
+        version: Version,
+        code: u16,
+        why: core::fmt::Arguments<'_>,
+    ) {
+        npro_core::warn!(in self.cx, "request refused: {why}; answering {code}");
+        self.refuse(now, version, code, b"");
+    }
+
     /// The status page is an answer: it goes under the response's
     /// watchdog.
     fn refusing(&mut self, now: Instant) {
@@ -815,20 +919,21 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         let t = self.head.table();
         let keep_alive = keep_alive(t, version);
         let present = |tok| t.is_present(tok);
-        // both framings, or two Hosts to route by
-        let refusal = if (present(Token::ContentLength) && present(Token::TransferEncoding))
-            || t.fragments(Token::Host).nth(1).is_some()
-        {
-            Some(400)
-        } else if present(Token::Expect) && !expect_is_continue(t) {
-            Some(417)
-        } else if present(Token::TransferEncoding) && !transfer_encoding_is_chunked(t) {
-            Some(501)
-        } else {
-            None
-        };
-        if let Some(code) = refusal {
-            self.refuse(now, version, code, b"");
+        let refusal: Option<(u16, &str)> =
+            if present(Token::ContentLength) && present(Token::TransferEncoding) {
+                Some((400, "both a content-length and a transfer-encoding"))
+            } else if t.fragments(Token::Host).nth(1).is_some() {
+                // two to route by
+                Some((400, "more than one Host"))
+            } else if present(Token::Expect) && !expect_is_continue(t) {
+                Some((417, "an Expect that is not 100-continue"))
+            } else if present(Token::TransferEncoding) && !transfer_encoding_is_chunked(t) {
+                Some((501, "a transfer-encoding that is not chunked alone"))
+            } else {
+                None
+            };
+        if let Some((code, why)) = refusal {
+            self.refuse_request(now, version, code, format_args!("{why}"));
             return None;
         }
         let body = if present(Token::TransferEncoding) {
@@ -841,11 +946,22 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             };
             match len {
                 None => {
-                    self.refuse(now, version, 400, b"");
+                    self.refuse_request(
+                        now,
+                        version,
+                        400,
+                        format_args!("a content-length that is not one number"),
+                    );
                     return None;
                 }
                 Some(n) if n > self.config.max_body => {
-                    self.refuse(now, version, 413, b"");
+                    let most = self.config.max_body;
+                    self.refuse_request(
+                        now,
+                        version,
+                        413,
+                        format_args!("a body of {n} bytes, where at most {most} are taken"),
+                    );
                     return None;
                 }
                 Some(0) => Body::EndDue,
@@ -866,7 +982,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
         // us saw it as this request's body.  C's handshake refuses it
         // before any upgrade is confirmed, for ws and h2c alike.
         if matches!(body, Body::Length(_)) && asks_upgrade_to_known(t) {
-            self.refuse(now, version, 400, b"");
+            self.refuse_request(
+                now,
+                version,
+                400,
+                format_args!("an upgrade asked for by a request with a body"),
+            );
             return None;
         }
         // C's lws_http_action(): content is due, or the answer
@@ -898,13 +1019,20 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
                 (n, event, body)
             }
             Body::Framed(mut d) => {
-                let Ok(s) = d.step(input) else {
-                    // the connection is out of step with its peer
-                    self.phase = Phase::Closed(Close::Shutdown);
-                    return Rx {
-                        consumed: 0,
-                        event: None,
-                    };
+                let s = match d.step(input) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        // the connection is out of step with its peer
+                        npro_core::warn!(
+                            in self.cx,
+                            "the request's chunked body is malformed ({e}): closing"
+                        );
+                        self.phase = Phase::Closed(Close::Shutdown);
+                        return Rx {
+                            consumed: 0,
+                            event: None,
+                        };
+                    }
                 };
                 let body = match s.chunk {
                     Chunk::End => Body::EndDue,
@@ -1094,7 +1222,18 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Server<S> {
             // completed with no answer: C closes.  With no length, the
             // close ends it; short of its length, the peer would take what
             // comes next as the rest of it
-            Settlement::Unanswered | Settlement::Short => {
+            how @ (Settlement::Unanswered | Settlement::Short) => {
+                // the application's doing, not the peer's
+                npro_core::warn!(
+                    in self.cx,
+                    "{}: closing",
+                    match how {
+                        Settlement::Unanswered =>
+                            "the application completed the request without answering it",
+                        Settlement::Short | Settlement::NotYet | Settlement::Done =>
+                            "the application gave less of the answer than the length it declared",
+                    }
+                );
                 self.phase = Phase::Closed(Close::Shutdown);
                 self.settled();
             }

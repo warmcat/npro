@@ -58,6 +58,7 @@
 
 use core::time::Duration;
 
+use npro_core::log::Cx;
 use npro_core::time::Instant;
 
 use crate::Storage;
@@ -505,6 +506,42 @@ pub struct Client<S> {
     timeout: Duration,
     /// How long the connection is kept warm between transactions.
     keep_warm: Duration,
+    /// Where it says what happens to it.
+    cx: Cx,
+}
+
+/// A failure as a log says it: what the server did, in words for
+/// whoever runs the client, where [`Failure`]'s own are C's.
+struct Said {
+    failure: Failure,
+    /// What was awaited of the server when it failed.
+    awaited: &'static str,
+    /// How long the server has to answer.
+    timeout: Duration,
+}
+
+impl core::fmt::Display for Said {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.failure {
+            Failure::Head(r) => write!(f, "the response's head has {}", r.cause()),
+            Failure::NoStatus => f.write_str("the response has no status line"),
+            Failure::TooManyInterims => {
+                write!(f, "more than {INTERIM_LIMIT} interim (1xx) responses came")
+            }
+            Failure::TransferEncoding => {
+                f.write_str("the response has a transfer-encoding that is not chunked alone")
+            }
+            Failure::ContentLength => {
+                f.write_str("the response has a content-length that is not one number")
+            }
+            Failure::Chunked(e) => write!(f, "the response's chunked body is malformed ({e})"),
+            Failure::Closed => write!(f, "the server closed when {}", self.awaited),
+            Failure::TimedOut => write!(f, "{} after {}s", self.awaited, self.timeout.as_secs()),
+            Failure::Unsolicited => {
+                f.write_str("the server sent bytes with no request outstanding")
+            }
+        }
+    }
 }
 
 /// Why [`Client::next`] made no request.
@@ -633,7 +670,29 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Client<S> {
             status: None,
             timeout: RESPONSE_TIMEOUT,
             keep_warm: KEEP_WARM,
+            cx: Cx::none(),
         })
+    }
+
+    /// What happens to the connection is said to `cx` from here
+    /// ([`npro_core::log`](mod@npro_core::log)): what failed the
+    /// response, and how.  Until then nothing is said.
+    pub const fn set_log(&mut self, cx: Cx) {
+        self.cx = cx;
+    }
+
+    /// The connection failed, as `f` says: said, and kept.
+    fn set_failed(&mut self, f: Failure) {
+        npro_core::warn!(
+            in self.cx,
+            "{}: dropped",
+            Said {
+                failure: f,
+                awaited: self.awaited(),
+                timeout: self.timeout
+            }
+        );
+        self.phase = Phase::Failed(f);
     }
 
     /// Makes the next request on a connection kept warm, at `now`, in the
@@ -709,8 +768,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Client<S> {
             return;
         }
         self.own.clear();
-        self.phase = match self.phase {
-            Phase::Idle { .. } => Phase::Closed,
+        match self.phase {
+            Phase::Idle { .. } => {
+                npro_core::debug!(
+                    in self.cx,
+                    "kept warm for {}s with no next request: closing",
+                    self.keep_warm.as_secs()
+                );
+                self.phase = Phase::Closed;
+            }
             Phase::Asking { .. }
             | Phase::Sending { .. }
             | Phase::Uploading { .. }
@@ -719,8 +785,26 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Client<S> {
             | Phase::Done
             | Phase::Closed
             | Phase::Upgraded
-            | Phase::Failed(_) => Phase::Failed(Failure::TimedOut),
-        };
+            | Phase::Failed(_) => self.set_failed(Failure::TimedOut),
+        }
+    }
+
+    /// What was awaited of the server when it failed the connection by
+    /// closing, or by leaving it too long: the one thing, as a log says
+    /// it.
+    const fn awaited(&self) -> &'static str {
+        match self.phase {
+            Phase::Asking { .. } | Phase::Sending { .. } => "the request had not all gone",
+            Phase::Uploading { .. } => "the request's body had not all gone",
+            Phase::Head { .. } => "no response had come",
+            Phase::Body(_) => "the response's body was not whole",
+            // nothing is awaited: not so
+            Phase::Idle { .. }
+            | Phase::Done
+            | Phase::Closed
+            | Phase::Upgraded
+            | Phase::Failed(_) => "nothing was awaited",
+        }
     }
 
     /// Gives back the storage the connection was made in, as
@@ -1040,8 +1124,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Client<S> {
         }
     }
 
-    const fn fail<'a>(&mut self, f: Failure) -> Result<Rx<'a>, Failure> {
-        self.phase = Phase::Failed(f);
+    fn fail<'a>(&mut self, f: Failure) -> Result<Rx<'a>, Failure> {
+        self.set_failed(f);
         Err(f)
     }
 
@@ -1238,7 +1322,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Client<S> {
     /// # Errors
     ///
     /// [`Failure::Closed`] if a body or head was still to come.
-    pub const fn rx_closed<'a>(&mut self) -> Result<Option<Event<'a>>, Failure> {
+    pub fn rx_closed<'a>(&mut self) -> Result<Option<Event<'a>>, Failure> {
         match self.phase {
             Phase::Failed(f) => Err(f),
             Phase::Closed | Phase::Upgraded => Ok(None),
@@ -1255,7 +1339,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Client<S> {
             | Phase::Uploading { .. }
             | Phase::Head { .. }
             | Phase::Body(Body::Length(_) | Body::Chunked(_)) => {
-                self.phase = Phase::Failed(Failure::Closed);
+                self.set_failed(Failure::Closed);
                 Err(Failure::Closed)
             }
         }

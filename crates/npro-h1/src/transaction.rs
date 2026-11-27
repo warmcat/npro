@@ -392,9 +392,18 @@ pub enum Reply {
 /// pending timeout while it lasts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Watch {
-    /// The body's next bytes, or the answer's start:
-    /// `PENDING_TIMEOUT_HTTP_CONTENT`.
-    Content(Instant),
+    /// The body's next bytes: `PENDING_TIMEOUT_HTTP_CONTENT`.
+    Body(Instant),
+    /// The answer's start, due `within` this of when it began to be
+    /// waited for: `PENDING_TIMEOUT_HTTP_CONTENT` with no body to come,
+    /// or the application's own allowance
+    /// ([`Transaction::answer_within`]).
+    Answer {
+        /// When it is due.
+        until: Instant,
+        /// How long that was.
+        within: Duration,
+    },
     /// The body that came is over, and the application has as long as it
     /// takes to begin its answer: C clears the timeout there
     /// (`lws_h1_body_timeout()`), unless the application asked for an
@@ -402,6 +411,44 @@ pub enum Watch {
     App,
     /// The answer, begun, going on: `PENDING_TIMEOUT_HTTP_RESPONSE`.
     Response(Instant),
+}
+
+/// What a transaction was waiting on when its deadline passed, and how
+/// long it had waited: [`Transaction::overdue`].  Displayed, it is what a
+/// log says of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overdue {
+    /// The request's body: no more of it came.
+    Body(Duration),
+    /// The application's answer: it did not begin one.
+    Unanswered(Duration),
+    /// The answer the application gave: none of it went.
+    Unsent(Duration),
+    /// The rest of an answer begun: the peer took no more of it.
+    Stalled(Duration),
+}
+
+impl core::fmt::Display for Overdue {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Body(d) => write!(f, "the request's body stopped coming, for {}s", d.as_secs()),
+            Self::Unanswered(d) => write!(
+                f,
+                "the application did not begin its answer to the request within {}s",
+                d.as_secs()
+            ),
+            Self::Unsent(d) => write!(
+                f,
+                "the answer was ready and the peer took none of it within {}s",
+                d.as_secs()
+            ),
+            Self::Stalled(d) => write!(
+                f,
+                "the peer took nothing of the answer for {}s",
+                d.as_secs()
+            ),
+        }
+    }
 }
 
 /// Whether the transaction is over: [`Transaction::settlement`].
@@ -468,7 +515,14 @@ impl<F: Copy + PartialEq> Transaction<F> {
         Self {
             body,
             reply: Reply::Awaited,
-            watch: Watch::Content(now.saturating_add(t.content)),
+            watch: if body.is_over() {
+                Watch::Answer {
+                    until: now.saturating_add(t.content),
+                    within: t.content,
+                }
+            } else {
+                Watch::Body(now.saturating_add(t.content))
+            },
             allowance: None,
             completed: false,
             head_request,
@@ -494,13 +548,14 @@ impl<F: Copy + PartialEq> Transaction<F> {
         if self.completed || !matches!(self.watch, Watch::Response(_)) {
             if ended {
                 self.watch = match self.allowance {
-                    Some(d) if self.reply == Reply::Awaited => {
-                        Watch::Content(now.saturating_add(d))
-                    }
+                    Some(d) if self.reply == Reply::Awaited => Watch::Answer {
+                        until: now.saturating_add(d),
+                        within: d,
+                    },
                     Some(_) | None => Watch::App,
                 };
             } else if consumed {
-                self.watch = Watch::Content(now.saturating_add(t.content));
+                self.watch = Watch::Body(now.saturating_add(t.content));
             }
         }
     }
@@ -590,7 +645,10 @@ impl<F: Copy + PartialEq> Transaction<F> {
     pub fn answer_within(&mut self, now: Instant, d: Duration) {
         if self.reply == Reply::Awaited {
             self.allowance = Some(d);
-            self.watch = Watch::Content(now.saturating_add(d));
+            self.watch = Watch::Answer {
+                until: now.saturating_add(d),
+                within: d,
+            };
         }
     }
 
@@ -676,12 +734,42 @@ impl<F: Copy + PartialEq> Transaction<F> {
         }
     }
 
+    /// What is overdue once [`Transaction::next_deadline`] has passed,
+    /// under `t`: the one thing the transaction was waiting on, for a log
+    /// to say.  `None` while it waits on nothing.
+    ///
+    /// ```
+    /// use npro_core::time::Instant;
+    /// use npro_h1::transaction::{Body, Overdue, Timeouts, Transaction};
+    ///
+    /// let t = Timeouts::DEFAULT;
+    /// let txn = Transaction::<()>::new(Body::Over, false, Instant::from_micros(0), &t);
+    /// // no body is to come: it is the application's answer that is waited for
+    /// assert_eq!(txn.overdue(&t), Some(Overdue::Unanswered(t.content)));
+    /// assert_eq!(
+    ///     Overdue::Unanswered(t.content).to_string(),
+    ///     "the application did not begin its answer to the request within 15s"
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn overdue(&self, t: &Timeouts) -> Option<Overdue> {
+        match (self.watch, self.reply) {
+            (Watch::Body(_), _) => Some(Overdue::Body(t.content)),
+            (Watch::Answer { within, .. }, Reply::Awaited) => Some(Overdue::Unanswered(within)),
+            (Watch::Answer { within, .. }, Reply::Payload(_)) => Some(Overdue::Unsent(within)),
+            (Watch::Response(_), _) => Some(Overdue::Stalled(t.response)),
+            (Watch::App, _) => None,
+        }
+    }
+
     /// When the transaction next needs the time, if it is waiting on
     /// anything: see [`Timeouts`].
     #[must_use]
     pub const fn next_deadline(&self) -> Option<Instant> {
         match self.watch {
-            Watch::Content(until) | Watch::Response(until) => Some(until),
+            Watch::Body(until) | Watch::Answer { until, .. } | Watch::Response(until) => {
+                Some(until)
+            }
             Watch::App => None,
         }
     }
