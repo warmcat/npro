@@ -17,6 +17,9 @@
 //!   (the module, for a sink to filter by), who it is about (a
 //!   connection, a listener: C's log context tag), and the message, not
 //!   formatted until a sink writes it;
+//! - [`Cx`]: a log and the tag of one connection, C's `lws_log_cx`, which
+//!   a connection's state machines carry so that each says what happens
+//!   to it where it happens, with everything known there;
 //! - [`Masked`]: text that came from a peer, made fit to be written to a
 //!   log.  Every log site with a peer's bytes goes through it.
 //!
@@ -320,6 +323,96 @@ impl fmt::Debug for Log {
     }
 }
 
+/// Who a record is about, as a value small enough for every state machine
+/// of a connection to carry: a name and the two numbers npro's ids are
+/// made of, `conn 3.1`.  C's log context tag.
+///
+/// ```
+/// use npro_core::log::Tag;
+///
+/// assert_eq!(Tag::new("conn", 3, 1).to_string(), "conn 3.1");
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Tag {
+    name: &'static str,
+    index: u32,
+    generation: u32,
+}
+
+impl Tag {
+    /// The tag of the `generation`th thing to be number `index` of the
+    /// things called `name`.
+    #[must_use]
+    pub const fn new(name: &'static str, index: u32, generation: u32) -> Self {
+        Self {
+            name,
+            index,
+            generation,
+        }
+    }
+}
+
+impl fmt::Display for Tag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}.{}", self.name, self.index, self.generation)
+    }
+}
+
+/// A log and the tag of what speaks to it: what a connection's state
+/// machines are given, so that each says what happens to the connection
+/// at the moment and in the place it happens, where the detail is.  C's
+/// `lws_log_cx`.
+///
+/// A machine made without one has [`Cx::none`], and says nothing.  The
+/// macros take one with `in`:
+///
+/// ```
+/// use npro_core::log::{Cx, Log, Tag};
+///
+/// let cx = Cx::new(Log::none(), Tag::new("conn", 3, 1));
+/// npro_core::warn!(in cx, "the request's head was not whole in {}s", 5);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct Cx {
+    log: Log,
+    tag: Tag,
+}
+
+impl Cx {
+    /// No log: nothing is said.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            log: Log::none(),
+            tag: Tag::new("", 0, 0),
+        }
+    }
+
+    /// What is said goes to `log`, as `tag`'s.
+    #[must_use]
+    pub const fn new(log: Log, tag: Tag) -> Self {
+        Self { log, tag }
+    }
+
+    /// The log.
+    #[must_use]
+    pub const fn log(self) -> Log {
+        self.log
+    }
+
+    /// Whose it is.
+    #[must_use]
+    pub const fn tag(self) -> Tag {
+        self.tag
+    }
+}
+
+impl Default for Cx {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
 /// Text that came from a peer, as it may be written to a log: every byte
 /// that is not printable ASCII shown as `.`, so no control character,
 /// escape sequence or newline of the peer's reaches a terminal or splits
@@ -388,8 +481,9 @@ impl fmt::Display for Masked<'_> {
 /// Says something at a level, to a [`Log`]: `log!(log, level, "..", ..)`,
 /// or `log!(log, level, on tag, "..", ..)` for what is about one
 /// connection or listener, `tag` being anything that is
-/// [`Display`](core::fmt::Display).  The record's target is the module
-/// it is said in.
+/// [`Display`](core::fmt::Display); or `log!(in cx, level, "..", ..)`
+/// with a [`Cx`], which is both.  The record's target is the module it
+/// is said in.
 ///
 /// The sink is asked first: when it does not want the record, neither
 /// the tag nor the message's arguments are evaluated.  A log site
@@ -405,6 +499,14 @@ impl fmt::Display for Masked<'_> {
 /// ```
 #[macro_export]
 macro_rules! log {
+    (in $cx:expr, $level:expr, $($arg:tt)+) => {
+        $crate::log!(
+            $crate::log::Cx::log($cx),
+            $level,
+            on $crate::log::Cx::tag($cx),
+            $($arg)+
+        )
+    };
     ($log:expr, $level:expr, on $tag:expr, $($arg:tt)+) => {
         if $crate::log::Log::enabled($log, $level, ::core::module_path!()) {
             $crate::log::Log::emit(
@@ -441,6 +543,9 @@ macro_rules! log {
 /// ```
 #[macro_export]
 macro_rules! error {
+    (in $cx:expr, $($arg:tt)+) => {
+        $crate::log!(in $cx, $crate::log::Level::Error, $($arg)+)
+    };
     ($log:expr, $($arg:tt)+) => {
         $crate::log!($log, $crate::log::Level::Error, $($arg)+)
     };
@@ -454,6 +559,9 @@ macro_rules! error {
 /// ```
 #[macro_export]
 macro_rules! warn {
+    (in $cx:expr, $($arg:tt)+) => {
+        $crate::log!(in $cx, $crate::log::Level::Warn, $($arg)+)
+    };
     ($log:expr, $($arg:tt)+) => {
         $crate::log!($log, $crate::log::Level::Warn, $($arg)+)
     };
@@ -467,6 +575,9 @@ macro_rules! warn {
 /// ```
 #[macro_export]
 macro_rules! info {
+    (in $cx:expr, $($arg:tt)+) => {
+        $crate::log!(in $cx, $crate::log::Level::Info, $($arg)+)
+    };
     ($log:expr, $($arg:tt)+) => {
         $crate::log!($log, $crate::log::Level::Info, $($arg)+)
     };
@@ -480,6 +591,9 @@ macro_rules! info {
 /// ```
 #[macro_export]
 macro_rules! debug {
+    (in $cx:expr, $($arg:tt)+) => {
+        $crate::log!(in $cx, $crate::log::Level::Debug, $($arg)+)
+    };
     ($log:expr, $($arg:tt)+) => {
         $crate::log!($log, $crate::log::Level::Debug, $($arg)+)
     };
@@ -493,6 +607,9 @@ macro_rules! debug {
 /// ```
 #[macro_export]
 macro_rules! trace {
+    (in $cx:expr, $($arg:tt)+) => {
+        $crate::log!(in $cx, $crate::log::Level::Trace, $($arg)+)
+    };
     ($log:expr, $($arg:tt)+) => {
         $crate::log!($log, $crate::log::Level::Trace, $($arg)+)
     };
@@ -570,6 +687,35 @@ mod tests {
         // and with no sink, nothing at all is
         crate::error!(Log::none(), "{}", look());
         assert_eq!(looked.get(), 1);
+    }
+
+    #[test]
+    fn a_cx_is_a_log_and_whose_it_is() {
+        static KEEP: Keep = Keep::new(Level::Debug);
+        let cx = Cx::new(Log::to(&KEEP), Tag::new("conn", 3, 1));
+        crate::error!(in cx, "one");
+        crate::warn!(in cx, "two {}", 2);
+        crate::info!(in cx, "three");
+        crate::debug!(in cx, "four");
+        crate::trace!(in cx, "not wanted");
+        crate::log!(in cx, Level::Warn, "five");
+        // one made with none says nothing, and evaluates nothing
+        let looked = core::cell::Cell::new(false);
+        crate::error!(in Cx::default(), "{}", {
+            looked.set(true);
+            1
+        });
+        assert!(!looked.get());
+        assert_eq!(
+            KEEP.lines(),
+            [
+                "E npro_core::log::tests: [conn 3.1] one",
+                "W npro_core::log::tests: [conn 3.1] two 2",
+                "I npro_core::log::tests: [conn 3.1] three",
+                "D npro_core::log::tests: [conn 3.1] four",
+                "W npro_core::log::tests: [conn 3.1] five",
+            ]
+        );
     }
 
     #[test]
