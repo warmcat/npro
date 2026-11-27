@@ -29,6 +29,7 @@ use core::mem;
 use core::net::SocketAddr;
 
 use npro_core::close::Close;
+use npro_core::log::Log;
 use npro_core::random::Random;
 use npro_core::time::Instant;
 use npro_h1::client::{self as h1c, Client, Connection, Request, RequestBody, Scheme};
@@ -626,6 +627,33 @@ pub struct Ss<'s, U, S, R, T = NoTls> {
     slots: &'s mut [Slot<U, S, R, T>],
     /// The slot whose stream was told it is gone, to let go of.
     ended: Option<usize>,
+    /// Where what it has to say goes: nowhere, until told.
+    log: Log,
+}
+
+/// Where a connection came from, as a log says it: nothing, for a
+/// socket with no address, a unix domain socket's.
+struct Peer(Option<SocketAddr>);
+
+impl core::fmt::Display for Peer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(peer) => write!(f, " from {peer}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What the record layer has to add to "tls failed", as a log says it.
+struct Detail<'a>(Option<&'a dyn core::fmt::Display>);
+
+impl core::fmt::Display for Detail<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(more) => write!(f, ": {more}"),
+            None => Ok(()),
+        }
+    }
 }
 
 fn check_route(r: &Route<'_>, before: &[Route<'_>]) -> Result<(), RouteError> {
@@ -803,7 +831,32 @@ where
             listeners,
             slots,
             ended: None,
+            log: Log::none(),
         })
+    }
+
+    /// Where what the streams and their connections have to say goes
+    /// from here: each connection accepted, refused and closed, and why
+    /// ([`npro_core::log`](mod@npro_core::log)).  An adapter that carries this as its
+    /// [`Host`] says what it knows there too.  Until this is called,
+    /// nothing is said.
+    ///
+    /// ```
+    /// use npro_core::log::Log;
+    /// # use npro_core::random::SeededRandom;
+    /// # use npro_ss::ss::{Slot, Ss};
+    /// # let mut slots: [Slot<(), Vec<u8>, SeededRandom>; 0] = [];
+    /// # let mut ss = Ss::new(&[], &mut slots).unwrap();
+    /// ss.set_log(Log::none());
+    /// ```
+    pub const fn set_log(&mut self, log: Log) {
+        self.log = log;
+    }
+
+    /// Where what is said goes: [`Ss::set_log`].
+    #[must_use]
+    pub const fn log(&self) -> Log {
+        self.log
     }
 
     /// The listeners, for the adapter to bind each where it says.
@@ -830,6 +883,36 @@ where
     ///
     /// [`AcceptError`], and the adapter closes the socket.
     pub fn accepted(
+        &mut self,
+        now: Instant,
+        listener: ListenerId,
+        tls: Option<T>,
+        peer: Option<SocketAddr>,
+    ) -> Result<ConnId, AcceptError>
+    where
+        U: Default,
+    {
+        let made = self.accept(now, listener, tls, peer);
+        match &made {
+            Ok(conn) => {
+                npro_core::debug!(self.log, on conn, "accepted on {listener}{}", Peer(peer));
+            }
+            // what an operator must hear of: connections are being
+            // turned away
+            Err(why) => {
+                npro_core::warn!(
+                    self.log,
+                    on listener,
+                    "a connection{} was refused: {why}",
+                    Peer(peer)
+                );
+            }
+        }
+        made
+    }
+
+    /// [`Ss::accepted`], without what it says of it.
+    fn accept(
         &mut self,
         now: Instant,
         listener: ListenerId,
@@ -1084,11 +1167,13 @@ where
             return None;
         };
         c.asked = true;
+        let id = ConnId {
+            slot: index,
+            generation: slot.conn_generation,
+        };
+        npro_core::debug!(self.log, on id, "connecting to {}", c.address.as_str());
         Some((
-            ConnId {
-                slot: index,
-                generation: slot.conn_generation,
-            },
+            id,
             Connect {
                 address: c.address.as_str(),
                 tls: c.tls.as_ref().map(Name::as_str),
@@ -1113,6 +1198,7 @@ where
     ///
     /// [`Gone`], if no such connection was asked for.
     pub fn connected(&mut self, now: Instant, id: ConnId, tls: Option<T>) -> Result<(), Gone> {
+        let log = self.log;
         let slot = self.connecting(id)?;
         let Link::Connecting(c) = mem::replace(&mut slot.conn, Link::Lost) else {
             return Err(Gone);
@@ -1126,8 +1212,16 @@ where
             ),
             // not what was asked for: the slot is lost rather than carry
             // a connection with the wrong security
-            (None, Some(_)) | (Some(_), None) => return Err(Gone),
+            (None, Some(_)) | (Some(_), None) => {
+                npro_core::error!(
+                    log,
+                    on id,
+                    "connected with tls where none was asked for, or without where it was: its slot is lost"
+                );
+                return Err(Gone);
+            }
         };
+        npro_core::debug!(log, on id, "connected");
         let mut live = Live {
             driver,
             side: Side::Client,
@@ -1158,6 +1252,8 @@ where
     ///
     /// [`Gone`], if no such connection was asked for.
     pub fn connect_failed(&mut self, _now: Instant, id: ConnId) -> Result<(), Gone> {
+        // why is the adapter's to say: it has the system's error
+        npro_core::debug!(self.log, on id, "could not be connected");
         let slot = self.connecting(id)?;
         let Link::Connecting(c) = mem::replace(&mut slot.conn, Link::Lost) else {
             return Err(Gone);
@@ -1279,6 +1375,20 @@ where
         let Link::Live(mut live) = mem::replace(&mut slot.conn, Link::Lost) else {
             return Err(Gone);
         };
+        match live.driver.ended() {
+            Some(why) if why.is_ordinary() => {
+                npro_core::debug!(self.log, on id, "closed: {why}, {} bytes sent", live.driver.sent());
+            }
+            // what went wrong, with what tls has to say of it if it was
+            // tls: "tls failed" alone leaves an operator guessing
+            Some(why) => npro_core::warn!(
+                self.log,
+                on id,
+                "closed: {why}{}",
+                Detail(live.driver.tls().and_then(RecordLayer::failure))
+            ),
+            None => npro_core::debug!(self.log, on id, "released before it had ended"),
+        }
         // a transaction still open ends with the connection: C's
         // lws_access_log() at close; a request parsed and not told has
         // no one to tell
@@ -1745,6 +1855,10 @@ where
     type Conn = ConnId;
     type Tls = T;
     type Refused = AcceptError;
+
+    fn log(&self) -> Log {
+        self.log
+    }
 
     fn accepted(
         &mut self,
