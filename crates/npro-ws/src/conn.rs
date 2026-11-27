@@ -49,6 +49,7 @@
 
 use core::time::Duration;
 
+use npro_core::log::{Cx, Masked};
 use npro_core::random::{Random, Unavailable};
 use npro_core::time::Instant;
 use npro_core::utf8::Utf8Validator;
@@ -64,6 +65,9 @@ pub const MAX_FRAME: u64 = 0x1000_0000;
 /// without a close frame (`PENDING_FLUSH_STORED_SEND_BEFORE_CLOSE`).  C
 /// fixes each at 5s.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What is said of a mask that could not be drawn.
+const NO_MASK: &str = "the random source gave no mask for a frame";
 
 /// How the connection checks that the peer is still there: C's retry
 /// policy's `secs_since_valid_ping` and `secs_since_valid_hangup`.
@@ -648,6 +652,8 @@ pub struct Ws<P = AsServer> {
     out: Out,
     app: App,
     ext: Ext,
+    /// Where it says what happens to it.
+    cx: Cx,
 }
 
 impl Ws<AsServer> {
@@ -692,7 +698,25 @@ impl<P: Role> Ws<P> {
             out,
             app: App::Idle,
             ext: Ext::None,
+            cx: Cx::none(),
         }
+    }
+
+    /// What happens to the connection is said to `cx` from here
+    /// ([`npro_core::log`](mod@npro_core::log)): what the peer sent that
+    /// it may not and the close it was answered with, a close or a ping
+    /// not answered in time, what failed it.  Until then nothing is said.
+    ///
+    /// ```
+    /// use npro_core::log::Cx;
+    /// use npro_core::time::Instant;
+    /// use npro_ws::conn::Ws;
+    ///
+    /// let mut ws = Ws::server(b"", Instant::from_micros(0));
+    /// ws.set_log(Cx::none());
+    /// ```
+    pub const fn set_log(&mut self, cx: Cx) {
+        self.cx = cx;
     }
 
     /// The connection with permessage-deflate, as negotiated
@@ -792,6 +816,12 @@ impl<P: Role> Ws<P> {
     /// `LWS_HPI_RET_PLEASE_CLOSE_ME`.  The caller takes all of its input,
     /// the rest of the read, which C drops.
     fn refuse<'a>(&mut self, now: Instant, code: u16, reason: &[u8]) -> Rx<'a> {
+        // the reason is our own word for it, C's, sent in the close
+        npro_core::warn!(
+            in self.cx,
+            "the peer sent what ws does not allow ({}): closing with {code}",
+            Masked::text(reason)
+        );
         self.parse = Parse::Refused;
         self.begin_close(now, code, reason);
         Rx {
@@ -1238,7 +1268,9 @@ impl<P: Role> Ws<P> {
         let end = f.fin && left == 0;
         let Ok(inflated) = codec.inflate(end, out) else {
             // C marks the socket unusable: no close goes
-            self.fail();
+            self.fail(format_args!(
+                "permessage-deflate could not inflate what the peer sent"
+            ));
             return Deflated::Dropped;
         };
         let more = left > 0 || codec.owes() || (end && !inflated.done);
@@ -1355,6 +1387,10 @@ impl<P: Role> Ws<P> {
                         Side::Client => matches!(code, 1004..=1006),
                     };
                     if code < 1000 || reserved || (1016..3000).contains(&code) {
+                        npro_core::warn!(
+                            in self.cx,
+                            "the peer closed with {code}, a code it may not send: answering 1002"
+                        );
                         if let Some(b) = self.ctl.buf.get_mut(..2) {
                             b.copy_from_slice(&1002u16.to_be_bytes());
                         }
@@ -1402,7 +1438,7 @@ impl<P: Role> Ws<P> {
             return Ok(());
         }
         let Ok(mask) = self.role.next_mask() else {
-            self.fail();
+            self.fail(format_args!("{NO_MASK}"));
             return Err(SendError::NoMask);
         };
         frame_header(0x80 | Op::of(kind).code(), len, mask, &mut self.out);
@@ -1418,7 +1454,8 @@ impl<P: Role> Ws<P> {
     /// or permessage-deflate did.  Nothing more is read or written, not
     /// even the rest of a frame already going, as C marks the socket
     /// unusable, and it asks to be aborted.
-    const fn fail(&mut self) {
+    fn fail(&mut self, why: core::fmt::Arguments<'_>) {
+        npro_core::warn!(in self.cx, "{why}: dropped");
         self.parse = Parse::Stopped;
         self.out = Out::new();
         self.pong = None;
@@ -1432,7 +1469,7 @@ impl<P: Role> Ws<P> {
     /// `false` if the mask could not be drawn, which fails the connection.
     fn queue_control(&mut self, op: Op, c: &Control) -> bool {
         let Ok(mask) = self.role.next_mask() else {
-            self.fail();
+            self.fail(format_args!("{NO_MASK}"));
             return false;
         };
         control_frame(op, c, mask, &mut self.out);
@@ -1494,12 +1531,14 @@ impl<P: Role> Ws<P> {
                 return None;
             }
             Err(_) => {
-                self.fail();
+                self.fail(format_args!(
+                    "permessage-deflate could not deflate a message"
+                ));
                 return None;
             }
         };
         let Ok(mask) = self.role.next_mask() else {
-            self.fail();
+            self.fail(format_args!("{NO_MASK}"));
             return None;
         };
         // FIN on the last; RSV1 and the opcode on the first, the rest
@@ -1606,12 +1645,36 @@ impl<P: Role> Ws<P> {
     ///   C's `lws_validity_cb()` closes it.
     pub fn deadline_passed(&mut self, now: Instant) {
         match self.closing {
-            Closing::WaitingToSend { until, .. }
-            | Closing::AwaitingAck { until }
-            | Closing::Returned { until, .. }
-            | Closing::Flushing { until } => {
+            Closing::WaitingToSend { until, .. } => {
                 if now >= until {
-                    self.fail();
+                    self.fail(format_args!(
+                        "the peer did not take our close within {}s",
+                        CLOSE_TIMEOUT.as_secs()
+                    ));
+                }
+            }
+            Closing::Flushing { until } => {
+                if now >= until {
+                    self.fail(format_args!(
+                        "the peer did not take the last of what was sent it within {}s",
+                        CLOSE_TIMEOUT.as_secs()
+                    ));
+                }
+            }
+            Closing::AwaitingAck { until } => {
+                if now >= until {
+                    self.fail(format_args!(
+                        "the peer did not answer our close within {}s",
+                        CLOSE_TIMEOUT.as_secs()
+                    ));
+                }
+            }
+            Closing::Returned { until, .. } => {
+                if now >= until {
+                    self.fail(format_args!(
+                        "the peer did not take the answer to its close within {}s",
+                        CLOSE_TIMEOUT.as_secs()
+                    ));
                 }
             }
             Closing::Closed(_) => {}
@@ -1626,8 +1689,14 @@ impl<P: Role> Ws<P> {
                         };
                     }
                 }
-                Check::Hangup { until, .. } => {
+                Check::Hangup { until, v } => {
                     if now >= until {
+                        npro_core::warn!(
+                            in self.cx,
+                            "nothing came from the peer for {}s, a ping unanswered for the last {}s: closing",
+                            v.hangup.as_secs(),
+                            v.hangup.saturating_sub(v.ping).as_secs()
+                        );
                         self.begin_close(now, 1000, b"");
                     }
                 }
