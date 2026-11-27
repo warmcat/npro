@@ -34,6 +34,8 @@ use npro_cli::policy::{self, Policy};
 use npro_cli::random::ProviderRandom;
 use npro_cli::runner::{Identities, Streams, bind_awaiting};
 use npro_cli::tls;
+use npro_core::log::Log;
+use npro_io::log::Stderr;
 use npro_io::threads::{Stop, Workers};
 use npro_ss::id::ListenerId;
 
@@ -48,6 +50,11 @@ serve        serves everything the policy says, until killed
 --policy     the policy file; /etc/npro/policy.json if not given
 -p FRAGMENT  one more layer over the policy: a JSON object, or
              key.path=value, as many times as wanted
+
+What npro has to say of what it is doing goes to stderr: only what
+went wrong, unless the policy's npro.log says more (error, warn,
+info, debug, trace) or nothing (off).  -p npro.log=debug shows each
+connection come and go, and why.
 
 The policy is read in layers, each over the last: what is built in,
 /etc/npro/defaults.json, ~/.config/npro/defaults.json, the policy
@@ -114,11 +121,18 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
         slots,
         workers,
         tasks,
+        log: level,
     } = policy::policy(&merged).map_err(|e| format!("policy: {e}"))?;
     if listeners.is_empty() {
         return Err("policy: no listeners: nothing to serve".into());
     }
     check(&services, listeners).map_err(|e| format!("policy: {e}"))?;
+    // what npro has to say, to stderr at the policy's level: the sink
+    // lives as long as the process, as a logger does
+    let log = level.map_or_else(Log::none, |l| {
+        let sink: &'static Stderr = Box::leak(Box::new(Stderr::new(l)));
+        Log::to(sink)
+    });
     // the logs before the listeners: a log that cannot be opened is
     // refused before a port is taken
     let logs = Logs::open(logs).map_err(|e| e.to_string())?;
@@ -133,24 +147,29 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("cert-dist: {}: {e}", c.name))?;
                 identities.add(c.name, config);
             }
-            Some(Dist::new(
-                d.server.clone(),
-                d.pki.clone(),
-                &names,
-                ProviderRandom::new(),
-            ))
+            Some(
+                Dist::new(
+                    d.server.clone(),
+                    d.pki.clone(),
+                    &names,
+                    ProviderRandom::new(),
+                )
+                .with_log(log),
+            )
         }
     };
     let bound = bind_awaiting(listeners, awaited)
         .map_err(|e| e.to_string())?
-        .with_identities(identities);
+        .with_identities(identities)
+        .with_log(log);
     for name in awaited {
         let id = listeners.iter().position(|l| l.name == *name);
         let there =
             id.and_then(|i| bound.has_certificate(ListenerId::new(u32::try_from(i).unwrap_or(0))));
         if there == Some(false) {
-            eprintln!(
-                "npro: {name}: certificate not there yet; refusing connections until it is distributed"
+            npro_core::warn!(
+                log,
+                "{name}: certificate not there yet; refusing connections until it is distributed"
             );
         }
     }

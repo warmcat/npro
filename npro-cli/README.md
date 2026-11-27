@@ -17,7 +17,7 @@ npro --help | --version
 policy is read in layers, each over the last:
 
 1. what is built in:
-   `{"npro": {"slots": 64, "workers": 2, "tasks": 0, "task-queue": 0}}`;
+   `{"npro": {"slots": 64, "workers": 2, "tasks": 0, "task-queue": 0, "log": "warn"}}`;
 2. `/etc/npro/defaults.json`, if there;
 3. `~/.config/npro/defaults.json`, if there;
 4. `--policy FILE`, or `/etc/npro/policy.json` if none is named (which
@@ -79,7 +79,7 @@ authority come after; nothing here stops them):
     "to-https": { "type": "redirect", "to": "https://example.com", "append-path": true },
     "count":    { "type": "counter", "period": 1000 }
   },
-  "npro": { "slots": 64, "workers": 2, "tasks": 16, "task-queue": 0 },
+  "npro": { "slots": 64, "workers": 2, "tasks": 16, "task-queue": 0, "log": "warn" },
   "cert-dist": {
     "server": "wss://distribution.example.com",
     "ca": "/etc/npro/dist-server-ca.pem",
@@ -152,7 +152,18 @@ authority come after; nothing here stops them):
   lives, and `task-queue`, how many more tasks may wait for one (0:
   none wait, which suits tasks that live as long as their streams).
   Both are 0 unless given, and a policy with a `counter` and no `tasks`
-  is refused.
+  is refused.  `log` is how much of what npro has to say goes to
+  stderr (docs/logging.md): `off`, `error`, `warn`, `info`, `debug` or
+  `trace`, each with those before it.  `warn`, the default, is silent
+  while nothing is wrong: it says a connection refused for want of a
+  slot, tls that failed and what was wrong with it, a connect that
+  failed and why, a certificate that could not be installed.  `info`
+  adds what happens once (each listener, a certificate installed);
+  `debug` each connection as it comes and goes.  `-p npro.log=debug`
+  turns it up for one run.  Each line has its time (UTC), its level's
+  letter, and who it is about:
+  `[2026/11/27 14:03:01:1234] W: [conn 3.1] closed: tls failed: ...`.
+  The access log is separate, per vhost, as above.
 - **cert-dist**: the certificate distribution client, lws'
   `lws-cert-dist-client` as `npro serve` runs it in its own process:
   for each of `certs`, by name, a ws link kept open to `server`

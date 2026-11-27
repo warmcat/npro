@@ -45,7 +45,7 @@
 //!     "to-https": { "type": "redirect", "to": "https://example.com", "append-path": true },
 //!     "chat":     { "type": "counter", "period": 1000 }
 //!   },
-//!   "npro": { "slots": 64, "workers": 2, "tasks": 16, "task-queue": 0 }
+//!   "npro": { "slots": 64, "workers": 2, "tasks": 16, "task-queue": 0, "log": "warn" }
 //! }
 //! ```
 //!
@@ -60,6 +60,7 @@ use std::path::{Path, PathBuf};
 
 use npro_certdist::valid_name;
 use npro_cgi::Script;
+use npro_core::log::Level;
 use npro_files::{Cache, Intermediaries, Mount, Revalidate};
 use npro_h1::server::Config as H1Config;
 use npro_h2::server::Config as H2Config;
@@ -74,7 +75,12 @@ use crate::counter::Counter;
 use crate::front::{Append, Redirect, Service, Services};
 
 /// The lowest layer: what npro does with no policy at all.
-pub const BUILT_IN: &str = r#"{"npro": {"slots": 64, "workers": 2, "tasks": 0, "task-queue": 0}}"#;
+pub const BUILT_IN: &str =
+    r#"{"npro": {"slots": 64, "workers": 2, "tasks": 0, "task-queue": 0, "log": "warn"}}"#;
+
+/// The log's level when the policy names none: what went wrong, and
+/// nothing of what went right, as [`BUILT_IN`] has it.
+const DEFAULT_LOG: Option<Level> = Some(Level::Warn);
 
 /// The system's defaults.
 pub const SYSTEM_DEFAULTS: &str = "/etc/npro/defaults.json";
@@ -383,6 +389,9 @@ pub struct Policy {
     /// How many tasks, threads that live with a stream, may run at
     /// once, and how many more may wait to.
     pub tasks: Tasks,
+    /// What of npro's log goes to stderr: records at this level and
+    /// above, or none of them.
+    pub log: Option<Level>,
 }
 
 /// The certificate distribution client, as the policy's `cert-dist`
@@ -631,16 +640,30 @@ pub fn policy(v: &Value) -> Result<Policy, PolicyError> {
         })
         .unwrap_or_default();
     let npro = top.object("npro")?;
-    let (slots, workers, tasks) = match npro {
+    let (slots, workers, tasks, log) = match npro {
         Some(n) => {
-            n.only(&["slots", "workers", "tasks", "task-queue"])?;
+            n.only(&["slots", "workers", "tasks", "task-queue", "log"])?;
             let tasks = Tasks {
                 threads: n.count("tasks")?.unwrap_or(0),
                 queue: n.count("task-queue")?.unwrap_or(0),
             };
-            (n.count("slots")?, n.count("workers")?, tasks)
+            let log = match n.string("log")? {
+                None => DEFAULT_LOG,
+                Some("off") => None,
+                Some(name) => Some(Level::from_name(name).ok_or_else(|| {
+                    PolicyError::NoSuch {
+                        at: n.path("log"),
+                        name: name.to_owned(),
+                        known: core::iter::once("off")
+                            .chain(Level::ALL.map(Level::name))
+                            .map(str::to_owned)
+                            .collect(),
+                    }
+                })?),
+            };
+            (n.count("slots")?, n.count("workers")?, tasks, log)
         }
-        None => (None, None, Tasks::default()),
+        None => (None, None, Tasks::default(), DEFAULT_LOG),
     };
     // a service whose every stream needs a thread, and none to give it
     if tasks.threads == 0
@@ -664,6 +687,7 @@ pub fn policy(v: &Value) -> Result<Policy, PolicyError> {
         slots: slots.unwrap_or(64),
         workers: workers.unwrap_or(2),
         tasks,
+        log,
     })
 }
 
@@ -1266,6 +1290,40 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "services.c.every: nothing is declared under that name"
+        );
+    }
+
+    #[test]
+    fn the_logs_level_is_read_and_is_warn_unless_said() {
+        let level = |npro: &str| {
+            let text = format!(r#"{{"npro": {npro}}}"#);
+            policy(&parse("t", text.as_bytes()).unwrap()).map(|p| p.log)
+        };
+        assert_eq!(level("{}").unwrap(), Some(Level::Warn));
+        assert_eq!(
+            policy(&parse("t", BUILT_IN.as_bytes()).unwrap())
+                .unwrap()
+                .log,
+            Some(Level::Warn)
+        );
+        assert_eq!(
+            policy(&parse("t", b"{}").unwrap()).unwrap().log,
+            Some(Level::Warn)
+        );
+        assert_eq!(level(r#"{"log": "off"}"#).unwrap(), None);
+        for l in Level::ALL {
+            assert_eq!(
+                level(&format!(r#"{{"log": "{}"}}"#, l.name())).unwrap(),
+                Some(l)
+            );
+        }
+        assert_eq!(
+            level(r#"{"log": "verbose"}"#).unwrap_err().to_string(),
+            "npro.log: no \"verbose\"; there is off, error, warn, info, debug, trace"
+        );
+        assert_eq!(
+            level(r#"{"log": 3}"#).unwrap_err().to_string(),
+            "npro.log: expected a string"
         );
     }
 

@@ -33,6 +33,7 @@ use npro_certdist::{
     Backoff, CONNECT_BACKOFF, INSTALL_BACKOFF, MAX_PEM, PATH, PROTOCOL, Progress, Received,
     Storage, Update, hash, pem, valid_name,
 };
+use npro_core::log::{Log, Masked};
 use npro_core::time::Instant;
 use npro_io::threads::Jobs;
 use npro_io::tls::rustls::RustlsAny;
@@ -140,6 +141,8 @@ pub struct Dist {
     pki: PathBuf,
     links: Vec<Link>,
     random: ProviderRandom,
+    /// Where what the links have to say goes.
+    log: Log,
 }
 
 /// What the front does after a link's event, since the event borrows the
@@ -171,7 +174,17 @@ impl Dist {
                 })
                 .collect(),
             random,
+            log: Log::none(),
         }
+    }
+
+    /// What the links have to say goes to `log`: each going down and
+    /// when it is tried again, each certificate installed or refused.
+    /// Until then, nothing is said.
+    #[must_use]
+    pub const fn with_log(mut self, log: Log) -> Self {
+        self.log = log;
+        self
     }
 
     /// Where `name`'s certificate chain is installed: what a listener
@@ -237,14 +250,11 @@ impl Dist {
         );
         match made {
             Ok(_) => {
-                report(format_args!(
-                    "{}: connecting to {}",
-                    link.name, self.server.address
-                ));
+                npro_core::debug!(self.log, on Named(&link.name), "connecting to {}", self.server.address);
                 link.state = LinkState::Connecting;
             }
             Err(e) => {
-                report(format_args!("{}: cannot connect: {e}", link.name));
+                npro_core::warn!(self.log, on Named(&link.name), "cannot connect: {e}");
                 self.down(i, now, jobs);
             }
         }
@@ -265,11 +275,7 @@ impl Dist {
             (CONNECT_BACKOFF, link.retries.saturating_sub(1))
         };
         let delay = table.delay(count, &mut self.random);
-        report(format_args!(
-            "{}: link down; again in {}s",
-            link.name,
-            delay.as_millis().saturating_add(500) / 1000
-        ));
+        npro_core::warn!(self.log, on Named(&link.name), "link down; again in {}s", delay.as_millis().saturating_add(500) / 1000);
         link.state = LinkState::Down {
             due: Some(now.saturating_add(delay)),
         };
@@ -290,16 +296,13 @@ impl Dist {
             Kind::Rx { data, .. } => self.rx(i, data),
             Kind::NotUpgraded { status } => {
                 if let Some(link) = self.links.get(i) {
-                    report(format_args!(
-                        "{}: the server would not switch: {status}",
-                        link.name
-                    ));
+                    npro_core::warn!(self.log, on Named(&link.name), "the server would not switch: {status}");
                 }
                 Then::Nothing
             }
             Kind::ConnectFailed => {
                 if let Some(link) = self.links.get(i) {
-                    report(format_args!("{}: connect failed", link.name));
+                    npro_core::warn!(self.log, on Named(&link.name), "connect failed");
                 }
                 self.down(i, now, jobs);
                 Then::Nothing
@@ -346,7 +349,7 @@ impl Dist {
         }
         link.retries = 0;
         let Ok(update) = update_storage() else {
-            report(format_args!("{}: no storage for the link", link.name));
+            npro_core::error!(self.log, on Named(&link.name), "no storage for the link");
             return Then::Drop;
         };
         let say = installed_hash(&self.pki, &link.name).map(|h| {
@@ -354,15 +357,11 @@ impl Dist {
             hash::message(&h, &mut m);
             m
         });
-        report(format_args!(
-            "{}: link up{}",
-            link.name,
-            if say.is_some() {
-                ", saying the hash of what is installed"
-            } else {
-                ", nothing installed yet"
-            }
-        ));
+        npro_core::info!(self.log, on Named(&link.name), "link up{}", if say.is_some() {
+            ", saying the hash of what is installed"
+        } else {
+            ", nothing installed yet"
+        });
         link.state = LinkState::Up {
             update: Box::new(update),
             say,
@@ -389,10 +388,7 @@ impl Dist {
             Ok(Progress::More) => return Then::Nothing,
             Ok(Progress::Done { .. }) => {}
             Err(e) => {
-                report(format_args!(
-                    "{}: the server sent what cannot be installed ({e}); dropping the link",
-                    link.name
-                ));
+                npro_core::error!(self.log, on Named(&link.name), "the server sent what cannot be installed ({e}); dropping the link");
                 link.install_failed = true;
                 return Then::Drop;
             }
@@ -400,12 +396,8 @@ impl Dist {
         let outcome = match update.received() {
             Received::Pair => {
                 if update.subdomain() != link.name.as_bytes() {
-                    report(format_args!(
-                        "{}: the server answered for '{}'; installing as '{}'",
-                        link.name,
-                        update.subdomain().escape_ascii(),
-                        link.name
-                    ));
+                    npro_core::warn!(self.log, on Named(&link.name), "the server answered for '{}'; installing as '{}'", Masked::text(update.subdomain()),
+                        link.name);
                 }
                 install(&self.pki, &link.name, update.fullchain(), update.privkey())
             }
@@ -416,19 +408,16 @@ impl Dist {
         match outcome {
             Ok(Installed::Installed) => {
                 link.install_failures = 0;
-                report(format_args!("{}: certificate installed", link.name));
+                npro_core::info!(self.log, on Named(&link.name), "certificate installed");
                 Then::Nothing
             }
             Ok(Installed::Unchanged) => {
                 link.install_failures = 0;
-                report(format_args!("{}: certificate unchanged", link.name));
+                npro_core::debug!(self.log, on Named(&link.name), "certificate unchanged");
                 Then::Nothing
             }
             Err(why) => {
-                report(format_args!(
-                    "{}: not installed: {why}; still serving the previous certificate, fetching again after a backoff",
-                    link.name
-                ));
+                npro_core::error!(self.log, on Named(&link.name), "not installed: {why}; still serving the previous certificate, fetching again after a backoff");
                 link.install_failed = true;
                 Then::Drop
             }
@@ -621,13 +610,13 @@ fn symlink(target: &str, at: &Path) -> std::io::Result<()> {
     fs::copy(at.parent().unwrap_or(Path::new(".")).join(target), at).map(|_| ())
 }
 
-/// What the client has to say: this process' stderr, as C's log is.
-#[expect(
-    clippy::print_stderr,
-    reason = "the client's reports go to the process' stderr, as C's log does; npro has no logger yet"
-)]
-fn report(what: core::fmt::Arguments<'_>) {
-    eprintln!("npro: cert-dist: {what}");
+/// A link, as the log names what is said of it.
+struct Named<'a>(&'a str);
+
+impl core::fmt::Display for Named<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "cert-dist {}", self.0)
+    }
 }
 
 #[cfg(test)]

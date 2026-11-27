@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use npro_core::log::Log;
 use npro_core::time::Instant;
 use npro_h2::settings::Id as SettingId;
 use npro_io::driver::{Buffers, NetBuffers};
@@ -100,6 +101,7 @@ pub struct Bound<'p> {
     sockets: Vec<Listening>,
     certs: Vec<Option<Certs>>,
     identities: Identities,
+    log: Log,
 }
 
 /// The client identities the process connects out with, by name: what a
@@ -189,6 +191,7 @@ pub fn bind_awaiting<'p>(
         sockets,
         certs,
         identities: Identities::new(),
+        log: Log::none(),
     })
 }
 
@@ -226,6 +229,15 @@ impl Bound<'_> {
     #[must_use]
     pub fn with_identities(mut self, identities: Identities) -> Self {
         self.identities = identities;
+        self
+    }
+
+    /// With what the streams, their connections and the adapter have to
+    /// say going to `log` ([`npro_core::log`](mod@npro_core::log)): until then, nothing is
+    /// said.
+    #[must_use]
+    pub const fn with_log(mut self, log: Log) -> Self {
+        self.log = log;
         self
     }
 
@@ -301,7 +313,22 @@ impl Bound<'_> {
                 })
             })
             .collect();
-        let ss: Streams<'_, U> = Ss::new(self.listeners, &mut storage).map_err(RunError::Policy)?;
+        let mut ss: Streams<'_, U> =
+            Ss::new(self.listeners, &mut storage).map_err(RunError::Policy)?;
+        ss.set_log(self.log);
+        for (i, l) in (0..).zip(self.listeners) {
+            npro_core::info!(
+                self.log,
+                on ListenerId::new(i),
+                "{}: listening on {}{}",
+                l.name,
+                l.bind,
+                match l.tls {
+                    Tls::Plain => "",
+                    Tls::Server { .. } => ", tls",
+                }
+            );
+        }
         let maker = Maker {
             certs: Mutex::new(self.certs),
             identities: self.identities,

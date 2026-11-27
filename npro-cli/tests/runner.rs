@@ -21,8 +21,10 @@ mod runner {
     use npro_cli::policy::h2_config;
     use npro_cli::runner::{RunError, Streams, bind};
     use npro_cli::tls::{CHECK_EVERY, CertError, Certs, Offer, Presence};
+    use npro_core::log::{Level, Log};
     use npro_core::time::Instant;
     use npro_h1::server::Config;
+    use npro_io::log::Lines;
     use npro_io::threads::tasks::Tasks;
     use npro_io::threads::{Jobs, Stop, Workers};
     use npro_ss::event::{Filled, Kind, Response};
@@ -301,6 +303,95 @@ mod runner {
             stop.stop();
             server.join().unwrap().unwrap();
         });
+    }
+
+    /// What `said` has, once it has a line with `what` in it.
+    fn said_with(said: &Lines<Vec<u8>>, what: &str) -> String {
+        for _ in 0..500 {
+            let all = said.with(|w| String::from_utf8_lossy(w).into_owned());
+            if all.lines().any(|l| l.contains(what)) {
+                return all;
+            }
+            thread::sleep(core::time::Duration::from_millis(10));
+        }
+        panic!(
+            "{what:?} was not said in 5s: {}",
+            said.with(|w| String::from_utf8_lossy(w).into_owned())
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets: native runs keep it")]
+    fn what_the_server_does_is_said_and_what_went_wrong_with_why() {
+        let (cert, key) = pem_files("said");
+        let listeners = [
+            listener("plain", Tls::Plain),
+            listener("tls", Tls::Server { cert, key }),
+        ];
+        let said: &'static Lines<Vec<u8>> =
+            Box::leak(Box::new(Lines::new(Level::Debug, Vec::new())));
+        let bound = bind(&listeners).unwrap().with_log(Log::to(said));
+        let plain = bound.local_addr(ListenerId::new(0)).unwrap();
+        let tls = bound.local_addr(ListenerId::new(1)).unwrap();
+        let stop = Stop::new();
+        thread::scope(|scope| {
+            let server =
+                scope.spawn(|| bound.serve(4, app, Workers::default(), Tasks::default(), &stop));
+
+            // a request answered: the connection comes and goes, and
+            // nothing is wrong
+            let mut c = TcpStream::connect(plain).unwrap();
+            let from = c.local_addr().unwrap();
+            c.write_all(GET).unwrap();
+            let mut got = Vec::new();
+            c.read_to_end(&mut got).unwrap();
+            answered(&got);
+            drop(c);
+            let all = said_with(said, "] closed: closed, ");
+            let line = |what: &str| {
+                all.lines()
+                    .find(|l| l.contains(what))
+                    .unwrap_or_else(|| panic!("{what:?} not said: {all}"))
+                    .to_owned()
+            };
+            assert!(line("[listener 0] plain: listening on ").contains("] I: "));
+            assert!(line("[listener 1] tls: listening on ").ends_with(", tls"));
+            assert!(line("serving: 2 listeners, ").contains("] D: "));
+            assert!(
+                line(&format!("accepted on listener 0 from {from}")).contains("] D: [conn "),
+                "{all}"
+            );
+            assert!(
+                line("] closed: closed, ").ends_with(&format!(", {} bytes sent", got.len())),
+                "{all}"
+            );
+            // so far, nothing a sink at warn would have heard
+            assert!(!all.contains("] W: ") && !all.contains("] E: "), "{all}");
+
+            // what is not tls, sent to the tls listener: the handshake
+            // fails, and rustls' own account of why is said with it
+            let mut bad = TcpStream::connect(tls).unwrap();
+            bad.write_all(GET).unwrap();
+            // it is closed on: an alert first, or a reset, as it falls
+            let mut rest = Vec::new();
+            drop(bad.read_to_end(&mut rest));
+            let after = said_with(said, "] closed: tls failed");
+            let failed = after
+                .lines()
+                .find(|l| l.contains("] closed: tls failed"))
+                .unwrap();
+            assert!(failed.contains("] W: [conn "), "{failed}");
+            let why = failed.split("closed: tls failed").nth(1).unwrap();
+            assert!(why.starts_with(": ") && why.len() > 8, "{failed}");
+
+            stop.stop();
+            server.join().unwrap().unwrap();
+        });
+        let all = said.with(|w| String::from_utf8_lossy(w).into_owned());
+        assert!(
+            all.lines().last().unwrap().ends_with("] D: stopped"),
+            "{all}"
+        );
     }
 
     #[test]
