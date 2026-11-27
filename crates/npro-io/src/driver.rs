@@ -123,6 +123,68 @@ pub enum Outcome {
     Dropped,
 }
 
+/// Why the connection ended: what there is to say of it in a log, beside
+/// its [`Outcome`].  C says these one by one where they happen
+/// (`lws_close_free_wsi()`'s reason, the timeout's name); here the driver
+/// keeps which it was, for whatever holds it to say.
+///
+/// ```
+/// use npro_io::driver::Why;
+///
+/// assert_eq!(Why::HandshakeTimeout.to_string(), "the tls handshake was not done in time");
+/// assert!(Why::Closed.is_ordinary() && !Why::Tls.is_ordinary());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Why {
+    /// The connection closed it, and what it wrote went.
+    Closed,
+    /// The connection gave it up at once: a deadline of its protocol's
+    /// passed, or it failed.
+    Aborted,
+    /// The socket hung up, or failed.
+    Hangup,
+    /// tls failed: the handshake was refused, the peer is not who it
+    /// must be, a record did not decrypt.  The record layer knows which
+    /// ([`RecordLayer::failure`]).
+    Tls,
+    /// The tls handshake was not done in [`HANDSHAKE_TIMEOUT`].
+    HandshakeTimeout,
+    /// The peer did not take what was written for it in
+    /// [`FLUSH_TIMEOUT`] of the connection closing.
+    Stalled,
+    /// The role named bytes that are in neither of its buffers: a bug of
+    /// npro's own, and the connection is not trusted further.
+    Lost,
+}
+
+impl Why {
+    /// Whether this is how connections end when nothing is wrong: closed
+    /// in order, or the peer simply going.
+    #[must_use]
+    pub const fn is_ordinary(self) -> bool {
+        match self {
+            Self::Closed | Self::Hangup => true,
+            Self::Aborted | Self::Tls | Self::HandshakeTimeout | Self::Stalled | Self::Lost => {
+                false
+            }
+        }
+    }
+}
+
+impl core::fmt::Display for Why {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Closed => "closed",
+            Self::Aborted => "given up by its protocol: a deadline passed, or it failed",
+            Self::Hangup => "the socket hung up",
+            Self::Tls => "tls failed",
+            Self::HandshakeTimeout => "the tls handshake was not done in time",
+            Self::Stalled => "the peer did not take what was written in time",
+            Self::Lost => "its role lost track of its buffers",
+        })
+    }
+}
+
 /// What the driver wants of the adapter now.
 #[derive(Debug)]
 pub enum Want<'d> {
@@ -265,8 +327,8 @@ enum Stage {
     HalfCloseDue,
     /// It half-closed, and reads until the peer's FIN, or `until`.
     HalfClosed { until: Instant },
-    /// Over.
-    Done(Outcome),
+    /// Over, and why.
+    Done(Outcome, Why),
 }
 
 /// A window `start..end` in a buffer.
@@ -457,6 +519,19 @@ impl<S, R, B, T> Driver<S, R, B, T> {
     #[must_use]
     pub const fn sent(&self) -> u64 {
         self.sent
+    }
+
+    /// Why the connection ended, once it has: from when
+    /// [`Driver::want`] says [`Want::Release`].
+    #[must_use]
+    pub const fn ended(&self) -> Option<Why> {
+        match self.stage {
+            Stage::Done(_, why) => Some(why),
+            Stage::Live
+            | Stage::Flushing { .. }
+            | Stage::HalfCloseDue
+            | Stage::HalfClosed { .. } => None,
+        }
     }
 
     /// The record layer, if the connection is over tls: to ask it the
@@ -683,7 +758,7 @@ where
         };
         if found.at == At::Lost {
             // the role gave bytes from neither buffer: not to be trusted
-            self.drop_all();
+            self.drop_all(Why::Lost);
             return false;
         }
         self.found = Some(found);
@@ -740,7 +815,7 @@ where
         self.seal(now);
         self.settle(now);
         let until = match self.stage {
-            Stage::Done(o) => return Want::Release(o),
+            Stage::Done(o, _) => return Want::Release(o),
             Stage::HalfCloseDue => return Want::HalfClose,
             // the connection's own deadlines wait for its transport: the
             // handshake has its own
@@ -760,7 +835,7 @@ where
         let reading = match self.stage {
             Stage::Live => self.fin == Fin::Open,
             Stage::Flushing { .. } | Stage::HalfClosed { .. } => true,
-            Stage::HalfCloseDue | Stage::Done(_) => false,
+            Stage::HalfCloseDue | Stage::Done(..) => false,
         };
         self.rx.compact(self.bufs.rx.as_mut());
         let Self {
@@ -793,7 +868,7 @@ where
     fn open(&mut self, now: Instant) {
         // a connection over has nothing more to open: tls that failed may
         // not even be asked
-        if let Stage::Done(_) = self.stage {
+        if let Stage::Done(..) = self.stage {
             return;
         }
         let Wire::Tls(t) = &mut self.wire else {
@@ -818,7 +893,7 @@ where
                 .get_mut(self.rx.end..)
                 .unwrap_or_default();
             let Ok(o) = t.layer.open(now, net, room) else {
-                self.drop_all();
+                self.drop_all(Why::Tls);
                 return;
             };
             let room = room.len();
@@ -869,7 +944,7 @@ where
                 break;
             }
             let Ok(s) = t.layer.seal(now, plain, room) else {
-                self.drop_all();
+                self.drop_all(Why::Tls);
                 return;
             };
             self.tx.start = self.tx.start.saturating_add(s.taken.min(plain.len()));
@@ -948,7 +1023,7 @@ where
         if self.stage == Stage::Live {
             match self.conn.close() {
                 None => {}
-                Some(Close::Abort) => self.drop_all(),
+                Some(Close::Abort) => self.drop_all(Why::Aborted),
                 Some(close @ (Close::Shutdown | Close::Release)) => {
                     // tls says it is closing, after what was written
                     if let Wire::Tls(t) = &mut self.wire {
@@ -965,19 +1040,19 @@ where
             if self.flushed() {
                 self.stage = match close {
                     Close::Shutdown => Stage::HalfCloseDue,
-                    Close::Release | Close::Abort => Stage::Done(Outcome::Delivered),
+                    Close::Release | Close::Abort => Stage::Done(Outcome::Delivered, Why::Closed),
                 };
             }
         }
     }
 
     /// Ends the connection with what is unwritten dropped.
-    fn drop_all(&mut self) {
+    fn drop_all(&mut self, why: Why) {
         self.tx = Window::default();
         if let Wire::Tls(t) = &mut self.wire {
             t.tx = Window::default();
         }
-        self.stage = Stage::Done(Outcome::Dropped);
+        self.stage = Stage::Done(Outcome::Dropped, why);
     }
 
     /// The adapter read `n` bytes into what [`Driver::want`] offered, at
@@ -1045,14 +1120,14 @@ where
                 }
             }
             // what it waited for
-            Stage::HalfClosed { .. } => self.stage = Stage::Done(Outcome::Delivered),
+            Stage::HalfClosed { .. } => self.stage = Stage::Done(Outcome::Delivered, Why::Closed),
             // the peer may still take what goes, so the flush and the
             // half-close go on; but its FIN comes once, and is kept for
             // half_closed() to find: an adapter whose reader ends at the
             // FIN never reports it again, and the wait for it would run
             // its whole time.  The connection, closing, is not told
             Stage::Flushing { .. } | Stage::HalfCloseDue => self.fin = Fin::Told,
-            Stage::Done(_) => {}
+            Stage::Done(..) => {}
         }
     }
 
@@ -1079,7 +1154,7 @@ where
                     until: now.saturating_add(SHUTDOWN_TIMEOUT),
                 },
                 // the FIN came already: in C the next read says so at once
-                Fin::Seen | Fin::Told => Stage::Done(Outcome::Delivered),
+                Fin::Seen | Fin::Told => Stage::Done(Outcome::Delivered, Why::Closed),
             };
         }
     }
@@ -1104,8 +1179,8 @@ where
         self.let_go();
         let handshaking = self.handshake_due();
         if let Some(until) = handshaking {
-            if now >= until && !matches!(self.stage, Stage::Done(_)) {
-                self.drop_all();
+            if now >= until && !matches!(self.stage, Stage::Done(..)) {
+                self.drop_all(Why::HandshakeTimeout);
                 return;
             }
         }
@@ -1120,16 +1195,16 @@ where
             }
             Stage::Flushing { until, .. } => {
                 if now >= until {
-                    self.drop_all();
+                    self.drop_all(Why::Stalled);
                 }
             }
             Stage::HalfClosed { until } => {
                 if now >= until {
                     // what it wrote went before it half-closed
-                    self.stage = Stage::Done(Outcome::Delivered);
+                    self.stage = Stage::Done(Outcome::Delivered, Why::Closed);
                 }
             }
-            Stage::HalfCloseDue | Stage::Done(_) => {}
+            Stage::HalfCloseDue | Stage::Done(..) => {}
         }
     }
 
@@ -1137,16 +1212,19 @@ where
     /// way.
     pub fn hangup(&mut self, _now: Instant) {
         self.let_go();
-        if let Stage::Done(_) = self.stage {
+        if let Stage::Done(..) = self.stage {
             return;
         }
         let delivered = self.flushed();
-        self.drop_all();
-        self.stage = Stage::Done(if delivered {
-            Outcome::Delivered
-        } else {
-            Outcome::Dropped
-        });
+        self.drop_all(Why::Hangup);
+        self.stage = Stage::Done(
+            if delivered {
+                Outcome::Delivered
+            } else {
+                Outcome::Dropped
+            },
+            Why::Hangup,
+        );
     }
 }
 
@@ -1330,6 +1408,7 @@ mod tests {
             d.want(at(2), &mut nothing()),
             Want::Release(Outcome::Delivered)
         ));
+        assert_eq!(d.ended(), Some(Why::Closed));
     }
 
     #[test]
@@ -1395,6 +1474,7 @@ mod tests {
             d.want(at(15), &mut nothing()),
             Want::Release(Outcome::Delivered)
         ));
+        assert_eq!(d.ended(), Some(Why::Closed));
     }
 
     #[test]
@@ -1411,6 +1491,7 @@ mod tests {
             d.want(at(5), &mut nothing()),
             Want::Release(Outcome::Dropped)
         ));
+        assert_eq!(d.ended(), Some(Why::Stalled));
     }
 
     #[test]
@@ -1429,6 +1510,7 @@ mod tests {
             d.want(at(30), &mut nothing()),
             Want::Release(Outcome::Dropped)
         ));
+        assert_eq!(d.ended(), Some(Why::Aborted));
     }
 
     #[test]
@@ -1615,6 +1697,7 @@ mod tests {
             d.want(T0, &mut nothing()),
             Want::Release(Outcome::Dropped)
         ));
+        assert_eq!(d.ended(), Some(Why::Hangup));
     }
 
     #[test]
@@ -2217,6 +2300,7 @@ mod tls_tests {
             s.want(at, &mut Text(Vec::new())),
             Want::Release(Outcome::Dropped)
         ));
+        assert_eq!(s.ended(), Some(Why::HandshakeTimeout));
     }
 
     #[test]
@@ -2262,6 +2346,7 @@ mod tls_tests {
             s.want(due, &mut src),
             Want::Release(Outcome::Dropped)
         ));
+        assert_eq!(s.ended(), Some(Why::Aborted));
     }
 
     #[test]
@@ -2309,6 +2394,7 @@ mod tls_tests {
             s.want(T0, &mut Text(Vec::new())),
             Want::Release(Outcome::Dropped)
         ));
+        assert_eq!(s.ended(), Some(Why::Tls));
         // failed, the record layer is not asked again, whatever comes
         assert_eq!(s.received(T0, &[DATA, 1, 0]), 3);
         assert!(matches!(

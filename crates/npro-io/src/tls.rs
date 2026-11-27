@@ -92,6 +92,16 @@ pub trait RecordLayer {
     /// Asks for a `close_notify`, to go after the plaintext still to be
     /// sealed: once [`RecordLayer::seal`] has taken all it is given.
     fn close(&mut self);
+
+    /// Why it failed, once [`RecordLayer::open`] or
+    /// [`RecordLayer::seal`] said [`Failed`], as far as it can say: for
+    /// a log, where "tls failed" alone leaves someone guessing between
+    /// an expired certificate, a name that does not match and a peer
+    /// that speaks no tls at all.  `None` from a layer with nothing to
+    /// add.
+    fn failure(&self) -> Option<&dyn core::fmt::Display> {
+        None
+    }
 }
 
 /// No tls: the driver's default, a type with no values, so a driver

@@ -203,6 +203,13 @@ impl RecordLayer for RustlsAny {
             Self::Server(s) => s.close(),
         }
     }
+
+    fn failure(&self) -> Option<&dyn core::fmt::Display> {
+        match self {
+            Self::Client(c) => c.failure(),
+            Self::Server(s) => s.failure(),
+        }
+    }
 }
 
 impl<C: Side> Rustls<C> {
@@ -443,6 +450,14 @@ impl<C: Side> RecordLayer for Rustls<C> {
 
     fn alpn(&self) -> Option<&[u8]> {
         self.conn.alpn()
+    }
+
+    fn failure(&self) -> Option<&dyn core::fmt::Display> {
+        // rustls' own account of it: the alert it sent or was sent, what
+        // was wrong with the peer's certificate
+        self.error
+            .as_ref()
+            .map(|e| -> &dyn core::fmt::Display { e })
     }
 
     fn close(&mut self) {
