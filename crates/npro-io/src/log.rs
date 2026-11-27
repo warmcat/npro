@@ -4,28 +4,42 @@
 //! - [`Stderr`], with the `std` feature: lines to the process' stderr, as
 //!   C's default emit writes them, each with its time and level;
 //! - [`Lines`], with `std`: the same lines to anything that is
-//!   [`Write`], a file say.
+//!   [`Write`], a file say;
+//! - [`ToLog`], with the `log` feature: every record passed to the `log`
+//!   crate's logger, whatever the application installed there, so npro's
+//!   lines come out with the rest of the program's, filtered as it
+//!   filters them.  A program on `tracing` hears them the same way, by
+//!   its `tracing-log` bridge.
 //!
 //! None of them is installed by anything: the application gives one to
 //! what it runs (npro-ss' `Ss::set_log`), and until it does, nothing is
 //! said (docs/logging.md).
 
+#[cfg(feature = "std")]
 extern crate alloc;
 
+#[cfg(feature = "std")]
 use alloc::string::String;
+#[cfg(feature = "std")]
 use core::fmt::Write as _;
+#[cfg(feature = "std")]
 use core::time::Duration;
+#[cfg(feature = "std")]
 use std::io::Write;
+#[cfg(feature = "std")]
 use std::sync::{Mutex, PoisonError};
+#[cfg(feature = "std")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use npro_core::log::{Level, Record, Sink};
+#[cfg(feature = "std")]
 use npro_core::time::Civil;
 
 /// A record as a line, in the form of C's: `[2026/11/27 14:03:01:1234]
 /// W: [conn 3.1] the message`, the time UTC and to a tenth of a
 /// millisecond, the level its letter.  C writes local time; a clock with
 /// no zone to look up is the same on every platform.
+#[cfg(feature = "std")]
 fn line(since_epoch: Duration, record: &Record<'_>) -> String {
     let at = Civil::from_unix(since_epoch.as_secs());
     let mut line = String::new();
@@ -47,6 +61,7 @@ fn line(since_epoch: Duration, record: &Record<'_>) -> String {
 
 /// How long since the epoch it is, by the system's clock; none at all if
 /// the clock is set before it.
+#[cfg(feature = "std")]
 fn since_epoch() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -66,11 +81,13 @@ fn since_epoch() -> Duration {
 /// assert!(log.enabled(Level::Error, "npro_ss::ss"));
 /// assert!(!log.enabled(Level::Info, "npro_ss::ss"));
 /// ```
+#[cfg(feature = "std")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stderr {
     threshold: Level,
 }
 
+#[cfg(feature = "std")]
 impl Stderr {
     /// A sink for records at `threshold` and above.
     #[must_use]
@@ -79,6 +96,7 @@ impl Stderr {
     }
 }
 
+#[cfg(feature = "std")]
 impl Sink for Stderr {
     fn enabled(&self, level: Level, _: &str) -> bool {
         self.threshold.allows(level)
@@ -107,12 +125,14 @@ impl Sink for Stderr {
 /// assert!(wrote.ends_with("] I: [listener 0] listening on [::]:443\n"), "{wrote}");
 /// assert_eq!(wrote.lines().count(), 1);
 /// ```
+#[cfg(feature = "std")]
 #[derive(Debug)]
 pub struct Lines<W> {
     threshold: Level,
     to: Mutex<W>,
 }
 
+#[cfg(feature = "std")]
 impl<W> Lines<W> {
     /// A sink writing records at `threshold` and above to `to`.
     #[must_use]
@@ -130,6 +150,7 @@ impl<W> Lines<W> {
     }
 }
 
+#[cfg(feature = "std")]
 impl<W: Write + Send> Sink for Lines<W> {
     fn enabled(&self, level: Level, _: &str) -> bool {
         self.threshold.allows(level)
@@ -143,7 +164,66 @@ impl<W: Write + Send> Sink for Lines<W> {
     }
 }
 
-#[cfg(test)]
+/// Every record passed to the `log` crate's logger: the application
+/// installs what it likes there (`env_logger`, syslog, the journal), and
+/// npro's records are filtered and written as the rest of the program's
+/// are.  A record's target is its module, `npro_ss::ss`, so
+/// `RUST_LOG=npro_ss=debug` means what it says; its tag goes at the front
+/// of its message, in brackets.  With no logger installed, `log`'s own
+/// default discards them.
+///
+/// ```
+/// use npro_core::log::{Level, Log};
+/// use npro_io::log::ToLog;
+///
+/// static TO_LOG: ToLog = ToLog;
+/// let log = Log::to(&TO_LOG);
+/// // nothing is installed here, so nothing is wanted
+/// assert!(!log.enabled(Level::Error, "npro_io"));
+/// npro_core::error!(log, "said to nobody");
+/// ```
+#[cfg(feature = "log")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToLog;
+
+/// The `log` crate's level for one of npro's: they are the same five.
+#[cfg(feature = "log")]
+const fn theirs(level: Level) -> ::log::Level {
+    match level {
+        Level::Error => ::log::Level::Error,
+        Level::Warn => ::log::Level::Warn,
+        Level::Info => ::log::Level::Info,
+        Level::Debug => ::log::Level::Debug,
+        Level::Trace => ::log::Level::Trace,
+    }
+}
+
+#[cfg(feature = "log")]
+impl Sink for ToLog {
+    fn enabled(&self, level: Level, target: &str) -> bool {
+        let level = theirs(level);
+        level <= ::log::max_level()
+            && ::log::logger().enabled(
+                &::log::Metadata::builder()
+                    .level(level)
+                    .target(target)
+                    .build(),
+            )
+    }
+
+    fn log(&self, record: &Record<'_>) {
+        ::log::logger().log(
+            &::log::Record::builder()
+                .level(theirs(record.level()))
+                .target(record.target())
+                .module_path_static(Some(record.target()))
+                .args(format_args!("{record}"))
+                .build(),
+        );
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use alloc::boxed::Box;

@@ -83,9 +83,9 @@ nostd)
 			# has not; its rustls needs atomic compare-and-swap, for its
 			# Arc, which the M0 and riscv32imc have not
 			if [ "$c" = npro-io ]; then
-				features="--features pmd,rustls"
+				features="--features pmd,rustls,log"
 				if [ "$t" != thumbv7em-none-eabihf ]; then
-					features="--features pmd"
+					features="--features pmd,log"
 				fi
 			fi
 			echo "== $c ($features) for $t"

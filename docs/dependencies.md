@@ -130,6 +130,16 @@ its `Arc`, so not on the M0 or riscv32imc that sai builds for.
 ISC and BSD-3-Clause were admitted with them: both are permissive, as
 MIT is, and ask only that the notice is kept.
 
+The log, npro-io's opt-in `log` feature (decided with Andy, 2026-11-27,
+[logging.md](logging.md)): npro logs to a sink of its own that the
+application gives it, and depends on no logger to do so.  This feature
+is one such sink, `npro_io::log::ToLog`, passing npro's records to the
+logger the application already has.
+
+| crate | used by | feature | why | build script | unsafe | admitted in |
+|---|---|---|---|---|---|---|
+| `log` 0.4 | npro-io | `log` | the Rust ecosystem's logging facade: what an application installs its logger behind (`env_logger`, syslog, the journal), and what `tracing` bridges from, so one sink reaches whichever the application uses.  Doing without it would leave each application to write that sink itself.  Maintained by the rust-lang organisation, actively.  With no features: no `std`, no `kv`, none of its optional dependencies.  `no_std`; MSRV 1.71.  MIT OR Apache-2.0.  It brings nothing with it | none | eight uses: the global logger and maximum level, statics set once and read through atomics | the commit adding `ToLog` |
+
 ### The npro-aws-lc workspace
 
 `npro-aws-lc/` is npro with tls by rustls, its crypto provider aws-lc-rs,

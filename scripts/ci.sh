@@ -47,7 +47,7 @@ for c in npro-core npro-h1 npro-ws npro-h2 npro-io npro-json npro-ss npro-files 
 	features=--all-features
 	# npro-io's std feature is its threads adapter, which no_std has not
 	if [ "$c" = npro-io ]; then
-		features="--features pmd,rustls"
+		features="--features pmd,rustls,log"
 	fi
 	cargo build -p "$c" $features --target thumbv7em-none-eabihf --locked
 done

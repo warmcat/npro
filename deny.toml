@@ -67,6 +67,10 @@ allow = [
 	"subtle",
 	"zeroize",
 	"once_cell",
+
+	# npro's log passed to the application's logger, npro-io's opt-in
+	# log feature
+	"log",
 ]
 
 # A build script runs arbitrary code on the build machine at compile time,

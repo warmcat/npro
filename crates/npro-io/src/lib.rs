@@ -15,9 +15,9 @@
 //!   stack is bound to it by;
 //! - [`host`]: what an adapter drives when it carries many connections by
 //!   id, as npro-ss does;
-//! - `log`, with the `std` feature: sinks for what npro says
-//!   ([`npro_core::log`](mod@npro_core::log)), stderr or anything
-//!   written to;
+//! - `log`, with the `std` or the `log` feature: sinks for what npro
+//!   says ([`npro_core::log`](mod@npro_core::log)), stderr, anything written to, or the
+//!   `log` crate's logger;
 //! - `threads`, with the `std` feature: the first adapter, a host's
 //!   connections over std's sockets, a reader and a writer thread each;
 //!
@@ -33,7 +33,7 @@ extern crate std;
 pub mod conn;
 pub mod driver;
 pub mod host;
-#[cfg(feature = "std")]
+#[cfg(any(feature = "std", feature = "log"))]
 pub mod log;
 pub mod raw;
 #[cfg(feature = "std")]
