@@ -1,7 +1,8 @@
 # Logging
 
-**Built (2026-11-27)**, the first form, as decided with Andy that day;
-what is still open is at the end.  `npro_core::log` is the mechanism,
+**Built (2026-11-27)**, as decided with Andy that day, the protocol
+machines saying what happens to them added the same day; what is still
+open is at the end.  `npro_core::log` is the mechanism,
 `npro_io::log` the sinks that come with it.
 
 When everything goes right nobody wants to see a log.  When something
@@ -43,6 +44,9 @@ pub trait Sink: Sync {
   formatted until a sink writes it.
 - **`Log`** is the handle the crates carry: a `Copy` reference to a
   sink.  `Log::none()` is the default everywhere.
+- **`Cx`** is C's log context: a `Log` and the `Tag` of the thing it is
+  about (`conn 3.1`), which a protocol machine carries so that what it
+  says is under its connection's name.  `Cx::none()` is the default.
 - **The sink is `'static`**, as the `log` crate's logger is.  A handle
   is then a plain value every layer and every thread of an adapter can
   hold, with no lifetime added to their types.  A sink with nothing in
@@ -57,7 +61,8 @@ writes lines stamps them with the wall clock itself.
 A log site is one of the macros, `npro_core::warn!(log, on conn, "closed:
 {why}")` (`error!`, `warn!`, `info!`, `debug!`, `trace!`, and `log!` with
 the level given; `on tag,` is left out for what is about nothing in
-particular).  The macro asks the sink first, and when it does not want
+particular; `warn!(in self.cx, "...")` is the form for what carries a
+`Cx`).  The macro asks the sink first, and when it does not want
 the record, neither the tag nor the message's arguments are evaluated.
 With no sink that is a call returning `false`.
 
@@ -94,7 +99,11 @@ The application chooses one, or writes its own:
   logger installed, `log`'s own default discards.
 
 The sink reaches npro through the host: `Ss::set_log(log)`.  An adapter
-asks its host once (`Host::log`), so one call covers both.  npro-cli's
+asks its host once (`Host::log`), so one call covers both, and npro-ss
+gives each connection it makes a `Cx` of that log and the connection's
+tag (`Conn::set_log`), which goes to whichever protocol the connection
+has and comes to have.  An application driving a protocol machine
+itself calls its `set_log`.  npro-cli's
 runner takes it as `Bound::with_log`, and `npro serve` gives it a
 `Stderr` at the policy's `npro.log` (`off`, `error`, `warn`, `info`,
 `debug`, `trace`; `warn` if not given).
@@ -106,11 +115,16 @@ runner takes it as `Bound::with_log`, and `npro serve` gives it a
 | error | threads adapter | `accept()` failing (once per run of the same failure, not every retry); a connection accepted or made whose socket could not be shared between its threads; a task that panicked, with its message |
 | error | npro-ss | a connection made with tls where none was asked for, or without where it was |
 | warn | npro-ss | a connection refused, and why (no slot free; tls does not fit the listener), with its peer's address |
-| warn | npro-ss | a connection that ended badly, and why: its protocol gave it up; tls failed, with the record layer's own account of it (rustls': the alert, what was wrong with the certificate); the tls handshake not done in time; the peer not taking what was written in time |
+| warn | npro-ss | a connection that ended badly below its protocol, and why: tls failed, with the record layer's own account of it (rustls': the alert, what was wrong with the certificate); the tls handshake not done in time; the peer not taking what was written in time |
+| warn | h1 server | a request refused, what it had that it may not, and the status it was answered with or that it got none; a chunked body that is malformed, and how; a deadline that passed, and which: the head begun and not whole, the body stopped coming, the application not beginning its answer, the peer not taking the answer, each with the seconds it had; the application completing a request unanswered or short of its length |
+| warn | h1 client | what failed the response: what its head had, its framing, a malformed chunked body; the server closing, or leaving it too long, and what was awaited of it then |
+| warn | ws | what the peer sent that ws does not allow, in C's word for it, and the close code it got; a close code the peer may not send; a close not taken, or not answered, in time, and which; nothing from the peer and a ping unanswered; a mask or permessage-deflate failing |
+| warn | h2 server | a connection error, its code and C's reason, as the GOAWAY carries them; what came that is not h2; the peer's GOAWAY with an error, and its code; a stream reset, which, its code and what was wrong; a request a stream refused, with its status; a stream's deadline, as h1 says them; the peer silent past the keep-alive with streams live |
 | warn | threads adapter | a connect that failed, with its address and the system's error; no tls to make for a connect that asked for it |
 | info | threads adapter | accepting again after it failed |
 | info | npro-cli | each listener, its name and where it listens |
-| debug | npro-ss | each connection accepted, with its peer; each closed in order or hung up, with the bytes sent; each connect asked for, made, or not |
+| debug | npro-ss | each connection accepted, with its peer; each closed in order, hung up, or given up by its protocol (which said why), with the bytes sent; each connect asked for, made, or not |
+| debug | the protocols | what ends a connection with nothing wrong: something connecting and saying nothing, idle past its keep-alive, the peer closing mid-request, the peer's GOAWAY in order, the application dropping it |
 | debug | threads adapter | a read or a write that failed, with the system's error; serving, with its threads; stopped |
 
 npro-cli's certificate distribution client says its own through the
@@ -118,37 +132,53 @@ same log, tagged `cert-dist <name>`: a link down and when it is tried
 again, a refusal to switch, a certificate that could not be installed
 (warn and error); link up and certificate installed (info).
 
+A protocol's line is tagged with its connection, and its target is the
+protocol's module:
+
+```
+[2026/11/27 14:03:01:1234] W: [conn 3.1] request refused: more than one Host; answering 400
+[2026/11/27 14:03:09:0412] W: [conn 4.1] the request's body stopped coming, for 15s: dropped
+[2026/11/27 14:03:09:0412] D: [conn 4.1] closed: given up by its protocol, 0 bytes sent
+```
+
 The access log is not this: it is the record of requests, one line
-each, written per vhost by the application (`npro_ss::access`).
+each with its status and the bytes sent, in C's form, written per vhost
+by the application with `npro_ss::access`.  npro-cli's front writes it
+where a vhost's policy has `"access-log": "/path"`; an application with
+its own front writes it itself.
 
 ### Who says what
 
-The host says what it knows, the adapter what only it knows.  npro-ss
-knows which connection, which listener, and why its driver ended; the
-adapter has the `io::Error`.  So a failed connect is the adapter's
-warning and npro-ss' debug line, not two warnings.
+Whoever knows the detail says it, once, and what it says is the one
+thing that happened: not "a deadline passed, or it failed", but which
+deadline, of how many seconds.  The layers above then say no more than
+that the connection is gone, at debug.
 
-Why a connection ended is kept by the driver (`Driver::ended() ->
-Option<Why>`), and what tls has to add by the record layer
-(`RecordLayer::failure()`), so that whatever holds them can say it:
-the driver and the record layer hold no sink themselves.  That is the
-pattern for the protocol crates too (below): a state machine says why
-as a value, and the layer that owns the connection logs it.
+- **A protocol machine** (`npro_h1::server::Server`, `client::Client`,
+  `npro_ws::conn::Ws`, `npro_h2::server::Server`) knows what was wrong
+  with a request, which of its deadlines passed, what the peer sent
+  that it may not.  It carries a `Cx` and says so where it happens.
+  Every path by which one closes a connection has its line; one with
+  none is a bug.
+- **The adapter** has the `io::Error`.  So a failed connect is the
+  adapter's warning and npro-ss' debug line, not two warnings.
+- **npro-ss** knows which connection, which listener, the peer's
+  address, and what ended a connection below its protocol.
+- **The driver and the record layer** hold no log: why the driver ended
+  is a value (`Driver::ended() -> Option<Why>`), and what tls has to add
+  is the record layer's (`RecordLayer::failure()`), which npro-ss
+  writes.  `Why::Aborted` says only that the protocol gave the
+  connection up; the protocol has said why.
 
 ## Open
 
-- **Why a protocol gave a connection up.**  The warning today is
-  "given up by its protocol: a deadline passed, or it failed": the h1
-  server's head refused and for what `Cause`, which deadline passed, an
-  h2 connection error and its code, a ws protocol failure, are known
-  inside npro-h1, npro-h2 and npro-ws and not yet kept where
-  `Driver::ended` can give them.  Each needs its machine to keep its
-  cause as a `Copy` value and `npro_io::conn::Conn` to offer it.  This is
-  the largest gap: it is the question "why did my request get a 400",
-  and the answer is still only on the wire.
-- **Refusals an h1 server answers itself** (400, 413, 431) are not
-  logged: the connection closes in order after the answer, which reads
-  as "closed".  The same change gives these their line.
+- **Which request.**  A refusal's line names its connection (and, on
+  h2, its stream) and what was wrong, not the request's target: for a
+  head refused there may be none to name.  The access log has the
+  target and the status; the two are matched by time.
+- **ws's and h2's reasons are C's words**, the ones sent in the close
+  and the GOAWAY (`client unmasked`, `Zero length window update`):
+  exact, and terse.
 - **Trace.**  Nothing is said at `Trace` yet: per-read, per-frame.
 - **The other services**: npro-files, npro-proxy and npro-cgi say
   nothing yet (a script that could not be run, an origin that could not

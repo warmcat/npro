@@ -556,10 +556,17 @@ function always the application's.  The rules:
 - A log site is one of `npro_core`'s macros, which ask the sink before
   evaluating anything.  A log site may not do work, and nothing may
   depend on its having run.
-- A sans-IO machine holds no sink.  It keeps why it failed as a value
-  (`Driver::ended`, `RecordLayer::failure`), and the layer that owns
-  the connection logs it: the host what it knows, the adapter what only
-  it knows (an `io::Error`), so one failure is one warning.
+- A protocol machine says what happens to its connection itself, where
+  it happens, through the `Cx` it carries (C's `lws_log_cx`: the log
+  and the connection's tag; `set_log`, `warn!(in self.cx, ..)`).  What
+  it says is the one thing that happened, with what it was: never "a
+  deadline passed, or it failed".  A closing path with no line is a bug.
+- One event is one line at warn or above.  Whoever knows the detail
+  says it: the protocol what was wrong with the request, the adapter
+  the `io::Error`, the record layer what tls refused
+  (`RecordLayer::failure`, which the host logs, the record layer having
+  no `Cx`).  The layer above then says only that the connection is
+  gone, at debug.
 - What went wrong is `Warn` or `Error`; a connection coming and going
   in order is `Debug`.  A sink at `Warn` is silent while all is well.
 - A peer's text reaches a log only through `npro_core::log::Masked`.
