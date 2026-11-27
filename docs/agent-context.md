@@ -548,8 +548,22 @@ From C's 2026-10 security audit (each `G-nnn` is in a C commit subject):
 
 ## Logging
 
-npro's library crates log nothing yet; the access log is the one place
-peer text is written.  When there is more:
+npro logs to a sink the application gives it, and to nothing until it
+does (docs/logging.md): `npro_core::log`, with `npro_io::log`'s sinks,
+one of them the `log` crate's logger.  It is C's `lwsl_*` with the emit
+function always the application's.  The rules:
+
+- A log site is one of `npro_core`'s macros, which ask the sink before
+  evaluating anything.  A log site may not do work, and nothing may
+  depend on its having run.
+- A sans-IO machine holds no sink.  It keeps why it failed as a value
+  (`Driver::ended`, `RecordLayer::failure`), and the layer that owns
+  the connection logs it: the host what it knows, the adapter what only
+  it knows (an `io::Error`), so one failure is one warning.
+- What went wrong is `Warn` or `Error`; a connection coming and going
+  in order is `Debug`.  A sink at `Warn` is silent while all is well.
+- A peer's text reaches a log only through `npro_core::log::Masked`.
+  The access log is still the one place a request is written, and:
 
 - a request path is logged without its query, with control and non-ASCII
   bytes masked; a header value is logged as its length alone if it can
@@ -557,7 +571,8 @@ peer text is written.  When there is more:
   urlargs, or has a name the library does not know; ws subprotocol offers
   show only the vhost's own names in clear; cookie values, keys, PEM and
   tokens are never logged or dumped at any level (G-345, G-349 to G-351,
-  G-354).  One helper does it, and every log site goes through it.
+  G-354).  `Masked` is the helper, and every log site goes through it;
+  the header-value rules are for whoever first logs a header.
 - The access log escapes as Apache's `mod_log_config` does, `\` as `\\`
   and DEL and above as `\xhh` (G-342), and one request is always one
   line with its quotes and newline, whatever the peer sent (G-332):
