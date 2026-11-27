@@ -201,6 +201,7 @@ mod log {
         let begun = b"GET / HT";
         io.read.unwrap()[..begun.len()].copy_from_slice(begun);
         ss.read_done(T0, b, begun.len()).unwrap();
+        while ss.poll_event(T0).is_some() {}
         let late = T0.checked_add(Duration::from_secs(3600)).unwrap();
         ss.timer(late, b).unwrap();
         assert!(matches!(ss.want(late, b), Ok(Want::Release(_))));
@@ -210,7 +211,10 @@ mod log {
             SAID.take(),
             [
                 "D npro_ss::ss: [conn 0.2] accepted on listener 0",
-                "W npro_ss::ss: [conn 0.2] closed: given up by its protocol: a deadline passed, or it failed",
+                // its protocol says which deadline, where it passed, under
+                // the connection's own name; that it is gone is no news
+                "W npro_h1::server: [conn 0.2] a request's head was begun and not whole within 10s: dropped",
+                "D npro_ss::ss: [conn 0.2] closed: given up by its protocol, 0 bytes sent",
             ]
         );
 
@@ -248,6 +252,22 @@ mod log {
         assert_eq!(
             SAID.take(),
             ["W npro_ss::ss: [listener 0] a connection was refused: no slot free"]
+        );
+        while ss.poll_event(T0).is_some() {}
+
+        // a request the server answers itself: why it got its 400 is
+        // said by the protocol, under the connection's name
+        let c = ss.accepted(T0, HTTP, None, None).unwrap();
+        let Ok(Want::Io(io)) = ss.want(T0, c) else {
+            panic!("not io");
+        };
+        let request = b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n";
+        io.read.unwrap()[..request.len()].copy_from_slice(request);
+        ss.read_done(T0, c, request.len()).unwrap();
+        while ss.poll_event(T0).is_some() {}
+        assert_eq!(
+            SAID.take(),
+            ["W npro_h1::server: [conn 0.2] request refused: more than one Host; answering 400"]
         );
     }
 }

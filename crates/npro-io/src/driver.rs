@@ -138,8 +138,9 @@ pub enum Outcome {
 pub enum Why {
     /// The connection closed it, and what it wrote went.
     Closed,
-    /// The connection gave it up at once: a deadline of its protocol's
-    /// passed, or it failed.
+    /// The connection's protocol gave it up at once.  Which of its
+    /// deadlines passed, or what failed it, the protocol says itself, to
+    /// the log it was given ([`Conn::set_log`]), as it happens.
     Aborted,
     /// The socket hung up, or failed.
     Hangup,
@@ -175,7 +176,7 @@ impl core::fmt::Display for Why {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             Self::Closed => "closed",
-            Self::Aborted => "given up by its protocol: a deadline passed, or it failed",
+            Self::Aborted => "given up by its protocol",
             Self::Hangup => "the socket hung up",
             Self::Tls => "tls failed",
             Self::HandshakeTimeout => "the tls handshake was not done in time",

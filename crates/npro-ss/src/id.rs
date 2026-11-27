@@ -7,6 +7,8 @@
 
 use core::fmt;
 
+use npro_core::log::Tag;
+
 /// A listener: its place in the policy's list.
 ///
 /// ```
@@ -57,8 +59,17 @@ pub struct ConnId {
     pub(crate) generation: u32,
 }
 
+impl ConnId {
+    /// The connection as a log names it, which is how it is displayed:
+    /// what its protocol says of it carries the same tag as what is said
+    /// of it here.
+    pub(crate) const fn tag(self) -> Tag {
+        Tag::new("conn", self.slot, self.generation)
+    }
+}
+
 impl fmt::Display for ConnId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "conn {}.{}", self.slot, self.generation)
+        self.tag().fmt(f)
     }
 }

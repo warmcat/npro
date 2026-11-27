@@ -29,7 +29,7 @@ use core::mem;
 use core::net::SocketAddr;
 
 use npro_core::close::Close;
-use npro_core::log::Log;
+use npro_core::log::{Cx, Log};
 use npro_core::random::Random;
 use npro_core::time::Instant;
 use npro_h1::client::{self as h1c, Client, Connection, Request, RequestBody, Scheme};
@@ -40,7 +40,7 @@ use npro_h2::frame::StreamId as Sid;
 use npro_h2::server::{AcceptWsError, Event as H2Event, Server as H2Server};
 use npro_h2::settings::Id as SettingId;
 use npro_io::conn::{Conn, Event as ConnEvent, Role, RoleMut, TxTarget};
-use npro_io::driver::{Buffers, Driver, NetBuffers, Parts, Want};
+use npro_io::driver::{Buffers, Driver, NetBuffers, Parts, Want, Why};
 use npro_io::host::{Connect, Host};
 use npro_io::tls::{NoTls, RecordLayer};
 use npro_ws::conn::{self as ws, Ws};
@@ -922,6 +922,7 @@ where
     where
         U: Default,
     {
+        let log = self.log;
         let l = self.listener(listener).ok_or(AcceptError::NoListener)?;
         match (&l.tls, &tls) {
             (Tls::Plain, None) | (Tls::Server { .. }, Some(_)) => {}
@@ -936,7 +937,7 @@ where
         };
         let ConnStorage { h1, bufs, net, h2 } = storage;
         // checked by Ss::new, so not so; if it were, the slot is lost
-        let (conn, h1, h2, stream) = match (&l.h2, &l.tls) {
+        let (mut conn, h1, h2, stream) = match (&l.h2, &l.tls) {
             // h2 from the first byte: the connection carries streams, and
             // is none itself
             (H2::PriorKnowledge(c), Tls::Plain) => {
@@ -967,6 +968,12 @@ where
                 )
             }
         };
+        let id = ConnId {
+            slot: index,
+            generation: slot.conn_generation,
+        };
+        // its protocol says what happens to it itself, under its name
+        conn.set_log(Cx::new(log, id.tag()));
         let alpn = match (&l.h2, &l.tls) {
             (H2::Negotiated(_), Tls::Server { .. }) => Alpn::Unasked,
             (H2::Off | H2::PriorKnowledge(_), _) | (H2::Negotiated(_), Tls::Plain) => Alpn::Asked,
@@ -990,10 +997,7 @@ where
             open: Open::Idle,
         });
         slot.stream = stream;
-        Ok(ConnId {
-            slot: index,
-            generation: slot.conn_generation,
-        })
+        Ok(id)
     }
 
     /// A stream connecting out, to `address` (`unix:/path`, or a host and
@@ -1203,7 +1207,8 @@ where
         let Link::Connecting(c) = mem::replace(&mut slot.conn, Link::Lost) else {
             return Err(Gone);
         };
-        let conn = Conn::h1_client(c.client);
+        let mut conn = Conn::h1_client(c.client);
+        conn.set_log(Cx::new(log, id.tag()));
         let (driver, net) = match (tls, c.tls) {
             (None, None) => (Driver::plain(conn, c.bufs), Spare::Idle(c.net)),
             (Some(layer), Some(_)) => (
@@ -1377,6 +1382,11 @@ where
         };
         match live.driver.ended() {
             Some(why) if why.is_ordinary() => {
+                npro_core::debug!(self.log, on id, "closed: {why}, {} bytes sent", live.driver.sent());
+            }
+            // its protocol said what happened, where it happened, and at
+            // the level that deserves: this is only that it is gone
+            Some(why @ Why::Aborted) => {
                 npro_core::debug!(self.log, on id, "closed: {why}, {} bytes sent", live.driver.sent());
             }
             // what went wrong, with what tls has to say of it if it was
