@@ -101,7 +101,18 @@ const fn of_a_key(m: Member) -> bool {
         | Member::Exp
         | Member::Nbf
         | Member::Iat
-        | Member::Jti => false,
+        | Member::Jti
+        | Member::Enc
+        | Member::Epk
+        | Member::Apu
+        | Member::Apv
+        | Member::EncryptedKey
+        | Member::Iv
+        | Member::Ciphertext
+        | Member::Tag
+        | Member::Aad
+        | Member::Unprotected
+        | Member::Recipients => false,
     }
 }
 
@@ -208,7 +219,18 @@ impl Reader<'_> {
             | Member::Exp
             | Member::Nbf
             | Member::Iat
-            | Member::Jti => return Err(Error::Type(m)),
+            | Member::Jti
+            | Member::Enc
+            | Member::Epk
+            | Member::Apu
+            | Member::Apv
+            | Member::EncryptedKey
+            | Member::Iv
+            | Member::Ciphertext
+            | Member::Tag
+            | Member::Aad
+            | Member::Unprotected
+            | Member::Recipients => return Err(Error::Type(m)),
         }
         Ok(())
     }

@@ -51,6 +51,19 @@ impl Sink for Out<'_> {
     }
 }
 
+/// A sink that counts what is put: how long something will be.
+pub(crate) struct Count(pub(crate) usize);
+
+impl Sink for Count {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or(Error::BufferTooSmall)?;
+        Ok(())
+    }
+}
+
 /// A hash under way: what is written is hashed, and kept nowhere.
 pub(crate) struct Hashing<H>(pub(crate) H);
 

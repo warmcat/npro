@@ -1,9 +1,8 @@
 //! A JWS's protected header (RFC 7515 4): C's `lws_jws_parse_jose()`.
 
-use npro_core::base64::{DecodeError, url};
 use npro_json::{Config, Event, Parser, Storage};
 
-use crate::json::{feed, finish};
+use crate::json::parse_b64;
 use crate::jwa::Signing;
 use crate::jwk::KID_MAX;
 use crate::out::{self, Sink};
@@ -17,7 +16,7 @@ pub const PROTECTED_MAX: usize = 4096;
 /// The longest `typ` or `cty` npro takes.
 pub const TYPE_MAX: usize = 128;
 
-/// What a JWS's header says besides its algorithm, of what npro reads:
+/// What a JOSE header says besides its algorithms, of what npro reads:
 /// which key (`kid`), what the whole is (`typ`) and what its payload is
 /// (`cty`).
 ///
@@ -45,7 +44,8 @@ impl<'s> Header<'s> {
         }
     }
 
-    /// With `kid`: the name of the key that signs.
+    /// With `kid`: the name of the key that signs, or that a JWE is
+    /// encrypted to.
     #[must_use]
     pub const fn with_kid(mut self, kid: &'s str) -> Self {
         self.kid = Some(kid);
@@ -66,7 +66,8 @@ impl<'s> Header<'s> {
         self
     }
 
-    /// `kid`: which key signed, as whoever signed names it.
+    /// `kid`: which key signed, or decrypts, as whoever made it names
+    /// it.
     #[must_use]
     pub const fn kid(&self) -> Option<&'s str> {
         self.kid
@@ -232,7 +233,18 @@ impl Reader<'_> {
                 | Member::Exp
                 | Member::Nbf
                 | Member::Iat
-                | Member::Jti,
+                | Member::Jti
+                | Member::Enc
+                | Member::Epk
+                | Member::Apu
+                | Member::Apv
+                | Member::EncryptedKey
+                | Member::Iv
+                | Member::Ciphertext
+                | Member::Tag
+                | Member::Aad
+                | Member::Unprotected
+                | Member::Recipients,
                 _,
             ) => return Err(Error::Shape),
         }
@@ -268,9 +280,6 @@ impl Reader<'_> {
         Ok(())
     }
 }
-
-/// How much header text is decoded at a time: whole groups of four.
-const PIECE: usize = 64;
 
 /// A header that was read: its algorithm, and where in the store its
 /// strings are.
@@ -330,21 +339,7 @@ pub(crate) fn scan(
         typ: None,
         cty: None,
     };
-    let mut take = |event: Event<'_>| reader.take(event);
-    for piece in protected.chunks(PIECE) {
-        let mut json = [0u8; 48];
-        let n = match url::decode(piece, &mut json) {
-            Ok(n) => n,
-            Err(
-                DecodeError::Symbol(_)
-                | DecodeError::Length
-                | DecodeError::Trailing
-                | DecodeError::BufferTooSmall,
-            ) => return Err(Error::Encoding(M)),
-        };
-        feed(&mut parser, json.get(..n).unwrap_or_default(), &mut take)?;
-    }
-    finish(&mut parser, &mut take)?;
+    parse_b64(&mut parser, protected, M, |event| reader.take(event))?;
     match reader.state {
         State::Done => {}
         State::Start | State::Members | State::Value(_) | State::Skip { .. } => {

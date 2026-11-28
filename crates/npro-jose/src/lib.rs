@@ -1,8 +1,9 @@
 //! npro-jose: JOSE for npro, sans-IO.
 //!
 //! JSON Web Keys (RFC 7517, [`jwk`]), signatures over them (RFC 7515,
-//! [`jws`]) and tokens (RFC 7519, [`jwt`]) so far; encryption is built
-//! on them next.  It is C's `lib/jose`, over
+//! [`jws`]), tokens (RFC 7519, [`jwt`]) and encryption to them (RFC
+//! 7516, [`jwe`]), by the algorithms of RFC 7518 ([`jwa`]).  It is C's
+//! `lib/jose`, over
 //! [`npro_gencrypto`]'s traits as that is over `lws_gen*`: nothing here
 //! knows which crypto library is behind them, and with
 //! [`npro_gencrypto::NoCrypto`] everything that needs none still works,
@@ -48,8 +49,10 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod flat;
 mod json;
 pub mod jwa;
+pub mod jwe;
 pub mod jwk;
 pub mod jws;
 pub mod jwt;

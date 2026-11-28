@@ -1,0 +1,1 @@
+{"alg":"ECDH-ES","enc":"A128GCM","epk":{"kid":"e","x5c":[["AA"],{"a":[]}],"y":"paWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaU","crv":"P-256","x":"paWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaU","kty":"EC","d":"AA"}}

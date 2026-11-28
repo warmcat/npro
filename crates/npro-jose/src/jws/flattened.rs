@@ -5,147 +5,28 @@
 //! It is the same three texts, so it is read by making the compact form
 //! of it, and written from one.
 
-use npro_json::{Config, Event, Parser, Storage};
+use npro_json::Storage;
 
 use super::Compact;
-use crate::json::parse;
+use crate::flat::{self, Needed, Part};
 use crate::out::{self, Out, Sink};
 use crate::{Error, Member};
 
-/// Where in `out` a part is, with the dot before it.
-#[derive(Clone, Copy)]
-struct Span {
-    at: usize,
-    len: usize,
-}
-
-/// Where in the object the parse is.
-#[derive(Clone, Copy)]
-enum State {
-    /// Before it.
-    Start,
-    /// Among its members: a name or its end is next.
-    Members,
-    /// The value of one of the three parts is next.
-    Value(Part),
-    /// In the value of a member npro does not read, this many containers
-    /// down.
-    Skip { nesting: u8 },
-    /// After it.
-    Done,
-}
-
-/// One of the three parts.
-#[derive(Clone, Copy)]
-enum Part {
-    Protected,
-    Payload,
-    Signature,
-}
-
-impl Part {
-    const fn member(self) -> Member {
-        match self {
-            Self::Protected => Member::Protected,
-            Self::Payload => Member::Payload,
-            Self::Signature => Member::Signature,
-        }
-    }
-}
-
-/// The parts being gathered into `out`, each after a dot, in the order
-/// they come.
-struct Reader<'r> {
-    out: &'r mut [u8],
-    used: usize,
-    state: State,
-    protected: Option<Span>,
-    payload: Option<Span>,
-    signature: Option<Span>,
-}
-
-impl Reader<'_> {
-    fn keep(&mut self, text: &str) -> Result<Span, Error> {
-        let at = self.used;
-        let len = text.len().checked_add(1).ok_or(Error::BufferTooSmall)?;
-        let end = at.checked_add(len).ok_or(Error::BufferTooSmall)?;
-        let room = self.out.get_mut(at..end).ok_or(Error::BufferTooSmall)?;
-        let (dot, rest) = room.split_first_mut().ok_or(Error::BufferTooSmall)?;
-        *dot = b'.';
-        rest.copy_from_slice(text.as_bytes());
-        self.used = end;
-        Ok(Span { at, len })
-    }
-
-    fn take(&mut self, event: Event<'_>) -> Result<(), Error> {
-        match (self.state, event) {
-            (State::Start, Event::ObjectStart) => self.state = State::Members,
-            (State::Members, Event::Name(name)) => {
-                self.state = match name {
-                    "protected" => State::Value(Part::Protected),
-                    "payload" => State::Value(Part::Payload),
-                    "signature" => State::Value(Part::Signature),
-                    // the general serialization: one payload under
-                    // several signatures, which C has not either
-                    "signatures" => return Err(Error::Unsupported(Member::Signatures)),
-                    // `header` among them: what is not signed says
-                    // nothing that is believed, so it is not read
-                    _ => State::Skip { nesting: 0 },
-                };
-            }
-            (State::Members, Event::ObjectEnd) => self.state = State::Done,
-            (State::Start | State::Done | State::Members, _) => return Err(Error::Shape),
-            (State::Value(part), Event::String(text)) => {
-                let span = Some(self.keep(text)?);
-                match part {
-                    Part::Protected => self.protected = span,
-                    Part::Payload => self.payload = span,
-                    Part::Signature => self.signature = span,
-                }
-                self.state = State::Members;
-            }
-            (State::Value(part), _) => return Err(Error::Type(part.member())),
-            (State::Skip { nesting }, Event::ObjectStart | Event::ArrayStart) => {
-                self.state = State::Skip {
-                    nesting: nesting.checked_add(1).ok_or(Error::Shape)?,
-                };
-            }
-            (State::Skip { nesting }, Event::ObjectEnd | Event::ArrayEnd) => {
-                let nesting = nesting.checked_sub(1).ok_or(Error::Shape)?;
-                self.state = if nesting == 0 {
-                    State::Members
-                } else {
-                    State::Skip { nesting }
-                };
-            }
-            (State::Skip { nesting: 0 }, _) => self.state = State::Members,
-            (State::Skip { .. }, _) => {}
-        }
-        Ok(())
-    }
-}
-
-/// Puts the parts, which are in `out` in the order they came, in the
-/// order they were asked for: each is moved to behind those before it.
-fn arrange(out: &mut [u8], order: &mut [Span]) -> Result<(), Error> {
-    let mut done = 0usize;
-    let mut rest = order;
-    while let Some((first, later)) = rest.split_first_mut() {
-        let end = first.at.checked_add(first.len).ok_or(Error::Shape)?;
-        out.get_mut(done..end)
-            .ok_or(Error::Shape)?
-            .rotate_right(first.len);
-        // what was before it is now after it
-        for other in later.iter_mut() {
-            if other.at < first.at {
-                other.at = other.at.checked_add(first.len).ok_or(Error::Shape)?;
-            }
-        }
-        done = done.checked_add(first.len).ok_or(Error::Shape)?;
-        rest = later;
-    }
-    Ok(())
-}
+/// A JWS's parts, in the compact form's order.
+const PARTS: [Part; 3] = [
+    Part {
+        member: Member::Protected,
+        needed: Needed::Yes,
+    },
+    Part {
+        member: Member::Payload,
+        needed: Needed::Yes,
+    },
+    Part {
+        member: Member::Signature,
+        needed: Needed::Yes,
+    },
+];
 
 impl<'t> Compact<'t> {
     /// The JWS that the flattened JSON `json` is, made compact in `out`,
@@ -184,32 +65,11 @@ impl<'t> Compact<'t> {
         out: &'t mut [u8],
         scratch: Storage<&mut [u8]>,
     ) -> Result<Self, Error> {
-        let mut parser = Parser::new(scratch, Config::new()).map_err(|_| Error::Scratch)?;
-        let mut reader = Reader {
-            out: &mut *out,
-            used: 0,
-            state: State::Start,
-            protected: None,
-            payload: None,
-            signature: None,
-        };
-        parse(&mut parser, json, |event| reader.take(event))?;
-        match reader.state {
-            State::Done => {}
-            State::Start | State::Members | State::Value(_) | State::Skip { .. } => {
-                return Err(Error::Json(npro_json::ErrorKind::Incomplete));
-            }
-        }
-        let used = reader.used;
-        let mut order = [
-            reader.protected.ok_or(Error::Missing(Member::Protected))?,
-            reader.payload.ok_or(Error::Missing(Member::Payload))?,
-            reader.signature.ok_or(Error::Missing(Member::Signature))?,
-        ];
-        arrange(out, &mut order)?;
-        // all but the first part's dot
+        // the general serialization, one payload under several
+        // signatures, C has not either
+        let used = flat::compact(json, out, scratch, &PARTS, &[Member::Signatures])?;
         let out: &'t [u8] = out;
-        Self::parse(out.get(1..used).ok_or(Error::Shape)?)
+        Self::parse(out.get(..used).ok_or(Error::Shape)?)
     }
 
     /// The JWS as flattened JSON, to the front of `out`: how long it is.
@@ -254,10 +114,7 @@ impl<'t> Compact<'t> {
             out::string(to, m.name())?;
             to.put(b":")?;
             // base64url's alphabet, which needs no escaping
-            if !part
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            {
+            if !flat::is_base64url(part) {
                 return Err(Error::Encoding(m));
             }
             to.put(b"\"")?;

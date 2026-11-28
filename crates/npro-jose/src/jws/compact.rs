@@ -10,7 +10,7 @@ use npro_json::Storage;
 use super::header::{self, Header};
 use super::key::{Signer, Verifier};
 use crate::jwa::Signing;
-use crate::out::{B64, Out, Sink, b64_in_place};
+use crate::out::{B64, Count, Out, Sink, b64_in_place};
 use crate::{Error, Member};
 
 /// A compact JWS, taken apart and nothing more: none of it is decoded,
@@ -190,17 +190,6 @@ pub fn compact_len<C: Crypto>(
     header: &Header<'_>,
     payload_len: usize,
 ) -> Option<usize> {
-    /// Counts what is written.
-    struct Count(usize);
-    impl Sink for Count {
-        fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .ok_or(Error::BufferTooSmall)?;
-            Ok(())
-        }
-    }
     let mut json = Count(0);
     header.write(signer.alg(), &mut json).ok()?;
     url::encoded_len(json.0)?

@@ -4,8 +4,8 @@ use core::fmt;
 
 use npro_gencrypto::KeyError;
 
-/// A member of a JWK, of a JWK Set, of a JOSE header, of a JWS or of a
-/// JWT's claims, that an [`Error`] is about.
+/// A member of a JWK, of a JWK Set, of a JOSE header, of a JWS, of a
+/// JWE or of a JWT's claims, that an [`Error`] is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Member {
     /// `kty`, the key's type.
@@ -79,11 +79,33 @@ pub enum Member {
     Iat,
     /// `jti`, a JWT's claim: its own name.
     Jti,
+    /// `enc`, a JWE header's: the content encryption.
+    Enc,
+    /// `epk`, a JWE header's: the sender's key for the agreement.
+    Epk,
+    /// `apu`, a JWE header's: what the agreement knows of the sender.
+    Apu,
+    /// `apv`, a JWE header's: what the agreement knows of the recipient.
+    Apv,
+    /// `encrypted_key`, a JWE's: the content key, encrypted, the second part of a compact one.
+    EncryptedKey,
+    /// `iv`, a JWE's: the third part.
+    Iv,
+    /// `ciphertext`, a JWE's: the fourth part.
+    Ciphertext,
+    /// `tag`, a JWE's: the fifth part.
+    Tag,
+    /// `aad`, a JWE's in JSON: more that is authenticated.
+    Aad,
+    /// `unprotected`, a JWE's in JSON: a header nothing authenticates.
+    Unprotected,
+    /// `recipients`, a JWE's in the general serialization: one for each recipient.
+    Recipients,
 }
 
 impl Member {
     /// Every one.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 46] = [
         Self::Kty,
         Self::Kid,
         Self::Use,
@@ -119,6 +141,17 @@ impl Member {
         Self::Nbf,
         Self::Iat,
         Self::Jti,
+        Self::Enc,
+        Self::Epk,
+        Self::Apu,
+        Self::Apv,
+        Self::EncryptedKey,
+        Self::Iv,
+        Self::Ciphertext,
+        Self::Tag,
+        Self::Aad,
+        Self::Unprotected,
+        Self::Recipients,
     ];
 
     /// Its name in the JSON.
@@ -160,6 +193,17 @@ impl Member {
             Self::Nbf => "nbf",
             Self::Iat => "iat",
             Self::Jti => "jti",
+            Self::Enc => "enc",
+            Self::Epk => "epk",
+            Self::Apu => "apu",
+            Self::Apv => "apv",
+            Self::EncryptedKey => "encrypted_key",
+            Self::Iv => "iv",
+            Self::Ciphertext => "ciphertext",
+            Self::Tag => "tag",
+            Self::Aad => "aad",
+            Self::Unprotected => "unprotected",
+            Self::Recipients => "recipients",
         }
     }
 }
@@ -224,6 +268,10 @@ pub enum Error {
     /// The signature is not the key's over what was signed.  No more is
     /// said of why.
     Signature,
+    /// A JWE does not decrypt with the key: the content key does not
+    /// unwrap, or what it authenticates is not what was sent.  No more
+    /// is said of why.
+    Decrypt,
     /// A JWT's claim is not what was expected of it: another issuer, or
     /// an audience that is someone else.
     Claim(Member),
@@ -259,6 +307,7 @@ impl fmt::Display for Error {
             Self::Refused(Refusal::Alg) => f.write_str("the key's \"alg\" is another algorithm"),
             Self::Algorithm => f.write_str("not an algorithm accepted, or not one for the key"),
             Self::Signature => f.write_str("the signature does not verify"),
+            Self::Decrypt => f.write_str("does not decrypt"),
             Self::Claim(m) => write!(f, "\"{m}\" is not what is expected"),
             Self::Expired => f.write_str("the token has expired"),
             Self::NotYet => f.write_str("the token is not yet valid"),

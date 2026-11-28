@@ -1,0 +1,1 @@
+Â{"typ":"JWT","cty":"json","kid":"k","alg":"dir","enc":"A256CBC-HS512","jku":"https://x.example/","x5c":["AA",["BB"]],"jwk":{"kty":"oct","k":"AA"},"p2c":4096,"iv":"AA","tag":"AA"}

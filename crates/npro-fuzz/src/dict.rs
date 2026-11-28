@@ -505,6 +505,23 @@ impl Target {
                 d.add_all(["eyJhbGciOiJ", "e30", ".", "=", "1300819380", "1e9", "-1"]);
                 d.add_all(JSON_WORDS);
             }
+            Self::Jwe => {
+                use npro_jose::jwa::{Encryption, KeyManagement, Signing};
+                for m in npro_jose::Member::ALL {
+                    d.add(format!("\"{m}\":"));
+                }
+                d.add_all(KeyManagement::ALL.map(KeyManagement::name));
+                d.add_all(Encryption::ALL.map(Encryption::name));
+                // what is refused: a JWS's algorithm, those npro has not,
+                // compression, an extension
+                d.add_all(Signing::ALL.map(Signing::name));
+                d.add_all(["RSA1_5", "A128GCMKW", "PBES2-HS256+A128KW", "DEF"]);
+                d.add_all(["\"epk\":{\"kty\":\"EC\",\"crv\":\"", "EC", "OKP"]);
+                d.add_all(["P-256", "P-384", "P-521", "X25519"]);
+                // `{"alg":"` and `{}` as a header's text, a dot, padding
+                d.add_all(["eyJhbGciOiJ", "e30", ".", "..", "=", "\"\""]);
+                d.add_all(JSON_WORDS);
+            }
             Self::CertdistUpdate => {
                 d.add_all(CERTDIST_WORDS);
                 d.add_all(JSON_WORDS);

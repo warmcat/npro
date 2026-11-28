@@ -28,6 +28,7 @@ mod h1;
 mod h2;
 mod h2_server;
 mod json;
+mod jwe;
 mod jwk;
 mod jws;
 mod proxy;
@@ -44,6 +45,7 @@ pub use h1::{chunked, h1_request, h1_response, uri};
 pub use h2::h2_hpack;
 pub use h2_server::h2_server;
 pub use json::json;
+pub use jwe::jwe;
 pub use jwk::jwk;
 pub use jws::jws;
 pub use proxy::proxy;
@@ -89,6 +91,9 @@ pub enum Target {
     /// [`jws`]: a JWS, compact and as JSON, its header and a JWT's claims,
     /// as npro-jose reads them.
     Jws,
+    /// [`jwe`]: a JWE, compact and as JSON, and its header, as npro-jose
+    /// reads them.
+    Jwe,
     /// [`ws_server`]: the ws frame parser, as a server.
     WsServer,
     /// [`ws_client`]: the ws frame parser, as a client.
@@ -120,7 +125,7 @@ pub enum Target {
 
 impl Target {
     /// Every target.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Utf8,
         Self::Sha1,
         Self::Base64,
@@ -132,6 +137,7 @@ impl Target {
         Self::Json,
         Self::Jwk,
         Self::Jws,
+        Self::Jwe,
         Self::WsServer,
         Self::WsClient,
         Self::WsPmd,
@@ -160,6 +166,7 @@ impl Target {
             Self::Json => "json",
             Self::Jwk => "jwk",
             Self::Jws => "jws",
+            Self::Jwe => "jwe",
             Self::WsServer => "ws-server",
             Self::WsClient => "ws-client",
             Self::WsPmd => "ws-pmd",
@@ -193,6 +200,7 @@ impl Target {
             Self::Json => json(data),
             Self::Jwk => jwk(data),
             Self::Jws => jws(data),
+            Self::Jwe => jwe(data),
             Self::WsServer => ws_server(data),
             Self::WsClient => ws_client(data),
             Self::WsPmd => ws_pmd(data),
