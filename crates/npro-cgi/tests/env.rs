@@ -173,6 +173,35 @@ mod env {
     }
 
     #[test]
+    fn cookies_that_came_a_field_each_are_one_variable() {
+        let vars = vars_for(
+            Tls::Plain,
+            b"GET /repo/a HTTP/1.1\r\nHost: npro.rs\r\nCookie: a=1\r\nAccept: */*\r\n\
+              Cookie: b=2; c=3\r\n\r\n",
+        )
+        .unwrap();
+        let cookies: Vec<&String> = vars
+            .iter()
+            .filter(|v| v.starts_with("HTTP_COOKIE="))
+            .collect();
+        assert_eq!(cookies, ["HTTP_COOKIE=a=1; b=2; c=3"]);
+        // in C's place among the variables, and none where there is none
+        let at = |name: &str| vars.iter().position(|v| v.starts_with(name));
+        assert!(at("HTTP_HOST=") < at("HTTP_COOKIE=") && at("HTTP_COOKIE=") < at("HTTP_ACCEPT="));
+        let none = vars_for(Tls::Plain, b"GET /repo/a HTTP/1.1\r\nHost: npro.rs\r\n\r\n").unwrap();
+        assert!(!none.iter().any(|v| v.starts_with("HTTP_COOKIE")));
+        // cookies that do not fit refuse the request, as any variable
+        let big = "c".repeat(MAX_ENV / 2);
+        let request = format!(
+            "GET /repo/a HTTP/1.1\r\nHost: npro.rs\r\nCookie: {big}\r\nCookie: {big}\r\n\r\n"
+        );
+        assert_eq!(
+            vars_for(Tls::Plain, request.as_bytes()),
+            Err(EnvError::TooLong)
+        );
+    }
+
+    #[test]
     fn what_does_not_fit_is_refused() {
         let long = "x".repeat(MAX_ENV);
         let request = format!("GET /repo/a?{long} HTTP/1.1\r\nHost: npro.rs\r\n\r\n");

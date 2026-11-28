@@ -36,6 +36,15 @@ const PASSED: [(&[u8], &[u8]); 7] = [
     (b"accept-encoding", b"HTTP_ACCEPT_ENCODING"),
 ];
 
+/// What joining a header's values made.
+#[derive(Clone, Copy)]
+enum Joined {
+    /// Nothing: it had none.
+    Nothing,
+    /// A variable.
+    Variable,
+}
+
 /// Why the environment could not be composed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvError {
@@ -111,7 +120,11 @@ impl Vars {
             v.add(b"PATH_INFO", info)?;
         }
         for (header, name) in PASSED {
-            if let Some(value) = txn.header(header) {
+            if header == b"cookie" {
+                // a client's cookies may each be a field of their own
+                // (RFC 9113 8.2.3): the script has them as one
+                v.add_joined(name, txn.values(header))?;
+            } else if let Some(value) = txn.header(header) {
                 v.add(name, value)?;
             }
         }
@@ -175,6 +188,55 @@ impl Vars {
         self.push(&[0])?;
         self.count = self.count.saturating_add(1);
         Ok(())
+    }
+
+    /// A variable from a header that came as several: its values
+    /// joined by `; `.  None is added if there are none.
+    fn add_joined<'v>(
+        &mut self,
+        name: &[u8],
+        values: impl Iterator<Item = &'v [u8]>,
+    ) -> Result<(), EnvError> {
+        let was = self.len;
+        match self.joined(name, values) {
+            Ok(Joined::Nothing) => Ok(()),
+            Ok(Joined::Variable) => {
+                self.count = self.count.saturating_add(1);
+                Ok(())
+            }
+            Err(e) => {
+                // nothing of a variable not finished is left
+                self.len = was;
+                Err(e)
+            }
+        }
+    }
+
+    fn joined<'v>(
+        &mut self,
+        name: &[u8],
+        values: impl Iterator<Item = &'v [u8]>,
+    ) -> Result<Joined, EnvError> {
+        let mut made = Joined::Nothing;
+        for value in values {
+            if value.contains(&0) {
+                return Err(EnvError::Nul);
+            }
+            match made {
+                Joined::Nothing if self.count >= MAX_VARS => return Err(EnvError::TooLong),
+                Joined::Nothing => {
+                    self.push(name)?;
+                    self.push(b"=")?;
+                }
+                Joined::Variable => self.push(b"; ")?,
+            }
+            self.push(value)?;
+            made = Joined::Variable;
+        }
+        if let Joined::Variable = made {
+            self.push(&[0])?;
+        }
+        Ok(made)
     }
 
     fn push(&mut self, b: &[u8]) -> Result<(), EnvError> {
