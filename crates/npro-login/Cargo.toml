@@ -12,6 +12,7 @@ homepage.workspace     = true
 repository.workspace   = true
 
 [dependencies]
+npro-core.workspace      = true
 npro-gencrypto.workspace = true
 npro-jose.workspace      = true
 npro-json                = { path = "../npro-json", version = "0.0.2" }

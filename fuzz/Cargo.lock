@@ -189,6 +189,7 @@ version = "0.0.2"
 name = "npro-login"
 version = "0.0.2"
 dependencies = [
+ "npro-core",
  "npro-gencrypto",
  "npro-jose",
  "npro-json",

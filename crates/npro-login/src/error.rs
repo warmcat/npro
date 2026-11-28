@@ -64,6 +64,28 @@ pub enum Error {
     /// The token is for something else: its `pur` is not
     /// [`crate::PURPOSE`].
     Purpose,
+    /// The crypto library would not, or has not what was asked of it.
+    Crypto(npro_gencrypto::Error),
+    /// What is written does not fit where it is to go.
+    TooLong,
+    /// An oauth2 client's own details are not ones to send: its urls,
+    /// its id.
+    Client,
+    /// Where a login is to return is not a path on this site.
+    Back,
+    /// What came back from the auth server is not its callback: no
+    /// code, no state, or an argument twice.
+    Callback,
+    /// The auth server sent an error in place of a code: the login
+    /// was refused, or given up.
+    Denied,
+    /// The callback's `iss` is not the auth server.
+    Issuer,
+    /// The callback is for no login begun here by this browser, or
+    /// for one that took too long.
+    State,
+    /// The auth server's answer has no access token to take.
+    Token,
 }
 
 impl fmt::Display for Error {
@@ -79,6 +101,15 @@ impl fmt::Display for Error {
             Self::Missing(c) => write!(f, "\"{c}\" is missing"),
             Self::Unusable(c) => write!(f, "\"{c}\" cannot be used"),
             Self::Purpose => f.write_str("the token is for something else"),
+            Self::Crypto(e) => write!(f, "the crypto library: {e}"),
+            Self::TooLong => f.write_str("it does not fit"),
+            Self::Client => f.write_str("not an oauth2 client's details"),
+            Self::Back => f.write_str("not a path on this site to return to"),
+            Self::Callback => f.write_str("not the auth server's callback"),
+            Self::Denied => f.write_str("the auth server refused the login"),
+            Self::Issuer => f.write_str("the callback is not from the auth server"),
+            Self::State => f.write_str("no login begun here, or one that took too long"),
+            Self::Token => f.write_str("the auth server's answer has no token"),
         }
     }
 }

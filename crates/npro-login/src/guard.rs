@@ -9,6 +9,7 @@ use npro_jose::jwt::{self, Expect, NumericDate};
 use npro_json::Storage;
 
 use crate::cookie;
+use crate::flow::Out;
 use crate::session::{Granted, Level, SUB_MAX, Session};
 use crate::{Claim, Error};
 
@@ -412,6 +413,96 @@ impl<'k, C: Crypto> Guard<'k, C> {
     #[must_use]
     pub const fn cookie(&self) -> &'k str {
         self.config.cookie
+    }
+
+    /// The `Set-Cookie` that makes `token` a browser's session, written
+    /// to `out`: only if `token` is a session now, signed by the key
+    /// and not ended, so nothing an auth server's answer held is
+    /// planted unread (C's lws-oauth2-client plants what `/api/token`
+    /// gave it as it came).  The browser keeps it until the session
+    /// ends, out of scripts' reach, over tls only, and sends it with
+    /// navigations from other sites, which `Lax` allows: a link to a
+    /// guarded page finds its reader logged in.
+    ///
+    /// With `domain` the cookie is every host's under that name, as
+    /// the lws auth server's own is for the sites that share it; with
+    /// none it is the host's that answers.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Token`] if `token` is longer than [`TOKEN_MAX`] or is
+    /// not a compact JWT's characters; what [`Guard::check`] would not
+    /// say of a cookie, why it is no session, [`Error::Key`] and the
+    /// claims' errors; [`Error::Cookie`] if `domain` is not a host's
+    /// name; [`Error::TooLong`] if `out` is too short.
+    pub fn plant<'o>(
+        &self,
+        c: &C,
+        token: &str,
+        domain: Option<&str>,
+        now: NumericDate,
+        work: &mut Work<'_>,
+        out: &'o mut [u8],
+    ) -> Result<&'o str, Error> {
+        let compact = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        if token.len() > TOKEN_MAX || !token.bytes().all(compact) {
+            return Err(Error::Token);
+        }
+        let host = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.');
+        if domain.is_some_and(|d| d.is_empty() || d.len() > 253 || !d.bytes().all(host)) {
+            return Err(Error::Cookie);
+        }
+        // whose service it is does not matter to whether it is one
+        let user = self.user(c, token.as_bytes(), "", now, work)?;
+        let left = user.exp.secs().saturating_sub(now.secs());
+        let mut digits = [0u8; 10];
+        let mut w = Out { buf: out, len: 0 };
+        w.put(self.config.cookie.as_bytes())?;
+        w.put(b"=")?;
+        w.put(token.as_bytes())?;
+        w.put(b"; Path=/")?;
+        if let Some(d) = domain {
+            w.put(b"; Domain=")?;
+            w.put(d.as_bytes())?;
+        }
+        w.put(b"; Max-Age=")?;
+        w.put(decimal(
+            u32::try_from(left).unwrap_or(u32::MAX),
+            &mut digits,
+        ))?;
+        w.put(b"; HttpOnly; Secure; SameSite=Lax")?;
+        let len = w.len;
+        let out: &'o [u8] = out;
+        out.get(..len)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .ok_or(Error::TooLong)
+    }
+
+    /// The `Set-Cookie` that has a browser forget its session: the
+    /// same cookie as [`Guard::plant`] made, `domain` and all, ended.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Cookie`] if `domain` is not a host's name;
+    /// [`Error::TooLong`] if `out` is too short.
+    pub fn forget<'o>(&self, domain: Option<&str>, out: &'o mut [u8]) -> Result<&'o str, Error> {
+        let host = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.');
+        if domain.is_some_and(|d| d.is_empty() || d.len() > 253 || !d.bytes().all(host)) {
+            return Err(Error::Cookie);
+        }
+        let mut w = Out { buf: out, len: 0 };
+        w.put(self.config.cookie.as_bytes())?;
+        w.put(b"=; Path=/")?;
+        if let Some(d) = domain {
+            w.put(b"; Domain=")?;
+            w.put(d.as_bytes())?;
+        }
+        w.put(b"; Max-Age=0; HttpOnly; Secure; SameSite=Lax")?;
+        let len = w.len;
+        let out: &'o [u8] = out;
+        out.get(..len)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .ok_or(Error::TooLong)
     }
 
     /// The user `token` is a live session of, for `service`.

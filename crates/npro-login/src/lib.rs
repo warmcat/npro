@@ -9,8 +9,9 @@
 //! is ([`Who::headers`]), which are C's `lws-login`'s, since what is
 //! behind a guard reads those.
 //!
-//! This much is the guard alone: the flow that gets someone a session
-//! is built on it next.
+//! Getting someone a session is [`flow`]: oauth2's authorization code
+//! grant with PKCE, begun for whoever has none and finished when the
+//! auth server sends them back.
 //!
 //! Nothing here knows a socket or an http server, or which crypto
 //! library verifies: it is given what a request said and the time, and
@@ -54,6 +55,7 @@
 
 pub mod cookie;
 mod error;
+pub mod flow;
 mod guard;
 mod session;
 

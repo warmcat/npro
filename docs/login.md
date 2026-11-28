@@ -147,14 +147,29 @@ session is answered with the 302 to the auth server's
 auth server has registered, `/oauth/callback`, which is the guard's
 too.
 
-- `state`, a verifier and a nonce from the library's random; the
-  pending login kept in a table of declared size, per peer too, for
-  300 s; the nonce in `__Host-auth_oauth_state`.
-- The callback: `iss` must be the auth server (RFC 9207); `state` is
-  used once and compared in constant time, with the cookie's nonce;
-  then the token request, which the front carries over an SS client
-  stream on tls (the runner already makes such connections, for
-  certificate distribution).
+- `state` and a PKCE verifier from the library's random
+  (`flow::begin`).  **The server holds nothing for a login begun**:
+  the verifier, where the browser was going and when the login ends
+  (300 s) are sealed, AES-256-GCM under a key made when the process
+  starts (`flow::Sealing`), with `state` as the data authenticated
+  beside them, and the browser keeps that in
+  `__Host-auth_oauth_state`.  So there is no table for anyone to
+  fill by beginning logins and never returning, and nothing to
+  expire; a restart ends the logins under way, which begin again.
+  Several processes serving one site share a key
+  (`Sealing::from_key`).
+- The callback (`flow::finish`): `iss` must be the auth server (RFC
+  9207); the cookie must open under the key with the callback's
+  `state`, which only the cookie of the browser that began this
+  login does, and not have ended; then the token request, which the
+  front carries over an SS client stream on tls (the runner already
+  makes such connections, for certificate distribution).  Where the
+  browser goes afterwards is what was sealed: a path on this site
+  (not `//host`, not `/\host`), checked going in and coming out.
+- A callback can be taken twice inside its 300 s, the server having
+  nothing to cross it off: the code is the auth server's to refuse
+  the second time (RFC 6749 4.1.2 has it used once), and without the
+  browser's cookie a `state` and code seen in a log open nothing.
 - **The token is verified before it is planted**: signature, `pur`,
   time.  C plants what `/api/token` returned unread.
 - What is not a navigation cannot be sent anywhere: a script's
@@ -205,6 +220,8 @@ party asks for that properly is under "Asked of C".
   `sub`;
 - base64url without padding for `state`, the verifier and the
   challenge, as RFC 7636 has them;
+- what a login begun must remember sealed in the browser's cookie,
+  where C keeps a nonce there and the rest in a JWT in `state`;
 - login's own paths matched as the last segment, exactly;
 - the native SSO post (`.lws-login-sso`), the device flow and its
   waiting room, and the captcha are not here.
@@ -265,9 +282,9 @@ stream to fetch it by.
   signed as the auth server signs them, and tokens the C auth server
   did sign, kept as fixtures with how they were made.
 - **The flow**, in memory: a scripted auth server answering
-  `/api/token`, and every refusal of the callback (no state, a used
-  one, a wrong `iss`, another browser's cookie, a token that does not
-  verify).
+  `/api/token`, and every refusal of the callback (no state, one
+  that took too long, a wrong `iss`, another browser's cookie, a token
+  that does not verify).
 - **Against the lws auth server**, at auth.warmcat.com, reached on
   the LAN (Andy, 2026-11-28): it publishes its key (EC, P-256) at
   `/api/.well-known/jwks.json`.  A run through the flow needs a row in
@@ -290,7 +307,15 @@ stream to fetch it by.
    session a browser got elsewhere; nothing here yet sends one to log
    in.
 2. The flow: the redirect to authorize, `/oauth/callback`, the token
-   request over a client stream, the key from JWKS.
+   request over a client stream, the key from JWKS.  *The crate's
+   part is built (2026-11-28)*: `npro_login::flow`, sans-IO, with
+   `begin` (the redirect and the cookie), `Callback` and `finish`
+   (the token request's form, and where to go back to) and
+   `access_token` (the answer read); its tests with no library, the
+   suite's "the flow" over a backend, and the `login` fuzz target
+   reading answers and callbacks too.  Not yet: the front carrying
+   it (the 302, the callback's route, the token request over a
+   client stream, the session's cookie planted), and JWKS.
 3. What a page asks: the status, the script and stylesheet, logout.
 4. Revocation ("Open").
 5. Against auth.warmcat.com, and then npro.rs' own routes.

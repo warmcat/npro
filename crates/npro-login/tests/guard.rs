@@ -6,6 +6,7 @@
 // held to clippy's rules for tests
 #[cfg(test)]
 mod guard {
+    use npro_core as _;
     use npro_gencrypto::NoCrypto;
     use npro_jose::jwk::{Jwk, Key, Oct, Use};
     use npro_jose::jwt::NumericDate;
