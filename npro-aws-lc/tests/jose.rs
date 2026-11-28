@@ -1,17 +1,21 @@
 //! npro-jose over aws-lc-rs, held to the RFCs by the suite any backend
 //! is (`npro_test::jose`): the thumbprints RFC 7638 and RFC 8037 work
 //! out, RFC 7517's keys signing and verifying as the pairs they are,
-//! RFC 8037's signature, and keys made, written and read back.
+//! RFC 8037's signature, and keys made, written and read back; then a
+//! JWS by every algorithm, RFC 7515's worked examples and what C's
+//! `lws-crypto-jws` signed among them, and a JWT signed and validated.
 
 use npro_aws_lc::crypto::AwsLc;
 use npro_gencrypto::OkpCurve;
 use npro_jose::jwk::Kind;
 use npro_test::jose::{self, Check};
 
-/// What aws-lc-rs has not the crypto for: the two curves of 448 bits.
+/// What aws-lc-rs has not the crypto for: the two curves of 448 bits,
+/// and an RSA private key that is its exponent alone.
 const LACKS: &[Check] = &[
     Check::Generate(Kind::Okp(OkpCurve::Ed448)),
     Check::Generate(Kind::Okp(OkpCurve::X448)),
+    Check::JwsNoCrt,
 ];
 
 #[test]

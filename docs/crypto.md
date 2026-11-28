@@ -1,9 +1,9 @@
 # Generic crypto and JOSE
 
 **Decided (2026-11-28)**, as proposed the day before and settled with
-Andy; built in the stages below, of which the first three are done:
+Andy; built in the stages below, of which the first four are done:
 `npro-gencrypto`, the aws-lc backend with the suite that holds it to
-vectors, and `npro-jose`'s keys.  What is still open is at the end.
+vectors, and `npro-jose`'s keys, signatures and tokens.  What is still open is at the end.
 They come before the login and oauth2 work (ss-design.md, "Login and
 oauth2"), which is built on them.
 
@@ -186,8 +186,24 @@ appears.
   read: nothing here reads a certificate yet, and a key carrying one
   needs scratch for its longest string.  The algorithms' names are
   enums (`jwa`), which the next stages use.
-- **`jws`**: compact and flattened JSON, signed and verified.  General
-  JSON (`signatures[]`) is refused, as in C.
+- **`jws`**, *built (2026-11-28)*: compact and flattened JSON, signed
+  and verified.  General JSON (`signatures[]`) is refused, as in C.
+
+  A key is made ready once, as a `Verifier` or a `Signer`, which is
+  where it is held to what it says it is for and where the library
+  takes it: a guard verifies a token on every request.  A token is
+  taken apart (`Compact::parse`), its header read for the algorithm
+  and the `kid` a key is found by (`Compact::header`), and believed
+  when `Compact::verify` has checked it against a verifier that
+  accepts that algorithm.  The header's JSON is parsed as it is
+  decoded and held nowhere; the payload is decoded into the caller's
+  buffer, where the signature was while it was checked.  Flattened
+  JSON is the same three texts, so it is read by making the compact
+  form of it (`Compact::from_flattened`) and written from one.
+  Signing (`jws::sign`) writes the header as `{"alg":"…"}` and what
+  else it is given (`cty`, `kid`, `typ`, in the order of their names),
+  which with nothing else is C's header and RFC 7515's, so that the
+  RFC's deterministic examples come out byte for byte.
 
   | alg | here | C |
   |---|---|---|
@@ -196,7 +212,7 @@ appears.
   | ES256, ES384, ES512 | yes | yes |
   | EdDSA | Ed25519 | Ed25519, Ed448 where its library has them |
   | PS256, PS384, PS512 | yes | no (`#if 0`, though `genrsa` does PSS) |
-  | none | parsed, never verified | the same |
+  | none | refused when the header is read | parsed, never verified, and signed if asked |
 
 - **`jwe`**: compact and flattened JSON, one recipient, as C.
 
@@ -214,12 +230,16 @@ appears.
   The key management and the content encryption are two steps with the
   content key between them, so every alg goes with every enc; C ties
   key wrap and ECDH-ES to CBC-HS.
-- **`jwt`**: a token signed from claims; validated against a key and
-  the algorithms the caller accepts; the claims' sanity (`iss`, `aud`,
-  `nbf`, `exp`, `sub`, as `lws_jwt_token_sanity()`), with the time
-  passed in; and the `__Host-` cookie C keeps one in, composed and
-  read as text.  The session (`lws_jwt_auth`: grants, `sec`, `did`) is
-  npro-login's.
+- **`jwt`**, *built (2026-11-28)*: a token signed from claims
+  (`jwt::sign`); validated against a verifier (`jwt::validate`, which
+  is `lws_jwt_signed_validate()` then `lws_jwt_token_sanity()`); the
+  registered claims read by structure (`Claims::read`: `iss`, `sub`,
+  `aud` as one or as several, `exp`, `nbf`, `iat`, `jti`) and held to
+  (`Claims::check`), with the time passed in.  What else a payload
+  says (C's `pur`, `csrf`, `ext`) is its application's, which has the
+  verified payload to read.  The `__Host-` cookie C keeps a token in,
+  and the session (`lws_jwt_auth`: grants, `sec`, `did`), are
+  npro-login's: a cookie is http's, and nothing here knows http.
 
 Storage is the caller's, as C's `temp`: what a parse needs at most is
 a `const`, and past it the input is refused.  A key's bytes are put in
@@ -254,11 +274,33 @@ the key text that went through it.
 - **A set is read a key at a time.**  C's import gives up on a set at
   its first key of an unknown type; RFC 7517 5 says to pass over it.
 - **`crit` is refused**, as C; **`zip` is refused**, where C parses it
-  and does nothing, so hands back what is still compressed.
-- **RSA from 2048 bits.**
-- **`exp`**: as C, a token is good through the second it names, and no
-  skew is allowed; `nbf` is required where C's sanity check requires
+  and does nothing, so hands back what is still compressed; a `b64`
+  that is false (RFC 7797) is refused, where C passes it over when
+  `crit` does not name it, and reads the payload as what it is not.
+- **`none` is no algorithm**: a header that says it is refused when it
+  is read, and a JWS with no signature is not one.  C reads both,
+  refuses to verify them, and signs with `none` when asked.
+- **A token is three parts and no more.**  C's
+  `lws_jws_sig_confirm_compact_b64_map()` takes `h.p.s.` and
+  `h.p.s..`, counting only the parts that are not empty.
+- **A signature's text has one spelling**, as all base64url here: in C
+  padding, the other alphabet, white space and spare bits all verify,
+  so one signature has many texts.
+- **Flattened JSON has its three strings.**  C takes a missing
+  `payload` as an empty one, and a number where a string must be as
+  text.  The unprotected `header` is not read, as in C: nothing signed
   it.
+- **RSA from 2048 bits.**
+- **A token's time** is RFC 7519's: good from `nbf`, if it has one,
+  until just before `exp`, which it must have.  C asks for both, and
+  takes a token through the second its `exp` names.  A leeway for the
+  issuer's clock can be asked for; none is the default, as C.  A time
+  that is not a number is refused, where C's `atol()` reads `"soon"`
+  as 0.
+- **`aud` may be several** (RFC 7519 4.1.3), to eight; C compares the
+  text of the member, so takes one only.
+- **A claim is the payload's own member.**  C finds `"exp":` wherever
+  the text first has it, an object inside the payload included.
 - **A public export keeps `verify`, `encrypt` and `wrapKey`** among
   `key_ops` and drops the rest; C drops `sign` and `encrypt` and keeps
   `decrypt`.  It keeps `use`, which C drops from every public key.
@@ -281,11 +323,21 @@ live is the only question, and there are three places:
   run in the main gates and under miri.
 - **In `npro-test`**, as library modules a backend is passed to:
   `npro_test::gencrypto::run(&backend, &lacks)`, and
-  `npro_test::jose::run(&backend, &lacks)`, which has the keys' part so
-  far: RFC 7638's thumbprint, RFC 8037 A.3's and C's of its `oct` key;
-  RFC 7517 A.2's private keys signing what A.1's public keys verify;
-  RFC 8037 A.4's signature; and a key of each kind made, written, read
-  back and used.  They are C's two api tests, by
+  `npro_test::jose::run(&backend, &lacks)`.  Of keys: RFC 7638's
+  thumbprint, RFC 8037 A.3's and C's of its `oct` key; RFC 7517 A.2's
+  private keys signing what A.1's public keys verify; RFC 8037 A.4's
+  signature; and a key of each kind made, written, read back and used.
+  Of signatures, for each of the thirteen algorithms: the RFC's worked
+  example verified where there is one (RFC 7515 A.1 to A.4, RFC 8037
+  A.4), a token signed and verified, compact and through flattened
+  JSON, the RFC's token signed again byte for byte where the algorithm
+  is deterministic (A.2, and RFC 8037 A.4), and a changed payload, a
+  changed, shortened or lengthened signature, and a verifier that
+  accepts every other algorithm, all refused; A.2's signature by its
+  key as `d` alone; a forged HMAC by an RSA public key's bytes
+  refused, whatever is accepted; what C signed verified; and a JWT
+  signed, validated, and refused at its end, before its time, from
+  another issuer, for another audience, changed, and with no end.  They are C's two api tests, by
   vector.  *The first is built (2026-11-28)*: every operation `Op`
   names is tried, 106 of them, over `src/gencrypto/vectors.rs`, which
   `gencrypto/make.py` makes with OpenSSL's command and Python and
@@ -315,10 +367,16 @@ and so does one that starts.  `npro-test`'s own test runs the suite on
 `NoCrypto` with everything on the list.
 
 - **Against C**: tokens, keys and JWEs made by the C tools
-  (`lws-crypto-jwk`, `-jws`, `-jwe`) and by `lws_jwt_sign_compact()`,
-  kept in `npro-test` with how they were made, and what the C tools
-  make of npro's.  This is what says npro reads the tokens the lws auth
-  server signs.
+  (`lws-crypto-jwk`, `-jws`, `-jwe`), kept beside npro-jose's tests
+  with how they were made, and what the C tools make of npro's.  This
+  is what says npro reads the tokens the lws auth server signs.  *The
+  keys and the signatures are there (2026-11-28)*:
+  `crates/npro-jose/tests/keys/c/` has keys `lws-crypto-jwk` made,
+  which npro reads and writes back as the same bytes, and
+  `tests/jws/c/` what `lws-crypto-jws` signed with them, compact by
+  HS256, RS256, RS512, ES256, ES384 and ES512 and as flattened JSON,
+  which the suite verifies on a backend.  The other way, C's tools
+  given what npro signed, waits for `npro jws` to sign with.
 - **Fuzzing**, with `NoCrypto`, so the fuzz workspace gains no library:
   JWK import, the JOSE header, compact decoding, JWS and JWE JSON, and
   the DER writers against a reader; seeded from C's jose corpus.
@@ -346,9 +404,10 @@ Each a commit or a few, building and passing alone:
    the suite run on it.  *Done.*
 3. `npro-jose`: `jwk`, with its tests and fuzz target, and the suite's
    part.  *Done.*
-4. `jws` and `jwt`, the same, and the suite's part.
+4. `jws` and `jwt`, the same, and the suite's part.  *Done.*
 5. `jwe`, the same.
-6. The fixtures from C.
+6. The fixtures from C.  *Keys and signatures done, with the stages
+   they test; JWEs with 5, and npro's own given to C's tools with 7.*
 7. `npro jwk`, `jws`, `jwe`, their `--help`, README and tests.
 
 Login needs 1 to 4.
