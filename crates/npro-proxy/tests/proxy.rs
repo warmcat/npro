@@ -447,6 +447,23 @@ mod proxy {
     }
 
     #[test]
+    fn cookies_that_came_a_field_each_go_on_as_one() {
+        let (_, sent) = proxied(
+            b"GET /up/x HTTP/1.1\r\nHost: test\r\nCookie: s=1\r\nAccept-Language: en\r\n\
+              Cookie: t=2; u=3\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            true,
+            4096,
+            Ok(()),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&sent),
+            "GET /git/x HTTP/1.1\r\nHost: test\r\nconnection: close\r\naccept-language: en\r\n\
+             cookie: s=1; t=2; u=3\r\n\r\n"
+        );
+    }
+
+    #[test]
     fn an_upload_goes_on_and_an_empty_post_is_said_so() {
         let (got, sent) = proxied(
             b"POST /up HTTP/1.1\r\nHost: test\r\nContent-Type: text/plain\r\nContent-Length: 6\r\n\r\nhello!",

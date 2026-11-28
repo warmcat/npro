@@ -161,6 +161,31 @@ impl Headers {
         true
     }
 
+    /// Copies in a header that came as several, as one: its values
+    /// joined by `; `, which is how cookies that came a field each go on
+    /// as the one field h1 has for them (RFC 9113 8.2.3).  Nothing is
+    /// added if there are none; `false` if it does not fit.
+    fn add_joined<'v>(&mut self, name: &[u8], values: impl Iterator<Item = &'v [u8]>) -> bool {
+        let mut joined = [0u8; MAX_HEAD];
+        let mut len = 0usize;
+        let mut any = false;
+        for value in values {
+            let sep: &[u8] = if any { b"; " } else { b"" };
+            for piece in [sep, value] {
+                let Some(to) = len
+                    .checked_add(piece.len())
+                    .and_then(|end| joined.get_mut(len..end))
+                else {
+                    return false;
+                };
+                to.copy_from_slice(piece);
+                len = len.saturating_add(piece.len());
+            }
+            any = true;
+        }
+        !any || self.add(name, joined.get(..len).unwrap_or_default())
+    }
+
     /// The headers, as slices into the copy: how many.
     fn fill<'a>(&'a self, out: &mut [(&'a [u8], &'a [u8]); MAX_HEADERS]) -> usize {
         for (i, (start, mid, stop)) in self.spans.iter().take(self.count).enumerate() {
@@ -406,10 +431,14 @@ impl Asked {
         }
         let mut headers = Headers::empty();
         for name in ONWARD {
-            if let Some(v) = txn.header(name) {
-                if !headers.add(name, v) {
-                    return Err(AskError::TooLong);
-                }
+            // a client's cookies may each be a field of their own
+            let fits = if name == b"cookie" {
+                headers.add_joined(name, txn.values(name))
+            } else {
+                txn.header(name).is_none_or(|v| headers.add(name, v))
+            };
+            if !fits {
+                return Err(AskError::TooLong);
             }
         }
         Ok(Self {
@@ -952,6 +981,21 @@ mod tests {
         assert!(bytes.add(b"x", &[b'a'; MAX_HEAD - 1]));
         assert!(!bytes.add(b"y", b""));
         assert!(Headers::empty().add(b"", b""));
+    }
+
+    #[test]
+    fn a_header_that_came_as_several_goes_on_as_one() {
+        let mut headers = Headers::empty();
+        assert!(headers.add_joined(b"cookie", [&b"a=1"[..], b"b=2", b""].into_iter()));
+        assert!(headers.add_joined(b"cookie", core::iter::empty()));
+        // together they are bounded as one is, and none is added of
+        // what does not fit
+        let half = [b'c'; MAX_HEAD / 2];
+        assert!(!headers.add_joined(b"cookie", [&half[..], &half[..]].into_iter()));
+        assert!(!Headers::empty().add_joined(b"cookie", [&half[..], &half[..]].into_iter()));
+        let mut all = [(&[][..], &[][..]); MAX_HEADERS];
+        assert_eq!(headers.fill(&mut all), 1);
+        assert_eq!(all.first(), Some(&(&b"cookie"[..], &b"a=1; b=2; "[..])));
     }
 
     #[test]
