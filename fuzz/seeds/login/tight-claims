@@ -1,0 +1,1 @@
+{"iss":"auth.example","pur":"sso","sub":"andy","uid":7,"sec":3,"iat":1800000000,"auth_time":1800000000,"exp":1800086400,"grants":{"sai":1,"public":1,"*":2}}

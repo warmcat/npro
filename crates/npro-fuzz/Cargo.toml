@@ -18,6 +18,7 @@ npro-io   = { path = "../npro-io" }
 npro-json = { path = "../npro-json" }
 npro-gencrypto = { path = "../npro-gencrypto" }
 npro-jose = { path = "../npro-jose" }
+npro-login = { path = "../npro-login" }
 npro-ss   = { path = "../npro-ss", features = ["pmd"] }
 npro-files = { path = "../npro-files" }
 npro-proxy = { path = "../npro-proxy" }

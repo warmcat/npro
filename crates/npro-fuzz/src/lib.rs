@@ -31,6 +31,7 @@ mod json;
 mod jwe;
 mod jwk;
 mod jws;
+mod login;
 mod proxy;
 mod ss;
 mod targets;
@@ -48,6 +49,7 @@ pub use json::json;
 pub use jwe::jwe;
 pub use jwk::jwk;
 pub use jws::jws;
+pub use login::login;
 pub use proxy::proxy;
 pub use ss::ss_server;
 pub use targets::{base64, sha1, transcript, utf8};
@@ -94,6 +96,9 @@ pub enum Target {
     /// [`jwe`]: a JWE, compact and as JSON, and its header, as npro-jose
     /// reads them.
     Jwe,
+    /// [`login`]: a request's cookies and a session's claims, as
+    /// npro-login reads them, and its guard with nothing to verify by.
+    Login,
     /// [`ws_server`]: the ws frame parser, as a server.
     WsServer,
     /// [`ws_client`]: the ws frame parser, as a client.
@@ -125,7 +130,7 @@ pub enum Target {
 
 impl Target {
     /// Every target.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Utf8,
         Self::Sha1,
         Self::Base64,
@@ -138,6 +143,7 @@ impl Target {
         Self::Jwk,
         Self::Jws,
         Self::Jwe,
+        Self::Login,
         Self::WsServer,
         Self::WsClient,
         Self::WsPmd,
@@ -167,6 +173,7 @@ impl Target {
             Self::Jwk => "jwk",
             Self::Jws => "jws",
             Self::Jwe => "jwe",
+            Self::Login => "login",
             Self::WsServer => "ws-server",
             Self::WsClient => "ws-client",
             Self::WsPmd => "ws-pmd",
@@ -201,6 +208,7 @@ impl Target {
             Self::Jwk => jwk(data),
             Self::Jws => jws(data),
             Self::Jwe => jwe(data),
+            Self::Login => login(data),
             Self::WsServer => ws_server(data),
             Self::WsClient => ws_client(data),
             Self::WsPmd => ws_pmd(data),

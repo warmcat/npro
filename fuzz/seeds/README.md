@@ -54,6 +54,12 @@ The protocol crates' targets start from the C library's corpora
   its JSON, 2 for its header; and `regress-*`, which are what the
   target found: a compact JWS with a NUL in its payload, which as JSON
   would not be read back, and is now not written;
+- `login`: `Cookie` headers, written for it: a session among others,
+  several, quoted, with white space, none, and a JWT that is not a
+  session (RFC 7515 A.1's); and payloads (`claims-*`): the lws auth
+  server's claims, a device's, each kind of grant, and what is refused
+  (another `pur`, none, grants that are a list, a level that is a
+  string, a member twice), with `tight-*` ones in less room;
 - `jwe`: the JWEs of `crates/npro-jose/tests/jwe/`, which are RFC
   7516's and RFC 7520's worked examples, node-jose's from C's test, and
   what C's `lws-crypto-jwe` encrypted (`c-*`), each behind the control

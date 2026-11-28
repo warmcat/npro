@@ -522,6 +522,14 @@ impl Target {
                 d.add_all(["eyJhbGciOiJ", "e30", ".", "..", "=", "\"\""]);
                 d.add_all(JSON_WORDS);
             }
+            Self::Login => {
+                d.add_all(["auth_session=", "auth_session", "; ", ";", "=", "\"", " "]);
+                d.add_all(["\"pur\":", "\"sso\"", "\"sub\":", "\"uid\":", "\"sec\":"]);
+                d.add_all(["\"grants\":{", "\"sai\":", "\"*\":", "\"exp\":", "\"did\":"]);
+                // `{"alg":"` as a header's text, and a token's dots
+                d.add_all(["eyJhbGciOiJ", ".", "4294967295", "4294967296", "-1"]);
+                d.add_all(JSON_WORDS);
+            }
             Self::CertdistUpdate => {
                 d.add_all(CERTDIST_WORDS);
                 d.add_all(JSON_WORDS);
