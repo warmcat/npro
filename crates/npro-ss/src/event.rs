@@ -24,7 +24,7 @@ use npro_io::tls::RecordLayer;
 use npro_ws::conn::Kind as WsKind;
 
 use crate::id::StreamId;
-use crate::policy::{Listener, Payload, Route, Vhost};
+use crate::policy::{Listener, Payload, Route, Vhost, Ws};
 
 /// Something that happened to a stream.
 #[derive(Debug)]
@@ -245,6 +245,33 @@ pub enum Refusal {
     Dropped,
 }
 
+/// Why a request was not upgraded to ws when its stream asked
+/// ([`crate::ss::Ss::upgrade`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpgradeError {
+    /// The stream is gone, or is not a server's.
+    Gone,
+    /// No request for ws awaits its answer on the stream, on a route
+    /// that takes ws: nothing is done, and what is in hand is as it was.
+    NotAsked,
+    /// It was refused, as a request on a route with no guard is: the
+    /// refusal is its answer.
+    Refused(Refusal),
+}
+
+impl core::fmt::Display for UpgradeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Gone => f.write_str("no such stream, or not a server's"),
+            Self::NotAsked => f.write_str("no request for ws awaits its answer"),
+            Self::Refused(Refusal::Status(code)) => write!(f, "refused, with a {code}"),
+            Self::Refused(Refusal::Dropped) => f.write_str("refused, and dropped"),
+        }
+    }
+}
+
+impl core::error::Error for UpgradeError {}
+
 /// The most headers a response carries, the vhost's, the route's and the
 /// application's together.
 pub const MAX_HEADERS: usize = 64;
@@ -450,6 +477,23 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
             index,
             rest: rest.strip_prefix(b"/").unwrap_or(rest),
         })
+    }
+
+    /// Whether the request asks for ws on a route that takes it, and
+    /// was left for the stream because the route has a guard
+    /// ([`Route::guard`]): the stream answers it as any request, or
+    /// takes it with [`crate::ss::Ss::upgrade`].
+    #[must_use]
+    pub fn asks_ws(&self) -> bool {
+        let takes = self.route().is_some_and(|r| match r.route.ws {
+            Ws::Taken(_) => true,
+            Ws::NotTaken => false,
+        });
+        takes
+            && match &self.on {
+                On::H1(server) => crate::ss::asks_for_ws(server),
+                On::H2 { server, sid } => server.asks_ws(*sid),
+            }
     }
 
     /// The request's arguments, each decoded, in order: the query split at

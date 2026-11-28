@@ -103,6 +103,7 @@ mod certdist {
             deflate: Deflate::Off,
         }),
         headers: &[],
+        guard: None,
     }];
     const VHOSTS: [Vhost<'static>; 1] = [Vhost {
         name: "localhost",

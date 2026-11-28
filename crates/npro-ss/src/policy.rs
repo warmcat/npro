@@ -43,6 +43,7 @@ pub const MAX_ROUTES: usize = 1024;
 ///             matching: Match::Prefix,
 ///             to: "files",
 ///             ws: Ws::NotTaken,
+///             guard: None,
 ///             headers: &[],
 ///         }],
 ///         headers: &[(b"x-frame-options", b"deny")],
@@ -162,6 +163,14 @@ pub struct Route<'p> {
     /// The headers its responses carry, after the vhost's and before the
     /// application's: C's per-mount `headers`.
     pub headers: &'p [(&'p [u8], &'p [u8])],
+    /// What decides whether a request on it is served, before what
+    /// serves it does, by the name the application knows it by, or
+    /// `None` for nothing: C's `interceptor-path`.  Like `to`, the
+    /// application resolves it, and it is the application that asks it:
+    /// npro-ss only carries it, and leaves a guarded route's request for
+    /// ws unanswered, for the application to take once the guard has
+    /// passed it ([`crate::ss::Ss::upgrade`]) or to answer as any other.
+    pub guard: Option<&'p str>,
 }
 
 /// How a request's path matches a route's.
@@ -324,6 +333,7 @@ mod tests {
             to: "x",
             ws: Ws::NotTaken,
             headers: &[],
+            guard: None,
         }
     }
 

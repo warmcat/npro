@@ -143,6 +143,7 @@ mod front {
                 to: "www",
                 ws: Ws::NotTaken,
                 headers: &[],
+                guard: None,
             },
             Route {
                 path: "/sub",
@@ -150,6 +151,7 @@ mod front {
                 to: "sub",
                 ws: Ws::NotTaken,
                 headers: &[(b"x-sub", b"1")],
+                guard: None,
             },
             Route {
                 path: "/up",
@@ -157,6 +159,7 @@ mod front {
                 to: "up",
                 ws: Ws::NotTaken,
                 headers: &[(b"x-up", b"1")],
+                guard: None,
             },
         ]
         .leak();
@@ -599,6 +602,7 @@ mod front {
                 to: "www",
                 ws: Ws::NotTaken,
                 headers: &[],
+                guard: None,
             },
             Route {
                 path: "/cgi",
@@ -606,6 +610,7 @@ mod front {
                 to: "cgi",
                 ws: Ws::NotTaken,
                 headers: &[(b"x-cgi", b"1")],
+                guard: None,
             },
         ]
         .leak();

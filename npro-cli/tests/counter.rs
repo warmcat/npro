@@ -47,6 +47,7 @@ mod counter {
                 deflate: Deflate::Off,
             }),
             headers: &[],
+            guard: None,
         }]
         .leak();
         let vhosts: &'static [Vhost<'static>] = vec![Vhost {

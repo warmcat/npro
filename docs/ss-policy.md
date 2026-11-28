@@ -422,7 +422,7 @@ parameter bound at the scope named.
 | origin `callback://` | a service's endpoint, by name |
 | origin `cgi://`, cgi-* | open: a cgi service, or not carried over |
 | default, extra-mimetypes, interpret, cache-* | the files service's params |
-| auth-mask, basic-auth, interceptor-path | route guards |
+| auth-mask, basic-auth, interceptor-path | route guards: a route's `guard` names what decides, before what serves it, whether a request is served; a guarded route's ws upgrade waits for it (`Ss::upgrade`) |
 | headers[], keepalive-timeout, no-ws-upgrades | route params |
 | pmo[] | service params, route scope |
 

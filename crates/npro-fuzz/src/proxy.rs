@@ -54,6 +54,7 @@ const ROUTES: [Route<'static>; 1] = [Route {
     to: "proxy",
     ws: Ws::NotTaken,
     headers: &[],
+    guard: None,
 }];
 
 pub(crate) const VHOSTS: [Vhost<'static>; 1] = [Vhost {

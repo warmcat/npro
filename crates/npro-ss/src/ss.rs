@@ -48,7 +48,7 @@ use npro_ws::handshake::{self, ClientKey, MAX_101, MAX_REQUEST_LINES};
 
 use crate::event::{
     End, Ended, Event, Flow, Kind, On, Own, Refusal, Resp, RespondError, Response, Tx, TxWant, Txn,
-    request_path, respond,
+    UpgradeError, request_path, respond,
 };
 use crate::id::{ConnId, ListenerId, StreamId};
 use crate::policy::{
@@ -474,6 +474,8 @@ pub enum RouteError {
     /// It takes permessage-deflate, which this build does not have: npro-ss'
     /// `pmd` feature.
     DeflateNotBuilt,
+    /// Its guard has no name.
+    NoGuardName,
 }
 
 /// What is wrong with a slot's storage.
@@ -662,6 +664,9 @@ fn check_route(r: &Route<'_>, before: &[Route<'_>]) -> Result<(), RouteError> {
     }
     if before.iter().any(|b| b.path == r.path) {
         return Err(RouteError::Duplicate);
+    }
+    if r.guard == Some("") {
+        return Err(RouteError::NoGuardName);
     }
     let WsPolicy::Taken(w) = r.ws else {
         return Ok(());
@@ -1629,6 +1634,71 @@ where
             return Err(RespondError::Gone);
         };
         respond(&mut On::H2 { server, sid }, own, r)
+    }
+
+    /// Takes the request for ws in hand on the stream, at `now`: the one
+    /// a route with a guard left for it ([`Txn::asks_ws`]), once the
+    /// guard has passed it.  It is answered as a request on a route with
+    /// no guard is before its stream is told, by the route's
+    /// [`WsServer`]: the subprotocol agreed is returned, and from here
+    /// the stream's payload is messages, as after
+    /// [`Kind::ServerUpgrade`].  C checks its interceptor before the
+    /// mount's protocol is bound, with the same effect.
+    ///
+    /// # Errors
+    ///
+    /// [`UpgradeError::NotAsked`], and nothing is done, if no request
+    /// for ws awaits its answer on a route that takes it;
+    /// [`UpgradeError::Refused`] if it was refused as C refuses it,
+    /// which is then its answer.
+    pub fn upgrade(&mut self, now: Instant, id: StreamId) -> Result<&'s [u8], UpgradeError> {
+        let listeners: &'s [Listener<'s>] = self.listeners;
+        let listener_at = |listener: ListenerId| {
+            listeners
+                .get(usize::try_from(listener.index()).unwrap_or(usize::MAX))
+                .ok_or(UpgradeError::Gone)
+        };
+        let slot = self.live_stream(id).map_err(|_| UpgradeError::Gone)?;
+        let (parent, sid, at) = match &mut slot.conn {
+            Link::Live(live) => {
+                let Side::Accepted(listener) = live.side else {
+                    return Err(UpgradeError::Gone);
+                };
+                let l = listener_at(listener)?;
+                let w = live
+                    .keep
+                    .routed
+                    .and_then(|at| ws_of(l, at))
+                    .ok_or(UpgradeError::NotAsked)?;
+                let conn = live.driver.conn();
+                let RoleMut::H1Server(server) = conn.role_mut() else {
+                    return Err(UpgradeError::NotAsked);
+                };
+                if !server.is_awaiting_answer() || !asks_for_ws(server) {
+                    return Err(UpgradeError::NotAsked);
+                }
+                let (ws, protocol) = handshake(server, &w, now).map_err(UpgradeError::Refused)?;
+                // never refused: the request was just found awaiting
+                // its answer
+                let storage = conn.accept_ws(ws).map_err(|_| UpgradeError::NotAsked)?;
+                live.keep.h1 = Spare::Idle(storage);
+                return Ok(protocol);
+            }
+            Link::Child(c) => (c.parent, c.sid, c.routed.ok_or(UpgradeError::NotAsked)?),
+            Link::Free(_) | Link::Connecting(_) | Link::Lost => return Err(UpgradeError::Gone),
+        };
+        let live = self.live(parent).map_err(|_| UpgradeError::Gone)?;
+        let Side::Accepted(listener) = live.side else {
+            return Err(UpgradeError::Gone);
+        };
+        let w = ws_of(listener_at(listener)?, at).ok_or(UpgradeError::NotAsked)?;
+        let RoleMut::H2Server(server) = live.driver.conn().role_mut() else {
+            return Err(UpgradeError::Gone);
+        };
+        if !server.asks_ws(sid) {
+            return Err(UpgradeError::NotAsked);
+        }
+        handshake_h2(server, sid, &w, now).map_err(UpgradeError::Refused)
     }
 
     /// Answers the request in hand on the stream with C's status page for
@@ -3036,10 +3106,7 @@ where
             route: found.map(|(i, rest)| (i, path.len().saturating_sub(rest.len()))),
         };
         let taken = match at.in_listener(l).and_then(|(_, on)| on) {
-            Some(on) if asks_ws => match on.ws {
-                WsPolicy::Taken(w) => Some((on, w)),
-                WsPolicy::NotTaken => None,
-            },
+            Some(on) if asks_ws => unguarded_ws(on),
             Some(_) | None => None,
         };
         (at, taken, !asks_ws && t.is_present(Token::Connect))
@@ -3233,10 +3300,7 @@ where
                 route: found.map(|(i, rest)| (i, path.len().saturating_sub(rest.len()))),
             };
             let taken = match at.in_listener(l).and_then(|(_, on)| on) {
-                Some(on) if asks_for_ws(server) => match on.ws {
-                    WsPolicy::Taken(w) => Some((on, w)),
-                    WsPolicy::NotTaken => None,
-                },
+                Some(on) if asks_for_ws(server) => unguarded_ws(on),
                 Some(_) | None => None,
             };
             (at, taken)
@@ -3305,9 +3369,28 @@ where
     }
 }
 
+/// The route and how it takes ws, if it does and nothing guards it: a
+/// request for ws on it is answered before its stream is told.  One on
+/// a guarded route is its stream's, to take once the guard has passed
+/// it ([`Ss::upgrade`]).
+const fn unguarded_ws<'p>(on: &'p Route<'p>) -> Option<(&'p Route<'p>, WsServer<'p>)> {
+    match (on.ws, on.guard) {
+        (WsPolicy::Taken(w), None) => Some((on, w)),
+        (WsPolicy::Taken(_), Some(_)) | (WsPolicy::NotTaken, _) => None,
+    }
+}
+
+/// How the route a request went to takes ws, if it does.
+fn ws_of<'p>(l: &'p Listener<'p>, at: Routed) -> Option<WsServer<'p>> {
+    match at.in_listener(l)?.1?.ws {
+        WsPolicy::Taken(w) => Some(w),
+        WsPolicy::NotTaken => None,
+    }
+}
+
 /// Whether the request asks for ws: its `Upgrade` is `websocket`, any
 /// case.  One asking for something else is the stream's to answer.
-fn asks_for_ws<S: AsRef<[u8]> + AsMut<[u8]>>(server: &Server<S>) -> bool {
+pub(crate) fn asks_for_ws<S: AsRef<[u8]> + AsMut<[u8]>>(server: &Server<S>) -> bool {
     let mut up = [0u8; 16];
     server
         .request()
@@ -3423,6 +3506,7 @@ mod tests {
             to: "app",
             ws,
             headers: &[],
+            guard: None,
         }]
     }
 
@@ -3455,6 +3539,22 @@ mod tests {
     macro_rules! listener {
         ($ws:expr) => {
             listener(&const { vhosts(&const { routes($ws) }) })
+        };
+    }
+
+    /// [`routes`], behind a guard.
+    const fn guarded(ws: WsPolicy<'static>) -> [Route<'static>; 1] {
+        let [route] = routes(ws);
+        [Route {
+            guard: Some("login"),
+            ..route
+        }]
+    }
+
+    /// [`listener!`], its route behind a guard.
+    macro_rules! guarded_listener {
+        ($ws:expr) => {
+            listener(&const { vhosts(&const { guarded($ws) }) })
         };
     }
 
@@ -3763,6 +3863,7 @@ mod tests {
             to: "files",
             ws: WsPolicy::NotTaken,
             headers: &[],
+            guard: None,
         },
         Route {
             path: "/sai",
@@ -3770,6 +3871,7 @@ mod tests {
             to: "proxy",
             ws: WsPolicy::NotTaken,
             headers: &[(b"x-route", b"sai")],
+            guard: None,
         },
         Route {
             path: "/chat",
@@ -3782,6 +3884,7 @@ mod tests {
                 deflate: Deflate::Off,
             }),
             headers: &[],
+            guard: None,
         },
     ];
 
@@ -4118,6 +4221,143 @@ mod tests {
         read(&mut ss, b, none);
         assert_eq!(serve(&mut ss, true), [Seen::Refused(Refusal::Status(400))]);
         assert!(written(&mut ss, b).starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+    }
+
+    /// The request in hand, as a guard's stream sees it: its stream,
+    /// whether it asks for ws, and its route's guard.
+    fn asked(ss: &mut S<'_>) -> (StreamId, bool, Option<&'static str>) {
+        let ev = ss.poll_event(T0).unwrap();
+        let Kind::ServerTxn(t) = &ev.kind else {
+            panic!("{:?}", ev.kind);
+        };
+        let guard = t.route().and_then(|r| r.route.guard).map(|g| match g {
+            "login" => "login",
+            other => panic!("{other}"),
+        });
+        (ev.stream, t.asks_ws(), guard)
+    }
+
+    #[test]
+    fn ws_on_a_guarded_route_waits_for_its_stream_to_take_it() {
+        let ls = [guarded_listener!(ws(None))];
+        let mut sl = slots(1);
+        let mut ss = Ss::new(&ls, &mut sl).unwrap();
+        let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+        read(&mut ss, conn, UPGRADE);
+        // the request is the stream's, unanswered
+        let (stream, asks, guard) = asked(&mut ss);
+        assert!(asks);
+        assert_eq!(guard, Some("login"));
+        assert_eq!(serve(&mut ss, true), []);
+        assert_eq!(written(&mut ss, conn), b"");
+        // passed, it is taken as the route says, and carries messages
+        assert_eq!(ss.upgrade(T0, stream), Ok(&b"echo"[..]));
+        let first = written(&mut ss, conn);
+        assert!(first.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(first.ends_with(b"Sec-WebSocket-Protocol: echo\r\n\r\n"));
+        assert_eq!(ss.upgrade(T0, stream), Err(UpgradeError::NotAsked));
+        read(&mut ss, conn, b"\x81\x82\0\0\0\0Hi");
+        assert_eq!(serve(&mut ss, true), [Seen::Rx(b"Hi".to_vec(), End::Last)]);
+        ss.request_tx_len(stream, 2).unwrap();
+        assert_eq!(serve(&mut ss, true), [Seen::Tx]);
+        assert_eq!(written(&mut ss, conn), b"\x81\x02ok");
+        // and its end is told as any ws connection's is
+        ss.hangup(T0, conn).unwrap();
+        assert!(matches!(ss.want(T0, conn), Ok(Want::Release(_))));
+        ss.released(T0, conn).unwrap();
+        assert!(matches!(
+            serve(&mut ss, true)[..],
+            [Seen::End(Some(101), _), Seen::Disconnected(s)] if s == stream
+        ));
+        assert_eq!(ss.upgrade(T0, stream), Err(UpgradeError::Gone));
+    }
+
+    #[test]
+    fn ws_on_a_guarded_route_is_refused_by_its_stream_as_any_request() {
+        let ls = [guarded_listener!(ws(None))];
+        let mut sl = slots(1);
+        let mut ss = Ss::new(&ls, &mut sl).unwrap();
+        let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+        read(&mut ss, conn, UPGRADE);
+        let (stream, asks, _) = asked(&mut ss);
+        assert!(asks);
+        ss.status(T0, stream, 401).unwrap();
+        assert!(written(&mut ss, conn).starts_with(b"HTTP/1.1 401 Unauthorized\r\n"));
+        // answered, there is nothing to take
+        assert_eq!(ss.upgrade(T0, stream), Err(UpgradeError::NotAsked));
+        assert!(matches!(
+            serve(&mut ss, true)[..],
+            [Seen::End(Some(401), _)]
+        ));
+    }
+
+    #[test]
+    fn only_a_request_for_ws_awaiting_its_answer_is_taken() {
+        // a request for something else on the guarded route: the
+        // stream's, and still its to answer after asking
+        let ls = [guarded_listener!(ws(None)), listener!(WsPolicy::NotTaken)];
+        let mut sl = slots(2);
+        let mut ss = Ss::new(&ls, &mut sl).unwrap();
+        let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+        read(&mut ss, conn, b"GET /chat HTTP/1.1\r\nHost: x\r\n\r\n");
+        let (stream, asks, guard) = asked(&mut ss);
+        assert!(!asks);
+        assert_eq!(guard, Some("login"));
+        assert_eq!(ss.upgrade(T0, stream), Err(UpgradeError::NotAsked));
+        ss.status(T0, stream, 200).unwrap();
+        assert!(written(&mut ss, conn).starts_with(b"HTTP/1.1 200 OK\r\n"));
+        // a request for ws on a route that takes none
+        let plain = ss.accepted(T0, ListenerId::new(1), None, None).unwrap();
+        read(&mut ss, plain, UPGRADE);
+        // (told after the first's end)
+        let other = serve(&mut ss, false)
+            .iter()
+            .find_map(|seen| match seen {
+                Seen::Txn(told, _) => Some(*told),
+                Seen::Upgrade(..)
+                | Seen::Refused(_)
+                | Seen::Rx(..)
+                | Seen::Tx
+                | Seen::Pong
+                | Seen::PeerClose(_)
+                | Seen::End(..)
+                | Seen::NotUpgraded(_)
+                | Seen::Disconnected(_) => None,
+            })
+            .unwrap();
+        assert_eq!(ss.upgrade(T0, other), Err(UpgradeError::NotAsked));
+        ss.status(T0, other, 200).unwrap();
+        assert!(written(&mut ss, plain).starts_with(b"HTTP/1.1 200 OK\r\n"));
+        // and no such stream
+        let nowhere = StreamId {
+            slot: 7,
+            generation: 0,
+        };
+        assert_eq!(ss.upgrade(T0, nowhere), Err(UpgradeError::Gone));
+    }
+
+    #[test]
+    fn ws_taken_by_its_stream_is_refused_as_the_route_refuses_it() {
+        // no subprotocol named, and the route has no default
+        let ls = [guarded_listener!(ws(None))];
+        let mut sl = slots(1);
+        let mut ss = Ss::new(&ls, &mut sl).unwrap();
+        let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+        read(
+            &mut ss,
+            conn,
+            b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\
+              Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        );
+        let (stream, asks, _) = asked(&mut ss);
+        assert!(asks);
+        assert_eq!(
+            ss.upgrade(T0, stream),
+            Err(UpgradeError::Refused(Refusal::Status(400)))
+        );
+        assert!(written(&mut ss, conn).starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+        assert_eq!(ss.upgrade(T0, stream), Err(UpgradeError::NotAsked));
     }
 
     #[test]
@@ -4530,6 +4770,35 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn a_guard_has_a_name() {
+        let ls = [listener(
+            &const {
+                vhosts(
+                    &const {
+                        let [route] = routes(WsPolicy::NotTaken);
+                        [Route {
+                            guard: Some(""),
+                            ..route
+                        }]
+                    },
+                )
+            },
+        )];
+        let mut sl = slots(1);
+        assert_eq!(
+            Ss::new(&ls, &mut sl).err(),
+            Some(NewError::Route {
+                listener: ListenerId::new(0),
+                vhost: 0,
+                route: 0,
+                why: RouteError::NoGuardName
+            })
+        );
+        let named = [guarded_listener!(WsPolicy::NotTaken)];
+        assert!(Ss::new(&named, &mut sl).is_ok());
     }
 
     #[test]
@@ -5406,6 +5675,69 @@ mod tests {
             ss.released(T0, conn).unwrap();
             assert!(ss.accepted(T0, ListenerId::new(0), None, None).is_ok());
             assert!(ss.accepted(T0, ListenerId::new(0), None, None).is_ok());
+        }
+
+        /// A request for ws on `sid`, RFC 8441's: its stream stays open.
+        fn connect_ws(sid: u32, fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+            let mut all: Vec<(&[u8], &[u8])> = vec![(b":protocol", b"websocket")];
+            all.extend_from_slice(fields);
+            all.push((b"sec-websocket-version", b"13"));
+            frame(
+                FrameType::Headers,
+                Flags::END_HEADERS,
+                sid,
+                &block(b"CONNECT", b"/chat", &all),
+            )
+        }
+
+        #[test]
+        fn ws_on_a_guarded_route_waits_for_its_stream_on_h2_too() {
+            let ls = [Listener {
+                h2: H2::PriorKnowledge(config()),
+                ..guarded_listener!(ws(None))
+            }];
+            let mut sl = h2_slots(4);
+            let mut ss = Ss::new(&ls, &mut sl).unwrap();
+            let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+            let echo: &[(&[u8], &[u8])] = &[(b"sec-websocket-protocol", b"echo")];
+            read(&mut ss, conn, &[PREFACE, &settings(&[])].concat());
+            assert_eq!(serve(&mut ss, true), []);
+            drop(written(&mut ss, conn));
+            // one passed, one refused, one that names no subprotocol
+            let mut streams = Vec::new();
+            for (sid, fields) in [(1, echo), (3, echo), (5, &[][..])] {
+                read(&mut ss, conn, &connect_ws(sid, fields));
+                let (stream, asks, guard) = asked(&mut ss);
+                assert!(asks && guard == Some("login"), "{sid}");
+                streams.push(stream);
+            }
+            // none is answered yet
+            let before = frames(&written(&mut ss, conn), 0);
+            assert!(before.iter().all(|w| w.0 != 1), "{before:?}");
+            assert_eq!(ss.upgrade(T0, streams[0]), Ok(&b"echo"[..]));
+            assert_eq!(ss.upgrade(T0, streams[0]), Err(UpgradeError::NotAsked));
+            ss.status(T0, streams[1], 401).unwrap();
+            assert_eq!(ss.upgrade(T0, streams[1]), Err(UpgradeError::NotAsked));
+            assert_eq!(
+                ss.upgrade(T0, streams[2]),
+                Err(UpgradeError::Refused(Refusal::Status(400)))
+            );
+            let f = frames(&written(&mut ss, conn), 0);
+            // each answered with its status, a literal in its block
+            let answered = |sid: u32, status: &[u8]| {
+                f.iter()
+                    .any(|w| w.0 == 1 && w.2 == sid && w.3.windows(3).any(|at| at == status))
+            };
+            assert!(answered(1, b"200"), "{f:?}");
+            assert!(answered(3, b"401"), "{f:?}");
+            assert!(answered(5, b"400"), "{f:?}");
+            // the one taken carries messages: a masked "Hi" in DATA
+            read(
+                &mut ss,
+                conn,
+                &frame(FrameType::Data, Flags::NONE, 1, b"\x81\x82\0\0\0\0Hi"),
+            );
+            assert!(serve(&mut ss, true).contains(&Seen::Rx(b"Hi".to_vec(), End::Last)),);
         }
 
         #[test]

@@ -24,6 +24,7 @@ mod env {
         to: "git",
         ws: Ws::NotTaken,
         headers: &[],
+        guard: None,
     }];
 
     const VHOSTS: [Vhost<'static>; 1] = [Vhost {

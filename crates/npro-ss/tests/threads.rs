@@ -62,6 +62,7 @@ mod threads {
             deflate: Deflate::Off,
         }),
         headers: &[],
+        guard: None,
     }];
 
     const VHOSTS: [Vhost<'static>; 1] = [Vhost {

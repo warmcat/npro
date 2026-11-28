@@ -125,6 +125,7 @@ const fn route(path: &'static str, matching: Match, to: &'static str) -> Route<'
         to,
         ws: Ws::NotTaken,
         headers: &[],
+        guard: None,
     }
 }
 

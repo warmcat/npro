@@ -32,6 +32,7 @@ mod proxy {
         to: "proxy",
         ws: Ws::NotTaken,
         headers: &[(b"x-route", b"up")],
+        guard: None,
     }];
 
     const VHOSTS: [Vhost<'static>; 1] = [Vhost {

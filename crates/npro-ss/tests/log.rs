@@ -97,6 +97,7 @@ mod log {
         to: "www",
         ws: Ws::NotTaken,
         headers: &[],
+        guard: None,
     }];
 
     const VHOSTS: &[Vhost<'static>] = &[Vhost {

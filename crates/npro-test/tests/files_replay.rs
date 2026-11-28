@@ -52,6 +52,7 @@ mod files_replay {
             to: "files",
             ws: Ws::NotTaken,
             headers: &[],
+            guard: None,
         },
         Route {
             path: "/",
@@ -59,6 +60,7 @@ mod files_replay {
             to: "files",
             ws: Ws::NotTaken,
             headers: &[],
+            guard: None,
         },
         Route {
             path: "/d",
@@ -66,6 +68,7 @@ mod files_replay {
             to: "files",
             ws: Ws::NotTaken,
             headers: &[],
+            guard: None,
         },
         Route {
             path: "/cb",
@@ -73,6 +76,7 @@ mod files_replay {
             to: "app",
             ws: Ws::NotTaken,
             headers: &[],
+            guard: None,
         },
     ];
 

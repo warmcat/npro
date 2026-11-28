@@ -170,6 +170,7 @@ mod ss_server_replay {
                 Is::Uri | Is::Hosts => Ws::NotTaken,
             },
             headers: &[],
+            guard: None,
         }]
         .leak();
         let vhost = |name| Vhost {

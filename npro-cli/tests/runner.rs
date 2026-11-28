@@ -76,6 +76,7 @@ mod runner {
             to: "app",
             ws: Ws::NotTaken,
             headers: &[],
+            guard: None,
         }],
         headers: &[(b"x-runner", b"1")],
         not_found: None,

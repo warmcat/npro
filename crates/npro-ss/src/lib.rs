@@ -49,6 +49,7 @@
 //!             matching: Match::Prefix,
 //!             to: "hello",
 //!             ws: Ws::NotTaken,
+//!             guard: None,
 //!             headers: &[],
 //!         }],
 //!         headers: &[(b"x-frame-options", b"deny")],

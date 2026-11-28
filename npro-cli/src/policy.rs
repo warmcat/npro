@@ -934,6 +934,7 @@ fn vhosts(
                 to: keep(to),
                 ws,
                 headers: keep_headers(&rm.pairs("headers")?),
+                guard: None,
             });
         }
         out.push((

@@ -81,6 +81,7 @@ mod serve {
             to: "www",
             ws: Ws::NotTaken,
             headers: &[],
+            guard: None,
         },
         Route {
             path: "/docs",
@@ -88,6 +89,7 @@ mod serve {
             to: "docs",
             ws: Ws::NotTaken,
             headers: &[(b"x-docs", b"1")],
+            guard: None,
         },
         Route {
             path: "/cb",
@@ -95,6 +97,7 @@ mod serve {
             to: "app",
             ws: Ws::NotTaken,
             headers: &[],
+            guard: None,
         },
     ];
 

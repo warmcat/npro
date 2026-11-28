@@ -58,6 +58,7 @@ const ROUTES: [Route<'static>; 3] = [
         to: "www",
         ws: Ws::NotTaken,
         headers: &[],
+        guard: None,
     },
     Route {
         path: "/docs",
@@ -65,6 +66,7 @@ const ROUTES: [Route<'static>; 3] = [
         to: "docs",
         ws: Ws::NotTaken,
         headers: &[(b"x-docs", b"1")],
+        guard: None,
     },
     Route {
         path: "/cb",
@@ -72,6 +74,7 @@ const ROUTES: [Route<'static>; 3] = [
         to: "app",
         ws: Ws::NotTaken,
         headers: &[],
+        guard: None,
     },
 ];
 
