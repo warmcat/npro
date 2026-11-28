@@ -30,6 +30,8 @@ allow-wildcard-paths = true
 allow = [
 	# this workspace, and npro's crates it builds on
 	"npro-aws-lc",
+	"npro-gencrypto",
+	"npro-test",
 	"npro-core",
 	"npro-h1",
 	"npro-ws",

@@ -1,8 +1,9 @@
 # Generic crypto and JOSE
 
 **Decided (2026-11-28)**, as proposed the day before and settled with
-Andy; built in the stages below, of which the first, `npro-gencrypto`,
-is done.  What is still open is at the end.  They come before the login
+Andy; built in the stages below, of which the first two are done:
+`npro-gencrypto`, and the aws-lc backend with the suite that holds it to
+vectors.  What is still open is at the end.  They come before the login
 and oauth2 work (ss-design.md, "Login and oauth2"), which is built on
 them.
 
@@ -129,20 +130,30 @@ dependency decision of its own.
 ### The aws-lc backend
 
 `npro_aws_lc::crypto::AwsLc`, in the existing crate, `std` as aws-lc-rs
-is.  From its 1.18 source, what it has and has not:
+is.  *Built (2026-11-28).*  What it has of aws-lc-rs 1.18, and has not:
 
 | family | has | `Unsupported` |
 |---|---|---|
 | digest, HMAC | SHA-1, SHA-256/384/512, streaming | MD5 |
-| KDF | HKDF, PBKDF2, the concat KDF (its SSKDF) | |
-| AES | CBC with and without padding, CTR, CFB128, ECB, 128/192/256 | CFB8, OFB, XTS |
-| key wrap | 128 and 256 of its own | 192, but for the default over its ECB |
-| AEAD | AES-128/192/256-GCM, ChaCha20-Poly1305, the tag apart | the raw ChaCha20 stream |
-| RSA | 2048 to 8192 bits; PKCS#1 v1.5 and PSS with SHA-256/384/512; OAEP with SHA-1 and SHA-256; generation at 2048, 3072, 4096, 8192 | under 2048 bits; a private key with no CRT terms; a raw operation |
-| ECDSA | P-256 with SHA-256, P-384 with SHA-384, P-521 with SHA-512, R and S form, which are JOSE's three | P-256 with another hash |
-| ECDH | P-256, P-384, P-521, X25519, the private key kept | |
+| KDF | npro's own HKDF, PBKDF2 and concat KDF, over its HMAC and hash | |
+| AES | CBC, CTR, CFB128, ECB, at 128/192/256 | CFB8, OFB, XTS |
+| key wrap | 128 and 256 of its own; 192 npro's, over its ECB | |
+| AEAD | AES-128/192/256-GCM, ChaCha20-Poly1305, the tag apart | a nonce not of 12 bytes, a tag not of 16; the raw ChaCha20 stream |
+| RSA | 2048 to 8192 bits; PKCS#1 v1.5 and PSS with SHA-256/384/512, and verifying PKCS#1 v1.5 with SHA-1; OAEP with SHA-1/256/384/512; PKCS#1 v1.5 encryption; generation at 2048, 3072, 4096, 8192 | under 2048 bits; a private key with no CRT terms; signing with SHA-1; MD5 |
+| ECDSA | P-256 with SHA-256, P-384 with SHA-384, P-521 with SHA-512, R and S form, which are JOSE's three | a curve with a hash not its own |
+| ECDH | P-256, P-384, P-521, X25519 | X448 |
 | EdDSA | Ed25519 | Ed448 |
-| KEM | ML-KEM-512, -768, -1024 | a key from its seed |
+| KEM | ML-KEM-512, -768, -1024 | |
+
+aws-lc-rs has HKDF, PBKDF2 and the concat KDF (its SSKDF), and they are
+not used: its HKDF and PBKDF2 are behind calls that panic on what they
+will not do (a PRK over a limit, a derivation that fails), and nothing
+of npro's may panic on what it is given.  npro's own over its HMAC give
+the RFCs' vectors.  Its hash and HMAC panic only if AWS-LC itself
+fails.
+
+The crate depends on aws-lc-rs by name now, to call it: the one rustls
+already brings, with rustls' features, so nothing more is built.
 
 Two of these change what C's tests can be held to:
 
@@ -241,23 +252,35 @@ live is the only question, and there are three places:
   element, C's F-026, F-029, F-030, F-031, F-040, C-633, C-634).  These
   run in the main gates and under miri.
 - **In `npro-test`**, as library modules a backend is passed to:
-  `npro_test::gencrypto::run(&backend, &expect)` and
-  `npro_test::jose::run(&backend, &expect)`.  They are C's two api
-  tests, by vector: NIST's for AES and GCM, RFC 5869's for HKDF, RFC
-  8439's for ChaCha20-Poly1305, RFC 8017's for PSS and OAEP, RFC 3394's
-  for key wrap, FIPS 203's for ML-KEM; RFC 7515 A.1 to A.5, RFC 7516
-  A.1 to A.4, RFC 7517 A to C, RFC 7518 B and C, RFC 7520, RFC 7638,
-  RFC 8037; and each good vector again with a bit changed in every
-  part.  C's HKDF and ChaCha tests are compiled and never called from
-  its `main.c`; these are run.
-- **In a backend's workspace**, two short files that hand its backend
-  to those: `npro-aws-lc/tests/gencrypto.rs`, `jose.rs`, run by
-  `scripts/aws-lc.sh` and sai's `aws-lc-test`.
+  `npro_test::gencrypto::run(&backend, &lacks)`, and
+  `npro_test::jose::run` to come.  They are C's two api tests, by
+  vector.  *The first is built (2026-11-28)*: every operation `Op`
+  names is tried, 106 of them, over `src/gencrypto/vectors.rs`, which
+  `gencrypto/make.py` makes with OpenSSL's command and Python and
+  nothing of npro's: the standards' inputs, and their printed answers
+  asserted before anything is written (FIPS 180-4, RFC 4231, 5869,
+  6070, 7914, 7518 C, 8448, SP 800-38A, RFC 3394, IEEE 1619, the GCM
+  specification, RFC 8439, 8032, 7748), with OpenSSL's keys,
+  signatures, encryptions and ML-KEM ciphertexts.  Each good vector is
+  tried again changed, and each call into too little room.  C's HKDF
+  and ChaCha tests are compiled and never called from its `main.c`;
+  these are run.  For JOSE: RFC 7515 A.1 to A.5, RFC 7516 A.1 to A.4,
+  RFC 7517 A to C, RFC 7518 B and C, RFC 7520, RFC 7638, RFC 8037.
+- **In a backend's workspace**, a short file that hands its backend to
+  those: `npro-aws-lc/tests/crypto.rs`, and one for JOSE to come, run
+  by `scripts/aws-lc.sh` and sai's `aws-lc-test`.  It runs the suite
+  twice: on the backend, and on `gencrypto::Defaults(&backend)`, which
+  is the backend but for what npro builds by default, so that npro's
+  key wrap is held to RFC 3394 over a real AES where the backend has
+  its own.
 
-`expect` is the list of what the backend says it cannot do.  A vector
-needing something on it must get `Unsupported`; one needing something
-not on it must pass.  So nothing is skipped quietly, and a backend
-that stops supporting something fails.
+`lacks` is the list of what the backend cannot do, written out in its
+test.  An operation on it must answer `Unsupported`, naming itself or
+something else on the list it needs first; one not on it must give its
+vectors; and `supports()` must agree with the list either way.  So
+nothing is skipped quietly, a backend that stops doing something fails,
+and so does one that starts.  `npro-test`'s own test runs the suite on
+`NoCrypto` with everything on the list.
 
 - **Against C**: tokens, keys and JWEs made by the C tools
   (`lws-crypto-jwk`, `-jws`, `-jwe`) and by `lws_jwt_sign_compact()`,
@@ -286,9 +309,9 @@ they are also the worked examples.
 Each a commit or a few, building and passing alone:
 
 1. `npro-gencrypto`: the types, traits, `NoCrypto` and what needs no
-   library, with its tests.
+   library, with its tests.  *Done.*
 2. `npro-test`: the gencrypto suite.  `npro-aws-lc`: the backend, and
-   the suite run on it.
+   the suite run on it.  *Done.*
 3. `npro-jose`: `jwk`, with its tests and fuzz target.
 4. `jws` and `jwt`, the same, and the suite's part.
 5. `jwe`, the same.

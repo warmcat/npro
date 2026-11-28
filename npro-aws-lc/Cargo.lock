@@ -112,15 +112,25 @@ checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 name = "npro-aws-lc"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "npro-core",
+ "npro-gencrypto",
  "npro-h1",
  "npro-io",
+ "npro-test",
  "rustls",
 ]
 
 [[package]]
 name = "npro-core"
 version = "0.0.2"
+
+[[package]]
+name = "npro-gencrypto"
+version = "0.0.2"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "npro-h1"
@@ -137,6 +147,13 @@ dependencies = [
  "npro-h1",
  "npro-ws",
  "rustls",
+]
+
+[[package]]
+name = "npro-test"
+version = "0.0.2"
+dependencies = [
+ "npro-gencrypto",
 ]
 
 [[package]]

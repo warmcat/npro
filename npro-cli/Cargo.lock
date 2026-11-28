@@ -136,6 +136,8 @@ dependencies = [
 name = "npro-aws-lc"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
+ "npro-gencrypto",
  "npro-io",
  "rustls",
 ]
@@ -184,6 +186,13 @@ name = "npro-files"
 version = "0.0.2"
 dependencies = [
  "npro-ss",
+]
+
+[[package]]
+name = "npro-gencrypto"
+version = "0.0.2"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]

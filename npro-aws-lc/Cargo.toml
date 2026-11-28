@@ -21,8 +21,16 @@ npro-io  = { path = "../crates/npro-io", features = ["rustls"] }
 # aws-lc-rs as rustls' provider, and std for rustls' clock and its config
 # builders: docs/dependencies.md, "The npro-aws-lc workspace"
 rustls   = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# the same aws-lc-rs, bound to npro-gencrypto's traits for what does crypto
+# of its own, JOSE first: docs/crypto.md.  It is the crate rustls already
+# brings, with the features rustls gives it, named so that it can be
+# called: nothing new is built.
+npro-gencrypto = { path = "../crates/npro-gencrypto" }
+aws-lc-rs      = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 
 [dev-dependencies]
+# the suite every crypto backend is held to
+npro-test = { path = "../crates/npro-test" }
 npro-core = { path = "../crates/npro-core" }
 npro-h1   = { path = "../crates/npro-h1" }
 

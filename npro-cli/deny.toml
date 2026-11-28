@@ -30,6 +30,7 @@ allow = [
 	# this workspace, and the npro crates it builds on
 	"npro-cli",
 	"npro-aws-lc",
+	"npro-gencrypto",
 	"npro-ss",
 	"npro-files",
 	"npro-proxy",

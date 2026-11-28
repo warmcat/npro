@@ -5,8 +5,13 @@
 //! graph.  It makes the record layers a driver is given
 //! ([`npro_io::driver::Driver::with_tls`]) from a rustls config, built
 //! with [`provider`].
+//!
+//! [`crypto`] gives the same library to what does crypto of its own
+//! through npro-gencrypto: JOSE, and what is built on it.
 
 #![forbid(unsafe_code)]
+
+pub mod crypto;
 
 use std::sync::Arc;
 
