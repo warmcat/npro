@@ -121,6 +121,7 @@ dependencies = [
  "npro-h1",
  "npro-h2",
  "npro-io",
+ "npro-jose",
  "npro-json",
  "npro-proxy",
  "npro-ss",
@@ -134,6 +135,13 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "npro-fuzz",
+]
+
+[[package]]
+name = "npro-gencrypto"
+version = "0.0.2"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]
@@ -160,6 +168,15 @@ dependencies = [
  "npro-h1",
  "npro-h2",
  "npro-ws",
+]
+
+[[package]]
+name = "npro-jose"
+version = "0.0.2"
+dependencies = [
+ "npro-core",
+ "npro-gencrypto",
+ "npro-json",
 ]
 
 [[package]]
@@ -190,6 +207,11 @@ dependencies = [
 [[package]]
 name = "npro-test"
 version = "0.0.2"
+dependencies = [
+ "npro-gencrypto",
+ "npro-jose",
+ "npro-json",
+]
 
 [[package]]
 name = "npro-ws"
@@ -211,3 +233,9 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"

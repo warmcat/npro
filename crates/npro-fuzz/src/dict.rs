@@ -471,6 +471,27 @@ impl Target {
             Self::Chunked => d.add_all(CHUNKED_WORDS),
             Self::Uri => d.add_all(URI_WORDS),
             Self::Json => d.add_all(JSON_WORDS),
+            Self::Jwk => {
+                use npro_jose::jwa::{Encryption, KeyManagement, Signing};
+                use npro_jose::jwk::{KeyOp, Kty, Use};
+                // a member's name as it is written, and each thing one
+                // may say, as npro-jose spells them
+                for m in npro_jose::Member::ALL {
+                    d.add(format!("\"{m}\":"));
+                }
+                d.add_all([Kty::Oct, Kty::Rsa, Kty::Ec, Kty::Okp].map(Kty::name));
+                d.add_all([Use::Sig, Use::Enc].map(Use::name));
+                d.add_all(KeyOp::ALL.map(KeyOp::name));
+                d.add_all(Signing::ALL.map(Signing::name));
+                d.add_all(KeyManagement::ALL.map(KeyManagement::name));
+                d.add_all(Encryption::ALL.map(Encryption::name));
+                d.add_all([
+                    "P-256", "P-384", "P-521", "Ed25519", "X25519", "Ed448", "X448",
+                ]);
+                // an exponent, a key of nothing, and padding to refuse
+                d.add_all(["\"AQAB\"", "\"\"", "=", "\"keys\":[", "x5c"]);
+                d.add_all(JSON_WORDS);
+            }
             Self::CertdistUpdate => {
                 d.add_all(CERTDIST_WORDS);
                 d.add_all(JSON_WORDS);

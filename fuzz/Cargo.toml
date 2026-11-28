@@ -83,6 +83,13 @@ doc   = false
 bench = false
 
 [[bin]]
+name  = "jwk"
+path  = "fuzz_targets/jwk.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
 name  = "ws-server"
 path  = "fuzz_targets/ws_server.rs"
 test  = false

@@ -19,6 +19,7 @@ npro-ws   = { path = "crates/npro-ws", version = "0.0.2" }
 npro-h2   = { path = "crates/npro-h2", version = "0.0.2" }
 npro-io   = { path = "crates/npro-io", version = "0.0.2" }
 npro-gencrypto = { path = "crates/npro-gencrypto", version = "0.0.2" }
+npro-jose      = { path = "crates/npro-jose", version = "0.0.2" }
 
 [workspace.lints.rust]
 unsafe_code     = "forbid"

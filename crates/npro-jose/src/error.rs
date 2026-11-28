@@ -1,0 +1,211 @@
+//! What went wrong, and with which member.
+
+use core::fmt;
+
+use npro_gencrypto::KeyError;
+
+/// A member of a JWK, or of a JWK Set, that an [`Error`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Member {
+    /// `kty`, the key's type.
+    Kty,
+    /// `kid`, its name.
+    Kid,
+    /// `use`.
+    Use,
+    /// `key_ops`.
+    KeyOps,
+    /// `alg`.
+    Alg,
+    /// `crv`, an `EC` or `OKP` key's curve.
+    Crv,
+    /// `x`: a coordinate, or an `OKP` public key.
+    X,
+    /// `y`, the other coordinate.
+    Y,
+    /// `d`: the private exponent, number or seed.
+    D,
+    /// `n`, an RSA modulus.
+    N,
+    /// `e`, an RSA public exponent.
+    E,
+    /// `p`, an RSA key's first prime.
+    P,
+    /// `q`, its second.
+    Q,
+    /// `dp`.
+    Dp,
+    /// `dq`.
+    Dq,
+    /// `qi`.
+    Qi,
+    /// `k`, a symmetric key.
+    K,
+    /// `oth`, the primes after the second.
+    Oth,
+    /// `keys`, a set's.
+    Keys,
+}
+
+impl Member {
+    /// Every one.
+    pub const ALL: [Self; 19] = [
+        Self::Kty,
+        Self::Kid,
+        Self::Use,
+        Self::KeyOps,
+        Self::Alg,
+        Self::Crv,
+        Self::X,
+        Self::Y,
+        Self::D,
+        Self::N,
+        Self::E,
+        Self::P,
+        Self::Q,
+        Self::Dp,
+        Self::Dq,
+        Self::Qi,
+        Self::K,
+        Self::Oth,
+        Self::Keys,
+    ];
+
+    /// Its name in the JSON.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Kty => "kty",
+            Self::Kid => "kid",
+            Self::Use => "use",
+            Self::KeyOps => "key_ops",
+            Self::Alg => "alg",
+            Self::Crv => "crv",
+            Self::X => "x",
+            Self::Y => "y",
+            Self::D => "d",
+            Self::N => "n",
+            Self::E => "e",
+            Self::P => "p",
+            Self::Q => "q",
+            Self::Dp => "dp",
+            Self::Dq => "dq",
+            Self::Qi => "qi",
+            Self::K => "k",
+            Self::Oth => "oth",
+            Self::Keys => "keys",
+        }
+    }
+}
+
+impl fmt::Display for Member {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Which of a key's own statements forbids what was asked of it
+/// (RFC 7517 4.2 to 4.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// Its `use` is the other one.
+    Use,
+    /// Its `key_ops` do not have the operation.
+    KeyOps,
+    /// Its `alg` is another algorithm.
+    Alg,
+}
+
+/// Why npro-jose refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The text is not JSON as npro-json takes it (I-JSON: a member named
+    /// twice is refused), or has a string longer than the scratch's
+    /// `token`, or more names than its `names`.
+    Json(npro_json::ErrorKind),
+    /// The scratch storage is one the parser cannot use.
+    Scratch,
+    /// The document is JSON and not an object, or has something after
+    /// one.
+    Shape,
+    /// The member's value is not the JSON type it must be.
+    Type(Member),
+    /// The key's type needs the member, and it is not there.
+    Missing(Member),
+    /// The member is not base64url as JOSE writes it: no padding, the url
+    /// alphabet, one spelling.
+    Encoding(Member),
+    /// The member is longer than npro takes: [`crate::jwk::ELEMENT_MAX`],
+    /// [`crate::jwk::KID_MAX`].
+    TooLong(Member),
+    /// The member says something npro does not do: a `kty`, `crv`, `use`
+    /// or `alg` it has not, or an RSA key of more than two primes.
+    Unsupported(Member),
+    /// The member says the same thing twice.
+    Repeated(Member),
+    /// The parts are not a key.
+    Key(KeyError),
+    /// An RSA key of under [`crate::jwk::RSA_MIN_BITS`] bits.
+    Weak,
+    /// The output does not fit the buffer given for it, or the key the
+    /// storage given for it.
+    BufferTooSmall,
+    /// The key says it is not for this.
+    Refused(Refusal),
+    /// A symmetric key has no public part.
+    Symmetric,
+    /// The crypto library refused, or is not there.
+    Crypto(npro_gencrypto::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(kind) => write!(f, "not JSON: {kind}"),
+            Self::Scratch => f.write_str("the scratch storage cannot be used"),
+            Self::Shape => f.write_str("not one JSON object"),
+            Self::Type(m) => write!(f, "\"{m}\" is not the type it must be"),
+            Self::Missing(m) => write!(f, "\"{m}\" is missing"),
+            Self::Encoding(m) => write!(f, "\"{m}\" is not base64url"),
+            Self::TooLong(m) => write!(f, "\"{m}\" is too long"),
+            Self::Unsupported(m) => write!(f, "\"{m}\" is something not done here"),
+            Self::Repeated(m) => write!(f, "\"{m}\" says something twice"),
+            Self::Key(e) => write!(f, "not a key: {e}"),
+            Self::Weak => f.write_str("an RSA key of under 2048 bits"),
+            Self::BufferTooSmall => f.write_str("buffer too small"),
+            Self::Refused(Refusal::Use) => f.write_str("the key's \"use\" is for something else"),
+            Self::Refused(Refusal::KeyOps) => {
+                f.write_str("the key's \"key_ops\" do not have the operation")
+            }
+            Self::Refused(Refusal::Alg) => f.write_str("the key's \"alg\" is another algorithm"),
+            Self::Symmetric => f.write_str("a symmetric key has no public part"),
+            Self::Crypto(e) => write!(f, "crypto: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+impl From<KeyError> for Error {
+    fn from(e: KeyError) -> Self {
+        Self::Key(e)
+    }
+}
+
+impl From<npro_gencrypto::Error> for Error {
+    fn from(e: npro_gencrypto::Error) -> Self {
+        match e {
+            npro_gencrypto::Error::Key(k) => Self::Key(k),
+            npro_gencrypto::Error::BufferTooSmall => Self::BufferTooSmall,
+            npro_gencrypto::Error::Unsupported(_)
+            | npro_gencrypto::Error::Failed
+            | npro_gencrypto::Error::Length => Self::Crypto(e),
+        }
+    }
+}
+
+impl From<npro_json::Error> for Error {
+    fn from(e: npro_json::Error) -> Self {
+        Self::Json(e.kind())
+    }
+}

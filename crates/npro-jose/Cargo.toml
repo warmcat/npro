@@ -1,0 +1,20 @@
+[package]
+name        = "npro-jose"
+description = "JOSE for npro: JSON Web Keys, Signatures, Encryption and Tokens, sans-IO, over npro-gencrypto"
+readme      = "../../README.md"
+keywords    = ["jose", "jwt", "jwk", "sans-io", "no-std"]
+categories  = ["cryptography", "authentication", "no-std"]
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+homepage.workspace     = true
+repository.workspace   = true
+
+[dependencies]
+npro-core.workspace      = true
+npro-gencrypto.workspace = true
+npro-json                = { path = "../npro-json", version = "0.0.2" }
+
+[lints]
+workspace = true

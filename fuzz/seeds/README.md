@@ -31,6 +31,16 @@ The protocol crates' targets start from the C library's corpora
   noncharacters, numbers and escapes RFC 8259 has and has not, a lone
   number, a policy like npro.rs', and `tight-*` ones reaching the small
   storage's limits;
+- `jwk`: C's `fuzz/fuzz-jose/seeds/jwk-*`, as `c-jwk-*`, each with
+  npro's control byte of 0 in place of C's two, which choose the api
+  and a key (`jwk-roundtrip-rsa` is then `jwk-rsa`, and is left out); the keys of
+  `crates/npro-jose/tests/keys/`, which are RFC 7517's and 7638's, whole
+  and each key of a set by itself, each behind a control byte of 0; and
+  some written for it: private keys on a curve
+  and of the octet kind, members to ignore, sets with what is no key in
+  them, keys to refuse, `tight-*` ones with the control byte's
+  small scratch and store, and `regress-*`, which are what the target
+  found: one key and no set, given with the white space after it;
 - `ws-server`: C's `fuzz/fuzz-ws/seeds`, each behind a control byte of 0,
   named as there;
 - `ws-pmd`: C's `fuzz/fuzz-ws-pmd/seeds`, each behind a control byte of

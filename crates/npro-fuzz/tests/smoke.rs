@@ -339,6 +339,11 @@ fn json() {
 }
 
 #[test]
+fn jwk() {
+    smoke(Target::Jwk, seeded).unwrap();
+}
+
+#[test]
 fn ws_server() {
     smoke(Target::WsServer, seeded).unwrap();
 }
@@ -386,6 +391,7 @@ fn every_target_has_a_smoke_test() {
         "chunked",
         "uri",
         "json",
+        "jwk",
         "ws-server",
         "ws-client",
         "ws-pmd",

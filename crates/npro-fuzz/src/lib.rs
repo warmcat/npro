@@ -28,6 +28,7 @@ mod h1;
 mod h2;
 mod h2_server;
 mod json;
+mod jwk;
 mod proxy;
 mod ss;
 mod targets;
@@ -42,6 +43,7 @@ pub use h1::{chunked, h1_request, h1_response, uri};
 pub use h2::h2_hpack;
 pub use h2_server::h2_server;
 pub use json::json;
+pub use jwk::jwk;
 pub use proxy::proxy;
 pub use ss::ss_server;
 pub use targets::{base64, sha1, transcript, utf8};
@@ -80,6 +82,8 @@ pub enum Target {
     Uri,
     /// [`json`]: a JSON document, as npro-json parses it.
     Json,
+    /// [`jwk`]: a JSON Web Key, and a set of them, as npro-jose reads them.
+    Jwk,
     /// [`ws_server`]: the ws frame parser, as a server.
     WsServer,
     /// [`ws_client`]: the ws frame parser, as a client.
@@ -111,7 +115,7 @@ pub enum Target {
 
 impl Target {
     /// Every target.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Utf8,
         Self::Sha1,
         Self::Base64,
@@ -121,6 +125,7 @@ impl Target {
         Self::Chunked,
         Self::Uri,
         Self::Json,
+        Self::Jwk,
         Self::WsServer,
         Self::WsClient,
         Self::WsPmd,
@@ -147,6 +152,7 @@ impl Target {
             Self::Chunked => "chunked",
             Self::Uri => "uri",
             Self::Json => "json",
+            Self::Jwk => "jwk",
             Self::WsServer => "ws-server",
             Self::WsClient => "ws-client",
             Self::WsPmd => "ws-pmd",
@@ -178,6 +184,7 @@ impl Target {
             Self::Chunked => chunked(data),
             Self::Uri => uri(data),
             Self::Json => json(data),
+            Self::Jwk => jwk(data),
             Self::WsServer => ws_server(data),
             Self::WsClient => ws_client(data),
             Self::WsPmd => ws_pmd(data),
