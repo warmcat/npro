@@ -16,6 +16,7 @@ mod gencrypto {
     use npro_io as _;
     use npro_jose as _;
     use npro_json as _;
+    use npro_login as _;
     use npro_ss as _;
     use npro_test::gencrypto::{self, Defaults};
     use npro_ws as _;

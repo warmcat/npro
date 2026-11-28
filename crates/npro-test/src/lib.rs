@@ -14,8 +14,8 @@
 //!
 //! And it holds a crypto backend to npro-gencrypto's traits:
 //! [`gencrypto`], which a backend's own tests call, since no backend is
-//! in npro's graph; and npro-jose over that backend to the RFCs:
-//! [`jose`].
+//! in npro's graph; npro-jose over that backend to the RFCs: [`jose`];
+//! and npro-login's guard over it to what a session is: [`login`].
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -28,6 +28,7 @@
 
 pub mod gencrypto;
 pub mod jose;
+pub mod login;
 mod transcript;
 
 pub use transcript::{Error, MAX_BYTES, MAX_STEPS, Side, Step, StepKind, Transcript, vendored};

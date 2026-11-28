@@ -13,6 +13,7 @@ mod jose {
     use npro_io as _;
     use npro_jose::jwk::Kind;
     use npro_json as _;
+    use npro_login as _;
     use npro_ss as _;
     use npro_test::jose::{self, Check};
     use npro_ws as _;

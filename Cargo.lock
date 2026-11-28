@@ -209,6 +209,7 @@ dependencies = [
  "npro-io",
  "npro-jose",
  "npro-json",
+ "npro-login",
  "npro-ss",
  "npro-ws",
 ]
