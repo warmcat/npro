@@ -1,0 +1,295 @@
+# Login and the oauth2 client
+
+**Decided (2026-11-28)**, as proposed that day and settled with Andy
+("Decided", at the end).  It is stage 2 of "The first goal" in
+[ss-design.md](ss-design.md): routes of an npro server that only
+someone logged in at a remote lws auth server may reach.  It is built
+on [crypto.md](crypto.md)'s `npro-jose`, which is done.
+
+The C it replaces was read at `4ceb3415f`; where this says what C
+does, that is what its code does there.  **It is not a port of
+`lws-login`**: that was written some months ago and grew by accretion,
+and npro's is to be the cleaner one, aligned with the oauth flow
+itself, which lws is later brought to, not the other way.  What is
+fixed is the lws auth server: npro works with it, and where it lacks
+what a clean client needs, it is the auth server that is fixed first.
+
+## What it is in C
+
+Three protocols on the vhost, and a mount option:
+
+- **`interceptor-path`** on a mount names another mount, a callback
+  protocol's, which is asked of every request
+  (`LWS_CALLBACK_HTTP_INTERCEPTOR_CHECK`): pass, or the request is
+  diverted to that protocol to answer.  (`lws-interceptor.h` itself is
+  the captcha engine, and is not this.)
+- **`lws-login`** is what is asked.  It runs no oauth flow: it checks
+  a cookie, `auth_session`, holding a JWT the auth server signed, and
+  passes the request with five headers saying who it is, or sends the
+  browser to `auth-server-url` with a 303.  It also serves a few paths
+  under any mount it guards (`.lws-login-status`, `-refresh`,
+  `-logout`, `-sso`, and a widget's js and css), renews a session
+  through the auth server, and may hold a ws link to it, the *auth
+  feed*, for the key and for who has been revoked.
+- **`lws_login_client`** is its outbound side: the h1 client its
+  renewals go by.
+- **`lws-oauth2-client`**, at `/oauth`, is the code flow, when
+  `auth-server-url` is the site's own `/oauth/login`: PKCE, a `state`,
+  a cookie binding the browser to it, the token fetched server to
+  server, and the cookies planted.  It does not look inside the token:
+  `lws-login` does, on the next request.
+
+npro.rs has the three, with the JWK pinned in its conf, guarding
+`/sai`, `/docrepo` and the deaddrop.
+
+### The contract with the auth server
+
+What a relying party depends on, and so what npro must do exactly:
+
+| | |
+|---|---|
+| the session cookie | `auth_session` (not `__Host-`): `Path=/`, a `Domain` if configured, `Max-Age`, `HttpOnly; SameSite=Lax; Secure` |
+| its token | a compact JWS, ES256 by a P-256 key by default: `{"iss":"<auth-domain>","pur":"sso","sub":"<username>","uid":N,"sec":<epoch>,"iat":N,"auth_time":N,"exp":N,"grants":{"<service>":<level>,…}}`.  No `aud`, no `nbf`, no `kid`; a device's also has `did` |
+| a grant | the level by the service's name, else that of `*`, else none |
+| the bounce | `303` to `<auth-server-url>/?service_name=<s>&redirect_uri=<the page, no query>` |
+| authorize | `302` to `<remote-auth-url>/api/authorize?client_id=…&redirect_uri=<…/oauth/callback>&state=…&code_challenge=…&code_challenge_method=S256&response_type=code[&service_name=…]`, with `__Host-auth_oauth_state=<nonce>` set for 300 s |
+| the callback | `/oauth/callback?code=…&state=…&iss=https://<auth host>` (RFC 9207) |
+| the token | `POST <remote-auth-url>/api/token`, a form: `grant_type=authorization_code&client_id=…&redirect_uri=…&code=…&code_verifier=…`, no `Origin`; `redirect_uri` byte for byte the one authorized.  Back: `{"access_token":"<jwt>","token_type":"Bearer","expires_in":N[,"refresh_token":"<64 hex>","refresh_expires_in":N]}` |
+| planted then | `auth_session=<access_token>`, `auth_csrf=<32 hex>`, and `auth_refresh_session=<refresh_token>` if there was one |
+| renewal | `POST <auth-api-url>/api/sso_exchange`, `csrf_token=<csrf>`, with `Cookie: __Host-auth_csrf=<csrf>; …the browser's own`, and `X-Forwarded-For`.  Back: `{"token":"<jwt>"}` |
+| logout | `303` to `<auth-api-url>/api/logout?redirect_uri=…`, the session cookie cleared |
+| the key | pinned (`jwt-jwk`), or `GET /api/.well-known/jwks.json`, or from the feed |
+| onward | `x-lws-login-state` (0 anonymous, 1 no grant, 2 user, 3 app admin, 4 global admin), `-admin`, `-grant-level`, `-sub`, `-service`; the client's own copies removed first |
+
+There is no discovery document, no `id_token`, no `scope`, no
+userinfo: it is oauth2 with PKCE and a JWT access token, not OIDC.
+The client is registered by a row in the auth server's
+`oauth_clients` (`client_id`, `redirect_uris`), which nothing but SQL
+inserts.
+
+## What it is here
+
+```
+npro-login       the guard, the code flow, the session   no_std, sans-IO
+  ├─ npro-jose          the token verified; a JWK or a JWKS read
+  ├─ npro-gencrypto     SHA-256, random, constant-time compare
+  └─ npro-json, npro-core
+npro-cli         `Service::Login`, a route's `guard`, the stream to
+                 the auth server, the policy for both
+```
+
+One crate and one service where C has three protocols.  It knows no
+sockets and no http server: it is given what a request said (its
+path, query, cookies, the peer, whether tls carried it, the time) and
+answers with what to do, as `npro-files` and `npro-proxy` do.
+
+What C's interceptor is for is kept, because it is the good part: **a
+route says it is guarded, and what it serves knows nothing of oauth**.
+The guard runs first, on the route's own urls; it decides, and does
+what login needs done there (a redirect, the callback, the status a
+page's script asks for); and what passes reaches the service with
+headers saying who it is.
+
+### The guard
+
+A route names a guard; the front asks it before the route's service
+sees the request, of every method and of a ws upgrade alike (C's
+G-489 was a gate plain requests met and an upgrade did not).
+
+```rust
+match login.check(&request, now) {
+    Verdict::Pass(who)      => /* the service, with who.headers() onward */,
+    Verdict::Answer(answer) => /* a redirect, a refusal, or login's own */,
+    Verdict::Fetch(fetch)   => /* ask the auth server, and come back */,
+}
+```
+
+- Every session cookie of the name is tried, and of those that verify
+  and are live the one ending last is the session, as C.
+- The token is verified by `npro-jose`: the algorithm is the key's,
+  and a token naming another is refused.
+- `pur` must be `sso`; `exp` is needed; `nbf` is held to if there;
+  `iss` and `aud` are held to if the policy names them.  The claims
+  are the payload's own members, read by structure.
+- A session names someone a header can carry: a `sub` of printable
+  ASCII, 127 bytes at most, as C's limit; another is no session.
+  `grants` is a level by each service's name, every one of them a
+  number; C passes over one that is not.
+- `Who` is `sub`, `uid`, the grant level for the route's service, and
+  the state the onward headers carry: **`x-lws-login-state`,
+  `-admin`, `-grant-level`, `-sub`, `-service`, as C's**, since what
+  is behind (sai) reads them.  The client's own copies are removed
+  whatever the verdict, which is what makes them safe to believe; a
+  service must also be reachable only through the guard, which is the
+  deployment's to see to, as with C.
+- A route may let the anonymous through (`unauth-allow`), stamped as
+  what they are.
+
+### The flow is oauth's, begun by the guard
+
+C bounces the browser to `/oauth/login`, another plugin, which then
+begins the code flow.  Here the guard begins it: a navigation with no
+session is answered with the 302 to the auth server's
+`/api/authorize`, PKCE and all, and comes back to the one path the
+auth server has registered, `/oauth/callback`, which is the guard's
+too.
+
+- `state`, a verifier and a nonce from the library's random; the
+  pending login kept in a table of declared size, per peer too, for
+  300 s; the nonce in `__Host-auth_oauth_state`.
+- The callback: `iss` must be the auth server (RFC 9207); `state` is
+  used once and compared in constant time, with the cookie's nonce;
+  then the token request, which the front carries over an SS client
+  stream on tls (the runner already makes such connections, for
+  certificate distribution).
+- **The token is verified before it is planted**: signature, `pur`,
+  time.  C plants what `/api/token` returned unread.
+- What is not a navigation cannot be sent anywhere: a script's
+  request, a POST, a ws upgrade with no session is 401.
+
+### A session's end
+
+A token lasts a day by default.  **When it ends, a navigation goes
+round the code flow again**, which the auth server answers at once,
+with no form, while its own session lasts (30 days by default).  That
+is the flow as oauth has it, and needs nothing C's `sso_exchange`,
+`auth_csrf` and `auth_refresh_session` were for, so npro has none of
+the three.
+
+Renewal without a navigation, for a page that stays open past its
+token, is oauth's refresh grant (`grant_type=refresh_token` at
+`/api/token`), which **the lws auth server has not**: it issues a
+refresh token and has no grant that takes one.  That is asked of the
+auth server ("Asked of C") and built here when it is there.
+
+### What a page asks
+
+A guarded page shows who is logged in: sai's loads `lws-login.js`
+beside itself, calls `renderLwsLoginStatus()`, and fetches
+`.lws-login-status`.  Those names stay, as the last segment of any
+guarded url, answered by the guard: the status as JSON, and a script
+and stylesheet of npro's own for the small display, with the links to
+log in and out.
+
+**Logout is a POST**, and C's is a GET anyone's page can cause: it is
+taken only from the site's own pages (`Origin`, or `Sec-Fetch-Site`,
+must say so; the session cookie is `SameSite=Lax`, which a cross-site
+POST does not carry), and clears the session.  Ending the auth
+server's own session as well is its `/api/logout`: how a relying
+party asks for that properly is under "Asked of C".
+
+### Where it differs from C, on purpose
+
+- one service, and the guard begins the flow;
+- a token verified before it is planted;
+- no `sso_exchange`, no csrf and refresh cookies: reauthorization by
+  the flow, and oauth's refresh grant when the server has it;
+- logout by POST from the site's own pages;
+- `x-forwarded-proto` believed only where the policy says a proxy is
+  in front;
+- a session with no grant stamped as that (state 1) on a route that
+  lets the anonymous through, where C stamps it anonymous with no
+  `sub`;
+- base64url without padding for `state`, the verifier and the
+  challenge, as RFC 7636 has them;
+- login's own paths matched as the last segment, exactly;
+- the native SSO post (`.lws-login-sso`), the device flow and its
+  waiting room, and the captcha are not here.
+
+### The policy
+
+```json
+"services": {
+  "login": { "type": "login",
+             "auth": "https://auth.warmcat.com",
+             "client-id": "npro-rs",
+             "jwk": "/etc/npro/auth.pub.json",
+             "cookie": "auth_session", "cookie-domain": "npro.rs" },
+  "sai":   { "type": "proxy", "to": "unix:/run/sai.sock" }
+},
+"vhosts": { "npro.rs": { "routes": [
+  { "path": "/oauth/callback", "to": "login" },
+  { "path": "/sai", "to": "sai",
+    "guard": { "by": "login", "service": "sai", "min-grant": 1 } }
+] } }
+```
+
+A guard naming a service that is not a login, or a login whose vhost
+has no route for its callback, fails the load, as any name that
+refers to nothing does.  The key is a file at first; from the auth
+server's `/api/.well-known/jwks.json` with the flow, once there is a
+stream to fetch it by.
+
+## Tests
+
+- **The guard**, with no library, by `NoCrypto`, for everything short
+  of the signature: cookies, claims, limits, what is refused and as
+  what.  Its fuzz target: a cookie header and a request, the verdict
+  never passing without a verified token.
+- **Over a backend**, a suite in `npro-test` as JOSE's is: tokens
+  signed as the auth server signs them, and tokens the C auth server
+  did sign, kept as fixtures with how they were made.
+- **The flow**, in memory: a scripted auth server answering
+  `/api/token`, and every refusal of the callback (no state, a used
+  one, a wrong `iss`, another browser's cookie, a token that does not
+  verify).
+- **Against the lws auth server**, at auth.warmcat.com, reached on
+  the LAN (Andy, 2026-11-28): it publishes its key (EC, P-256) at
+  `/api/.well-known/jwks.json`.  A run through the flow needs a row in
+  its `oauth_clients` for the test host's callback, and a user to log
+  in as, which are Andy's to give.
+
+## In stages
+
+1. `npro-login`: the guard with the key from a file, its headers, the
+   refusal; the route guard in the policy and the front, ws upgrades
+   included; tests, fuzz target, the suite's part.  *The crate is
+   built (2026-11-28)*: `Guard::check` gives a `Verdict`, `Pass` with
+   `Who` and the onward headers or `Refuse`, with its tests, the
+   `login` fuzz target, and `npro_test::login`, which a backend's
+   tests run (aws-lc's do).  *Not yet*: the route guard in the policy
+   and the front, which is what makes a route guarded.
+2. The flow: the redirect to authorize, `/oauth/callback`, the token
+   request over a client stream, the key from JWKS.
+3. What a page asks: the status, the script and stylesheet, logout.
+4. Revocation ("Open").
+5. Against auth.warmcat.com, and then npro.rs' own routes.
+
+## Asked of C
+
+For the lws auth server, found on the way; none stops stages 1 to 3.
+
+1. **The refresh grant**: `grant_type=refresh_token` at `/api/token`,
+   rotating the token, for renewal without a navigation.
+2. **Logout begun by a relying party**: a way for one to end the auth
+   server's session that is not a cross-site GET (its own GET refuses
+   those by `Sec-Fetch-Site`, and its POST wants its own csrf).
+3. `username` and service names go into the token's JSON unescaped.
+4. The `iss` claim is the bare domain while the callback's `iss` is
+   `https://<Host>`: one issuer has two names.
+
+## Decided
+
+- 2026-11-28: not a port of `lws-login`: a cleaner implementation
+  aligned with the oauth flow, which lws is brought to later.  The
+  constraint is the lws auth server, fixed first where it must be.
+- 2026-11-28: the interceptor's shape is kept: the route is guarded,
+  the guard acts on the route's own urls, and what is served knows
+  nothing of oauth; a page's status display is the guard's too.
+- 2026-11-28: the onward headers stay `x-lws-login-*`.
+- 2026-11-28: one service.
+- 2026-11-28: logout is a POST, protected against other sites.
+- 2026-11-28: tested against auth.warmcat.com, on the LAN.
+
+## Open
+
+1. **Revocation.**  With the key alone, a user revoked at the auth
+   server stays in until the token ends, a day at its default.  C
+   closes that with the *auth feed*, a ws link the auth server pushes
+   its users' epochs and grants down, of its own design.  Whether
+   npro.rs' `lws-login` uses it now, and whether npro takes it as it
+   is or something of oauth's (short tokens with the refresh grant, or
+   RFC 7662 introspection), is not settled.
+2. **A token's lifetime** is the auth server's; with reauthorization
+   by navigation only, a page open past it finds its script's
+   requests refused until it is loaded again.

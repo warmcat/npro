@@ -54,7 +54,7 @@ else is on it.  A new workspace crate is added to it when it is created.
 | crates | may depend on |
 |---|---|
 | the protocol crates: npro-core, -h1, -ws, -h2, -h3, -quic, -wt, -mqtt, -http | nothing, except crates agreed below, each behind an opt-in feature, `no_std`, and with no build script |
-| npro-gencrypto, and what does crypto through it (npro-jose) | `zeroize` alone, and never a crypto library: a library is bound to npro-gencrypto's traits by a backend outside this workspace, as tls' provider is ([crypto.md](crypto.md)) |
+| npro-gencrypto, and what does crypto through it (npro-jose, npro-login) | `zeroize` alone, and never a crypto library: a library is bound to npro-gencrypto's traits by a backend outside this workspace, as tls' provider is ([crypto.md](crypto.md)) |
 | npro-io, the driver and the IO adapters | nothing without features; std, and the crates of each adapter's feature and of its tls decision ([io-model.md](io-model.md)) |
 | integrations with a runtime or framework, such as tokio | that runtime, in its own opt-in crate or feature, never a default |
 | npro-test, npro-fuzz, tools | what testing needs, admitted like anything else |

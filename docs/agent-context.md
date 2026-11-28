@@ -96,7 +96,7 @@ These came from real incidents, not taste.
   - The workspace's members today: `npro-core`, `npro-h1`, `npro-h2`,
     `npro-ws`, `npro-io`, `npro-json`, `npro-ss`, `npro-files`,
     `npro-proxy`, `npro-cgi`, `npro-certdist`, `npro-gencrypto`,
-    `npro-jose` and the facade `npro`;
+    `npro-jose`, `npro-login` and the facade `npro`;
     `npro-test` and `npro-fuzz`, which are not published; and `npro-cli`,
     a workspace of its own.
   - Reserved on crates.io by Andy: `npro`, `npro-core`, `npro-h1`,

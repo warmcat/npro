@@ -168,6 +168,15 @@ name = "npro-json"
 version = "0.0.2"
 
 [[package]]
+name = "npro-login"
+version = "0.0.2"
+dependencies = [
+ "npro-gencrypto",
+ "npro-jose",
+ "npro-json",
+]
+
+[[package]]
 name = "npro-proxy"
 version = "0.0.2"
 dependencies = [

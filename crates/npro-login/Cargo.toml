@@ -1,0 +1,20 @@
+[package]
+name        = "npro-login"
+description = "Login for npro: a route guarded by a session an oauth2 authorization server signed, sans-IO"
+readme      = "../../README.md"
+keywords    = ["oauth2", "login", "jwt", "sans-io", "no-std"]
+categories  = ["authentication", "web-programming", "no-std"]
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+homepage.workspace     = true
+repository.workspace   = true
+
+[dependencies]
+npro-gencrypto.workspace = true
+npro-jose.workspace      = true
+npro-json                = { path = "../npro-json", version = "0.0.2" }
+
+[lints]
+workspace = true

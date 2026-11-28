@@ -53,6 +53,7 @@ allow = [
 	"npro-certdist",
 	"npro-gencrypto",
 	"npro-jose",
+	"npro-login",
 	"npro-fuzz",
 	"npro-test",
 
