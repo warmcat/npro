@@ -911,6 +911,101 @@ mod jwk {
         );
     }
 
+    /// What C's `lws-crypto-jwk` wrote: the private key, and the public.
+    const C_MADE: [(&str, &[u8], &[u8]); 5] = [
+        (
+            "rsa-2048",
+            include_bytes!("keys/c/rsa-2048.private.json"),
+            include_bytes!("keys/c/rsa-2048.public.json"),
+        ),
+        (
+            "rsa-4096",
+            include_bytes!("keys/c/rsa-4096.private.json"),
+            include_bytes!("keys/c/rsa-4096.public.json"),
+        ),
+        (
+            "ec-p256",
+            include_bytes!("keys/c/ec-p256.private.json"),
+            include_bytes!("keys/c/ec-p256.public.json"),
+        ),
+        (
+            "ec-p384",
+            include_bytes!("keys/c/ec-p384.private.json"),
+            include_bytes!("keys/c/ec-p384.public.json"),
+        ),
+        (
+            "ec-p521",
+            include_bytes!("keys/c/ec-p521.private.json"),
+            include_bytes!("keys/c/ec-p521.public.json"),
+        ),
+    ];
+    const C_MADE_OCT: &[u8] = include_bytes!("keys/c/oct-256.private.json");
+
+    #[test]
+    fn a_key_c_made_is_read_and_written_back_byte_for_byte() {
+        for (name, private, _) in C_MADE {
+            let mut store = Vec::new();
+            let key = read(private, &mut store).unwrap();
+            assert!(key.key().is_secret(), "{name}");
+            assert_eq!(written(&key, Part::Private).as_bytes(), private, "{name}");
+        }
+        let mut store = Vec::new();
+        let oct = read(C_MADE_OCT, &mut store).unwrap();
+        assert_eq!(oct.kid(), Some("quote \" and \\ back"));
+        assert_eq!(oct.alg(), Some(Alg::Signing(Signing::Hs256)));
+        assert_eq!(written(&oct, Part::Private).as_bytes(), C_MADE_OCT);
+    }
+
+    #[test]
+    fn the_public_key_of_one_c_made_is_cs_but_for_what_npro_keeps() {
+        for (name, private, public) in C_MADE {
+            let (mut s0, mut s1) = (Vec::new(), Vec::new());
+            let key = read(private, &mut s0).unwrap();
+            let theirs = read(public, &mut s1).unwrap();
+            // the same key, whatever is said of it
+            assert_eq!(key.key().public(), Ok(*theirs.key()), "{name}");
+            assert_eq!(
+                (key.kid(), key.alg()),
+                (theirs.kid(), theirs.alg()),
+                "{name}"
+            );
+
+            let ours = written(&key, Part::Public);
+            let c = core::str::from_utf8(public).unwrap();
+            match name {
+                // C drops `use` from a public key; a verifier is who it
+                // is for
+                "rsa-2048" => assert_eq!(ours.replace(r#","use":"sig""#, ""), c),
+                "ec-p384" => assert_eq!(ours.replace(r#","use":"enc""#, ""), c),
+                // C keeps `decrypt` and drops `encrypt`
+                "ec-p521" => {
+                    assert!(c.contains(r#""key_ops":["verify","decrypt"]"#));
+                    assert_eq!(
+                        ours.replace(r#"["verify","encrypt"]"#, r#"["verify","decrypt"]"#),
+                        c
+                    );
+                }
+                // and where neither is said, the same bytes
+                _ => assert_eq!(ours, c, "{name}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_coordinate_keeps_its_leading_zeros_as_c_writes_them() {
+        // on P-521 the first byte is 0 or 1: an x beginning 00 is still
+        // 66 bytes, where an RSA number's zeros are no part of it
+        let (_, private, _) = C_MADE[4];
+        let mut store = Vec::new();
+        let key = read(private, &mut store).unwrap();
+        let Key::EcPrivate(k) = key.key() else {
+            panic!()
+        };
+        assert_eq!(k.public().curve(), Curve::P521);
+        assert_eq!((k.public().x().len(), k.d().len()), (66, 66));
+        assert_eq!(k.public().x()[0], 0);
+    }
+
     #[test]
     fn every_error_says_what_it_is() {
         for (e, text) in [
