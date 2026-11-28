@@ -14,8 +14,10 @@ use npro_jose::jws::{self, Header, Signer};
 use npro_jose::jwt::NumericDate;
 use npro_json::Storage;
 use npro_login::flow::{self, Callback, Client, PENDING_SECS, SEALED_MAX, Sealing};
+use npro_login::page::{self, LogsIn};
 use npro_login::{
-    Anonymous, Config, Guard, Level, ONWARD, Rule, State, TOKEN_MAX, TRIED_MAX, Verdict, Why, Work,
+    Anonymous, Config, Guard, Level, ONWARD, Rule, SUB_MAX, State, TOKEN_MAX, TRIED_MAX, Verdict,
+    Why, Work,
 };
 
 /// When the suite's sessions are checked.
@@ -941,6 +943,71 @@ fn the_flow<C: Crypto>(c: &C) -> Checked {
     too_long_is_wiped(&f, &state, &cookie)
 }
 
+/// What a page is told of who is there.
+fn a_pages_status<C: Crypto>(c: &C, keys: &Keys<'_>, guard: &Guard<'_, C>) -> Checked {
+    let told = |grants: &str, sub: &str, rule: &Rule<'_>, logs_in| -> Result<String, String> {
+        let token = signed(c, &keys.auth, Signing::Es256, &claims(sub, grants, 600))?;
+        let (mut out, mut text, mut names) =
+            (vec![0u8; TOKEN_MAX], vec![0u8; 256], vec![0u8; 1024]);
+        let mut work = Work {
+            out: &mut out,
+            json: Storage {
+                token: &mut text,
+                names: &mut names,
+            },
+        };
+        let header = cookie(&token);
+        let now = NumericDate::new(NOW);
+        let who = guard.who(c, [header.as_slice()], rule, now, &mut work);
+        let mut json = [0u8; page::STATUS_MAX];
+        page::status(&who, rule, logs_in, now, &mut json)
+            .map(str::to_owned)
+            .map_err(|e| e.to_string())
+    };
+    let end = NOW.saturating_add(600);
+    let admins = rule(2, Anonymous::Refused)?;
+    let anyone = rule(1, Anonymous::Allowed)?;
+    // a user, where the route wants an admin: who they are, though
+    // the route refuses them
+    is(
+        &told(r#"{"sai":1}"#, "andy", &admins, LogsIn::Here)?,
+        &format!(
+            r#"{{"logged_in":1,"login_state":2,"server_now":{NOW},"unauth_allow":0,"login_url":".lws-login-start","exp":{end},"identity":"andy","grant_level":1,"has_grant":0,"is_admin":0}}"#
+        ),
+        "a user, of a route for admins",
+    )?;
+    is(
+        &told(r#"{"sai":2}"#, "andy", &admins, LogsIn::Elsewhere)?,
+        &format!(
+            r#"{{"logged_in":1,"login_state":3,"server_now":{NOW},"unauth_allow":0,"login_url":"","exp":{end},"identity":"andy","grant_level":2,"has_grant":1,"is_admin":0}}"#
+        ),
+        "an admin of it",
+    )?;
+    is(
+        &told(r#"{"*":1}"#, "root", &admins, LogsIn::Here)?,
+        &format!(
+            r#"{{"logged_in":1,"login_state":4,"server_now":{NOW},"unauth_allow":0,"login_url":".lws-login-start","exp":{end},"identity":"root","grant_level":1,"has_grant":0,"is_admin":1}}"#
+        ),
+        "an admin of everything",
+    )?;
+    is(
+        &told(r#"{"other":3}"#, "andy", &anyone, LogsIn::Here)?,
+        &format!(
+            r#"{{"logged_in":1,"login_state":1,"server_now":{NOW},"unauth_allow":1,"login_url":".lws-login-start","exp":{end},"identity":"andy","grant_level":-1,"has_grant":0,"is_admin":0}}"#
+        ),
+        "someone with no grant of it",
+    )?;
+    // the longest name a session has still fits
+    let long = "n".repeat(SUB_MAX);
+    let json = told(r#"{"sai":4294967295}"#, &long, &anyone, LogsIn::Here)?;
+    is(&json.contains(&long), &true, "the longest name")?;
+    is(
+        &json.contains(r#""grant_level":4294967295,"#),
+        &true,
+        "the highest grant",
+    )
+}
+
 /// Runs the suite on `c`, which must sign and verify by ES256 and
 /// HS256 and make keys for them, and for the flow have random, SHA-256
 /// and AES-256-GCM.
@@ -964,7 +1031,7 @@ pub fn run<C: Crypto>(c: &C) -> Result<(), Failure> {
         check: "keys",
         why: e.to_string(),
     })?;
-    let checks: [(&'static str, &dyn Fn() -> Checked); 7] = [
+    let checks: [(&'static str, &dyn Fn() -> Checked); 8] = [
         ("who they are", &|| who_they_are(c, &keys, &guard)),
         ("what is no session", &|| {
             what_is_no_session(c, &keys, &guard)
@@ -976,6 +1043,7 @@ pub fn run<C: Crypto>(c: &C) -> Result<(), Failure> {
         ("as set up", &|| as_set_up(c, &keys)),
         ("the flow", &|| the_flow(c)),
         ("a session planted", &|| a_session_planted(c, &keys, &guard)),
+        ("a page's status", &|| a_pages_status(c, &keys, &guard)),
     ];
     for (check, tried) in checks {
         tried().map_err(|why| Failure { check, why })?;
