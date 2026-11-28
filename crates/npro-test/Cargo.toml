@@ -9,6 +9,10 @@ license.workspace      = true
 homepage.workspace     = true
 repository.workspace   = true
 
+[dependencies]
+# the crypto suite a backend's tests call, generic over its traits
+npro-gencrypto = { workspace = true }
+
 [dev-dependencies]
 npro-core = { path = "../npro-core", features = ["replay"] }
 npro-h1   = { path = "../npro-h1" }

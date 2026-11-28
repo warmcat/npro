@@ -183,6 +183,7 @@ version = "0.0.2"
 dependencies = [
  "npro-core",
  "npro-files",
+ "npro-gencrypto",
  "npro-h1",
  "npro-h2",
  "npro-io",

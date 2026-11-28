@@ -11,6 +11,10 @@
 //! README saying where it came from: `states/`, C's connection state table
 //! and what its test suite fired of it, and `h1/`, what C's h1 parser makes
 //! of a corpus of heads and chunked bodies.
+//!
+//! And it holds a crypto backend to npro-gencrypto's traits:
+//! [`gencrypto`], which a backend's own tests call, since no backend is
+//! in npro's graph.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -21,6 +25,7 @@
     )
 )]
 
+pub mod gencrypto;
 mod transcript;
 
 pub use transcript::{Error, MAX_BYTES, MAX_STEPS, Side, Step, StepKind, Transcript, vendored};
