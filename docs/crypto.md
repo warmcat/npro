@@ -1,9 +1,10 @@
 # Generic crypto and JOSE
 
 **Decided (2026-11-28)**, as proposed the day before and settled with
-Andy; built in the stages below, of which the first four are done:
+Andy; built in the stages below, of which the first five are done:
 `npro-gencrypto`, the aws-lc backend with the suite that holds it to
-vectors, and `npro-jose`'s keys, signatures and tokens.  What is still open is at the end.
+vectors, and `npro-jose`'s keys, signatures, tokens and encryption.
+What is still open is at the end.
 They come before the login and oauth2 work (ss-design.md, "Login and
 oauth2"), which is built on them.
 
@@ -214,7 +215,19 @@ appears.
   | PS256, PS384, PS512 | yes | no (`#if 0`, though `genrsa` does PSS) |
   | none | refused when the header is read | parsed, never verified, and signed if asked |
 
-- **`jwe`**: compact and flattened JSON, one recipient, as C.
+- **`jwe`**, *built (2026-11-28)*: compact and flattened JSON, one
+  recipient, as C.  A key is made ready once, as a `Decrypter` with
+  the `alg`s and the `enc`s it accepts, each a set, or as an
+  `Encrypter` for one of each; a JWE is taken apart as a `Compact`,
+  its header read (`Compact::header`: the two algorithms, `kid`,
+  `typ`, `cty`, and for an agreement `epk`, `apu`, `apv`), and
+  decrypted where its ciphertext is decoded (`Compact::decrypt`),
+  which is C's `lws_jwe_auth_and_decrypt()`.  `jwe::encrypt` is
+  `lws_jwe_encrypt()` with `lws_jwe_render_compact()`: it makes the
+  content key, the iv and for an agreement the sender's key from the
+  library's random source, each time, and writes the header.
+  `jwe::open` is the content decryption by itself, as C's
+  `lws_jwe_auth_and_decrypt_cbc_hs()` is public.
 
   | | here | C |
   |---|---|---|
@@ -229,7 +242,7 @@ appears.
 
   The key management and the content encryption are two steps with the
   content key between them, so every alg goes with every enc; C ties
-  key wrap and ECDH-ES to CBC-HS.
+  key wrap and ECDH-ES to CBC-HS.  The suite does all sixty.
 - **`jwt`**, *built (2026-11-28)*: a token signed from claims
   (`jwt::sign`); validated against a verifier (`jwt::validate`, which
   is `lws_jwt_signed_validate()` then `lws_jwt_token_sanity()`); the
@@ -308,6 +321,56 @@ the key text that went through it.
   of one while it works, and a key it keeps.  What is written to a
   caller's buffer is the caller's to wipe.
 
+And of a JWE:
+
+- **Five parts and no other number.**  C's
+  `lws_jws_compact_decode()` takes up to six and leaves its callers to
+  count.
+- **What is authenticated is the header's text as it was sent**, for
+  every algorithm.  C's ECDH-ES decodes the header and encodes it
+  again, which is the same text only when it was sent as it should
+  be; its other paths use what was sent.
+- **A key that is shared or agreed is not also sent**: with `dir` and
+  `ECDH-ES` the encrypted key is empty, or the JWE is refused (RFC
+  7516 5.2).  C never looks, and its tool sends one of random bytes
+  with `ECDH-ES`; so what `lws-crypto-jwe -e "ECDH-ES ..."` makes is
+  refused here until C stops (tests/jwe/c/README.md).
+- **A key wraps by its own length.**  `A128KW` is done with a key of
+  16 bytes; C takes the wrap from the key's length whatever the header
+  says, so that `A128KW` with 32 bytes is AES-256.  An encrypted key
+  is the length its algorithms make it, as C's F-029.
+- **Why a JWE did not decrypt is not said**: a key that does not
+  unwrap, a tag that does not match and a padding that is wrong are
+  one error.  Under CBC the tag is compared first, in constant time,
+  as C; what was in the buffer is wiped on every failure, where C
+  leaves the decrypted blocks after a padding that is wrong.  The
+  time an RSA-OAEP failure takes is the library's.
+- **`alg` and `enc` are each said once**: a second is refused with
+  any other duplicate member; C takes the last.
+- **`zip` is refused**, as of a JWS.
+- **`aad` is refused** in flattened JSON.  C does not read it, and so
+  takes for authenticated what was not: a compact JWE has no place for
+  it, and no one has asked for it yet.  What is not protected
+  (`unprotected`, `header`) is not read, as in C, so the algorithms
+  are the protected header's or there are none.  RFC 7520 5.10 to 5.12
+  are the tests of these.
+- **The sender's key is a point on a P curve**, each coordinate the
+  curve's length (C's F-040), on the recipient's curve; whether it is
+  on the curve is the library's to say.  An agreement on X25519 (RFC
+  8037) is not done, as in C.
+- **`apu` and `apv` are 64 bytes at most**, decoded.
+- **The content key is npro's to make.**  C has the caller bring it
+  with RSA-OAEP and key wrap, unchecked for length.
+- **A key that is the content key may name the content encryption as
+  its `alg`** (RFC 7520 5.6), and is then for `dir` with that alone.
+  An RSA key that says `encrypt` and `decrypt`, as WebCrypto's do, is
+  taken for RSA-OAEP as one that says `wrapKey` and `unwrapKey` is.  A
+  public key to agree with is held to its `use` and `alg`: it has no
+  operation of its own for `key_ops` to name.
+- **A JWE's header is written in the order of its names**, with no
+  white space.  C writes what its caller gave, and for an agreement
+  its own text, with spaces and a new line.
+
 ## Tests
 
 A test in Rust is not a program anyone ships: `cargo test` builds each
@@ -375,8 +438,13 @@ and so does one that starts.  `npro-test`'s own test runs the suite on
   which npro reads and writes back as the same bytes, and
   `tests/jws/c/` what `lws-crypto-jws` signed with them, compact by
   HS256, RS256, RS512, ES256, ES384 and ES512 and as flattened JSON,
-  which the suite verifies on a backend.  The other way, C's tools
-  given what npro signed, waits for `npro jws` to sign with.
+  which the suite verifies on a backend.  `tests/jwe/c/` has what
+  `lws-crypto-jwe` encrypted, by RSA-OAEP and RSA-OAEP-256, each key
+  wrap, and ECDH-ES with and without one on P-256, P-384 and P-521,
+  compact and as flattened JSON, which the suite decrypts; it was made
+  over OpenSSL, C having no RSA-OAEP over GnuTLS.  The other way, C's
+  tools given what npro signed and encrypted, waits for `npro jws`
+  and `npro jwe` to make them with.
 - **Fuzzing**, with `NoCrypto`, so the fuzz workspace gains no library:
   JWK import, the JOSE header, compact decoding, JWS and JWE JSON, and
   the DER writers against a reader; seeded from C's jose corpus.
@@ -405,9 +473,9 @@ Each a commit or a few, building and passing alone:
 3. `npro-jose`: `jwk`, with its tests and fuzz target, and the suite's
    part.  *Done.*
 4. `jws` and `jwt`, the same, and the suite's part.  *Done.*
-5. `jwe`, the same.
-6. The fixtures from C.  *Keys and signatures done, with the stages
-   they test; JWEs with 5, and npro's own given to C's tools with 7.*
+5. `jwe`, the same.  *Done.*
+6. The fixtures from C.  *Keys, signatures and JWEs done, with the
+   stages they test; npro's own given to C's tools with 7.*
 7. `npro jwk`, `jws`, `jwe`, their `--help`, README and tests.
 
 Login needs 1 to 4.
@@ -445,4 +513,15 @@ Login needs 1 to 4.
    any size its library takes; `dir` is in the table with no code
    behind it; a public export drops `encrypt` from `key_ops`; and
    `lws_jwt_token_sanity()` finds `exp`, `nbf` and `sub` by the first
-   textual match in the claims.
+   textual match in the claims.  And of JWE: `lws-crypto-jwe` sends a
+   random encrypted key with `ECDH-ES`, and exits 0 when it fails to
+   encrypt or decrypt; `lws_jwe_encrypt_rsa_aes_gcm()` reserves the
+   content key's length for the encrypted key and writes the
+   modulus's; ECDH-ES authenticates the header encoded again, not as
+   sent; `zip` is parsed as base64 and then nothing is done with it;
+   `aad` is written by the flattened renderer and never authenticated;
+   and the encrypt and decrypt paths return a length or 0 by which
+   algorithm it was.
+5. **JWE not done**, none of it asked for: the general serialization
+   (several recipients), `aad`, the unprotected headers, `zip`,
+   A*GCMKW, PBES2, and ECDH-ES on X25519.  C has none of them either.

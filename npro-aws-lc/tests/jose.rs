@@ -3,7 +3,10 @@
 //! out, RFC 7517's keys signing and verifying as the pairs they are,
 //! RFC 8037's signature, and keys made, written and read back; then a
 //! JWS by every algorithm, RFC 7515's worked examples and what C's
-//! `lws-crypto-jws` signed among them, and a JWT signed and validated.
+//! `lws-crypto-jws` signed among them, and a JWT signed and validated;
+//! and a JWE by every `alg` with every `enc`, RFC 7516's, RFC 7518's
+//! and RFC 7520's worked examples, node-jose's, and what C's
+//! `lws-crypto-jwe` encrypted among them.
 
 use npro_aws_lc::crypto::AwsLc;
 use npro_gencrypto::OkpCurve;
