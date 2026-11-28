@@ -65,7 +65,8 @@ pub enum Target {
     Utf8,
     /// [`sha1`]: SHA-1 fed in pieces against SHA-1 in one go.
     Sha1,
-    /// [`base64`]: encoding against decoding, and buffers of every size.
+    /// [`base64`]: encoding against decoding, and buffers of every size;
+    /// and base64url both ways.
     Base64,
     /// [`transcript`]: npro-test's transcript reader.
     Transcript,

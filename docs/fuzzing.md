@@ -20,7 +20,7 @@ Fuzzing runs in three places:
 |---|---|---|
 | `utf8` | `npro_core::utf8::Utf8Validator`, which checks ws text as it arrives | `core::str::from_utf8` over the whole text.  Fed a byte at a time, the validator must refuse at exactly the first byte no well-formed text could have next; fed in pieces of 0 to 16 bytes, it must refuse in the piece holding that byte, and go on refusing |
 | `sha1` | `npro_core::sha1::Sha1`, for the ws accept | the digest of the message fed in pieces equals the digest of it in one go |
-| `base64` | `npro_core::base64::encode` | a strict decoder in the harness gets the input back; exactly `encoded_len` bytes are used and no more written; a buffer one byte short, or empty, is refused with nothing written |
+| `base64` | `npro_core::base64::encode`, and `base64::url` both ways | a strict decoder in the harness gets the input back; exactly `encoded_len` bytes are used and no more written; a buffer one byte short, or empty, is refused with nothing written.  base64url: the input encodes to what decodes to it, and the input as text is refused or is the one spelling of what it decodes to |
 | `transcript` | npro-test's transcript reader | whatever it accepts keeps its limits, and step times never go backwards |
 | `h1-request` | `npro_h1::head` as a server | the head in one piece and in pieces comes to the same verdict and leaves the same table; a refused head stays refused; no value holds a CR, LF or NUL; a complete request's path from `/` has no `//`, `/./` or `/../` step and no `/.` or `/..` at its end.  The top bit of the first byte picks a 256 byte table with token limits, so limits are within reach |
 | `h1-response` | `npro_h1::head` as a client | as `h1-request` |

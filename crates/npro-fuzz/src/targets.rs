@@ -232,7 +232,12 @@ fn decode(text: &[u8]) -> Option<Vec<u8>> {
 /// use exactly `encoded_len` bytes and leave the rest alone, and decode back
 /// to the input; and into buffers one byte short and empty, which must be
 /// refused with nothing written.
+///
+/// And base64url as JOSE has it, both ways: the input encodes to
+/// something that decodes to it; and the input as text is refused, or
+/// decodes to bytes whose one encoding is that text.
 pub fn base64(data: &[u8]) {
+    base64url(data);
     let Some(len) = encoded_len(data.len()) else {
         finding(
             "base64",
@@ -284,6 +289,44 @@ pub fn base64(data: &[u8]) {
             "base64",
             format_args!("{text:?} does not decode to the input"),
         );
+    }
+}
+
+/// [`base64`]'s other half: `npro_core::base64::url`.
+fn base64url(data: &[u8]) {
+    let Some(len) = b64::url::encoded_len(data.len()) else {
+        finding(
+            "base64",
+            format_args!("no url encoded length for {} bytes", data.len()),
+        );
+    };
+    let mut text = vec![UNTOUCHED; len.saturating_add(4)];
+    if b64::url::encode(data, &mut text) != Ok(len) {
+        finding("base64", format_args!("url: {len} bytes were not used"));
+    }
+    let (encoded, spare) = text.split_at(len);
+    if spare.iter().any(|&b| b != UNTOUCHED) {
+        finding("base64", format_args!("url: wrote past the {len} it used"));
+    }
+    let mut back = vec![UNTOUCHED; data.len()];
+    if b64::url::decode(encoded, &mut back) != Ok(data.len()) || back != data {
+        finding(
+            "base64",
+            format_args!("url: {encoded:?} does not decode to the input"),
+        );
+    }
+
+    // the input as text: whatever is taken has no other spelling
+    let mut bytes = vec![0u8; data.len()];
+    if let Ok(n) = b64::url::decode(data, &mut bytes) {
+        let mut again = vec![0u8; data.len()];
+        let decoded = bytes.get(..n).unwrap_or(&[]);
+        if b64::url::encode(decoded, &mut again) != Ok(data.len()) || again != data {
+            finding(
+                "base64",
+                format_args!("url: took {data:?}, which is not how its bytes are written"),
+            );
+        }
     }
 }
 
