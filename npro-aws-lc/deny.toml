@@ -31,6 +31,8 @@ allow = [
 	# this workspace, and npro's crates it builds on
 	"npro-aws-lc",
 	"npro-gencrypto",
+	"npro-jose",
+	"npro-json",
 	"npro-test",
 	"npro-core",
 	"npro-h1",

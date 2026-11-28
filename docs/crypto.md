@@ -1,11 +1,11 @@
 # Generic crypto and JOSE
 
 **Decided (2026-11-28)**, as proposed the day before and settled with
-Andy; built in the stages below, of which the first two are done:
-`npro-gencrypto`, and the aws-lc backend with the suite that holds it to
-vectors.  What is still open is at the end.  They come before the login
-and oauth2 work (ss-design.md, "Login and oauth2"), which is built on
-them.
+Andy; built in the stages below, of which the first three are done:
+`npro-gencrypto`, the aws-lc backend with the suite that holds it to
+vectors, and `npro-jose`'s keys.  What is still open is at the end.
+They come before the login and oauth2 work (ss-design.md, "Login and
+oauth2"), which is built on them.
 
 ## Why
 
@@ -173,12 +173,19 @@ is refused everywhere, and a claim is found by structure, where C's
 `lws_jwt_token_sanity()` takes the first place the text `"exp":`
 appears.
 
-- **`jwk`**: a key or a `keys` set in, each of `oct`, `RSA`, `EC`
-  (P-256, P-384, P-521), `OKP` (Ed25519, X25519); out as public or
-  private, its members in RFC 7638's order; the thumbprint; generation;
-  the metadata (`kid`, `use`, `key_ops`, `alg`, `x5c`) with C's caps
-  (a `kid` of 256, an element of 512 bytes, so RSA to 4096 bits).  C's
-  rules for what a key must have are the key types' (above).
+- **`jwk`**, *built (2026-11-28)*: a key in (`Jwk::from_json`), each of
+  `oct`, `RSA`, `EC` (P-256, P-384, P-521) and `OKP` (Ed25519, Ed448,
+  X25519, X448, as npro-gencrypto names them: whether a backend has
+  the last three is its own answer); a set's keys, each as its own
+  text (`Keys`), so that one npro has not is refused by itself; out as
+  public or private (`Jwk::write`), its members in the order of their
+  names, which is C's output byte for byte and RFC 7638's input; the
+  thumbprint, by any hash; generation; and what the key says it is
+  for, `kid`, `use`, `key_ops` and `alg`, with C's caps (a `kid` of
+  256 bytes, an element of 512, so RSA to 4096 bits).  `x5c` is not
+  read: nothing here reads a certificate yet, and a key carrying one
+  needs scratch for its longest string.  The algorithms' names are
+  enums (`jwa`), which the next stages use.
 - **`jws`**: compact and flattened JSON, signed and verified.  General
   JSON (`signatures[]`) is refused, as in C.
 
@@ -215,7 +222,10 @@ appears.
   npro-login's.
 
 Storage is the caller's, as C's `temp`: what a parse needs at most is
-a `const`, and past it the input is refused.
+a `const`, and past it the input is refused.  A key's bytes are put in
+a store the caller gives and borrowed from it; the JSON parser works
+in scratch the caller gives (`npro_json::Storage`), which is wiped of
+the key text that went through it.
 
 #### Where it differs from C, on purpose
 
@@ -223,17 +233,35 @@ a `const`, and past it the input is refused.
   it accepts as a set (an enum, not a comma-separated list), the
   token's must be one of them, and the key's type and curve must be
   that algorithm's, as C's `lws_jws_sig_confirm()`.  A key that says
-  its `alg`, `use` or `key_ops` is held to it; C stores them and
-  enforces none.
+  its `alg`, `use` or `key_ops` is held to it (`Jwk::permits`); C
+  stores them as text and enforces none.  A `use` or `alg` npro has no
+  name for is refused when the key is read, since the key is then for
+  something npro cannot do; a `key_ops` entry npro has no name for is
+  dropped, which leaves the key for less.
+- **A key is checked when it is read**: its curve's name, a
+  coordinate's length against it, and that an RSA private key has all
+  five CRT terms or none (RFC 7518 6.3.2).  C checks the first two at
+  first use, takes `d`, `p`, `q` without the rest, and refuses `d`
+  alone, which the RFC allows and npro's types hold (a backend may
+  still refuse to sign with it, as aws-lc does).  `oth`, a third
+  prime, is refused.
+- **`key_ops` is the RFC's array.**  C reads an array as its last
+  element alone, and takes a string of names with spaces, which only
+  it writes; so C does not read back the `key_ops` it writes.
+- **base64url is JOSE's** (`npro_core::base64::url`): no padding, the
+  url alphabet, one spelling.  C takes either alphabet, white space and
+  padding.
+- **A set is read a key at a time.**  C's import gives up on a set at
+  its first key of an unknown type; RFC 7517 5 says to pass over it.
 - **`crit` is refused**, as C; **`zip` is refused**, where C parses it
   and does nothing, so hands back what is still compressed.
 - **RSA from 2048 bits.**
 - **`exp`**: as C, a token is good through the second it names, and no
   skew is allowed; `nbf` is required where C's sanity check requires
   it.
-- **A public export keeps `encrypt`** among `key_ops` and drops `sign`,
-  `decrypt` and the like; C drops `sign` and `encrypt`, and encrypting
-  is what a public key is for.
+- **A public export keeps `verify`, `encrypt` and `wrapKey`** among
+  `key_ops` and drops the rest; C drops `sign` and `encrypt` and keeps
+  `decrypt`.  It keeps `use`, which C drops from every public key.
 - **A secret is wiped when dropped**, with `zeroize`: what npro holds
   of one while it works, and a key it keeps.  What is written to a
   caller's buffer is the caller's to wipe.
@@ -253,7 +281,11 @@ live is the only question, and there are three places:
   run in the main gates and under miri.
 - **In `npro-test`**, as library modules a backend is passed to:
   `npro_test::gencrypto::run(&backend, &lacks)`, and
-  `npro_test::jose::run` to come.  They are C's two api tests, by
+  `npro_test::jose::run(&backend, &lacks)`, which has the keys' part so
+  far: RFC 7638's thumbprint, RFC 8037 A.3's and C's of its `oct` key;
+  RFC 7517 A.2's private keys signing what A.1's public keys verify;
+  RFC 8037 A.4's signature; and a key of each kind made, written, read
+  back and used.  They are C's two api tests, by
   vector.  *The first is built (2026-11-28)*: every operation `Op`
   names is tried, 106 of them, over `src/gencrypto/vectors.rs`, which
   `gencrypto/make.py` makes with OpenSSL's command and Python and
@@ -267,8 +299,8 @@ live is the only question, and there are three places:
   these are run.  For JOSE: RFC 7515 A.1 to A.5, RFC 7516 A.1 to A.4,
   RFC 7517 A to C, RFC 7518 B and C, RFC 7520, RFC 7638, RFC 8037.
 - **In a backend's workspace**, a short file that hands its backend to
-  those: `npro-aws-lc/tests/crypto.rs`, and one for JOSE to come, run
-  by `scripts/aws-lc.sh` and sai's `aws-lc-test`.  It runs the suite
+  those: `npro-aws-lc/tests/crypto.rs` and `tests/jose.rs`, run by
+  `scripts/aws-lc.sh` and sai's `aws-lc-test`.  It runs the suite
   twice: on the backend, and on `gencrypto::Defaults(&backend)`, which
   is the backend but for what npro builds by default, so that npro's
   key wrap is held to RFC 3394 over a real AES where the backend has
@@ -312,7 +344,8 @@ Each a commit or a few, building and passing alone:
    library, with its tests.  *Done.*
 2. `npro-test`: the gencrypto suite.  `npro-aws-lc`: the backend, and
    the suite run on it.  *Done.*
-3. `npro-jose`: `jwk`, with its tests and fuzz target.
+3. `npro-jose`: `jwk`, with its tests and fuzz target, and the suite's
+   part.  *Done.*
 4. `jws` and `jwt`, the same, and the suite's part.
 5. `jwe`, the same.
 6. The fixtures from C.

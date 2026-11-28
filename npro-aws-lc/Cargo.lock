@@ -117,6 +117,7 @@ dependencies = [
  "npro-gencrypto",
  "npro-h1",
  "npro-io",
+ "npro-jose",
  "npro-test",
  "rustls",
 ]
@@ -150,10 +151,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "npro-jose"
+version = "0.0.2"
+dependencies = [
+ "npro-core",
+ "npro-gencrypto",
+ "npro-json",
+]
+
+[[package]]
+name = "npro-json"
+version = "0.0.2"
+
+[[package]]
 name = "npro-test"
 version = "0.0.2"
 dependencies = [
  "npro-gencrypto",
+ "npro-jose",
+ "npro-json",
 ]
 
 [[package]]

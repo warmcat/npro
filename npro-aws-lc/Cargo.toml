@@ -31,6 +31,8 @@ aws-lc-rs      = { version = "1.18", default-features = false, features = ["aws-
 [dev-dependencies]
 # the suite every crypto backend is held to
 npro-test = { path = "../crates/npro-test" }
+# and JOSE over it, by the suite that is held to
+npro-jose = { path = "../crates/npro-jose" }
 npro-core = { path = "../crates/npro-core" }
 npro-h1   = { path = "../crates/npro-h1" }
 
