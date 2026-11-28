@@ -334,9 +334,9 @@ guard's `service`.  A guard `by` what is not a login, or a route naming a
 guard that is not there, fails the load, as any name that refers to
 nothing does.  The key is a file: the auth server's public key, or a
 secret shared with it; a private key is refused, since a front
-verifies and has no business holding what signs.  From the auth
-server's `/api/.well-known/jwks.json` is still to come: the stream
-to fetch it by is there now (the token request's).
+verifies and has no business holding what signs.  The key is not fetched
+from the auth server's `/api/.well-known/jwks.json` ("Decided"): a
+new key there is a new file here, and a restart.
 
 ## Tests
 
@@ -396,7 +396,7 @@ to fetch it by is there now (the token request's).
    session a browser got elsewhere; nothing here yet sends one to log
    in.
 2. The flow: the redirect to authorize, `/oauth/callback`, the token
-   request over a client stream, the key from JWKS.  *The crate's
+   request over a client stream.  *The crate's
    part is built (2026-11-28)*: `npro_login::flow`, sans-IO, with
    `begin` (the redirect and the cookie), `Callback` and `finish`
    (the token request's form, and where to go back to) and
@@ -408,7 +408,7 @@ to fetch it by is there now (the token request's).
    request over a client stream on tls, the browser's request waiting
    on it; `Guard::plant`, the session's cookie only once the token
    verifies; `npro-cli/tests/flow.rs`, against an auth server the
-   test plays over tls.  Not yet: the key from JWKS (it is a file).
+   test plays over tls.  The key stays a file ("Decided").
 3. What a page asks: the status, the script and stylesheet, logout.
    *Built (2026-11-28)*: `npro_login::page` and `Guard::who`, with
    their tests, the suite's "a page's status", and the `login` fuzz
@@ -447,6 +447,13 @@ For the lws auth server, found on the way; none stops stages 1 to 3.
 - 2026-11-28: one service.
 - 2026-11-28: logout is a POST, protected against other sites.
 - 2026-11-28: tested against auth.warmcat.com, on the LAN.
+- 2026-11-28: the key is pinned, a file, and not fetched from the
+  auth server's JWKS, for now (Andy).  Pinned, a guard trusts the one
+  key it was given, as npro.rs' `lws-login` does; fetched, it would
+  trust whatever the auth server's tls endpoint serves, by every CA
+  in `ca`.  Fetching would also want a verifier that owns its key, a
+  guard whose keys can change, and an answer for a guard with no key
+  yet.
 
 ## Open
 

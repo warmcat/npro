@@ -194,7 +194,7 @@ authority come after; nothing here stops them):
     under a key made at start: a restart ends the logins under way,
     which begin again.  The cookies are `Secure`: the site is to be
     served over tls.  docs/login.md is the design, and says what is
-    still to come (the key from the auth server's JWKS, revocation).
+    still to come (revocation).
 - **guards**: by name, what a route's `guard` asks before the route's
   service sees a request, C's `interceptor-path`: `by` a login;
   `service`, the name the auth server grants by; `min-grant`, the
