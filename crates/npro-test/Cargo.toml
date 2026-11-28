@@ -12,6 +12,9 @@ repository.workspace   = true
 [dependencies]
 # the crypto suite a backend's tests call, generic over its traits
 npro-gencrypto = { workspace = true }
+# and the JOSE suite, over the same
+npro-jose      = { workspace = true }
+npro-json      = { path = "../npro-json", version = "0.0.2" }
 
 [dev-dependencies]
 npro-core = { path = "../npro-core", features = ["replay"] }
