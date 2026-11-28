@@ -125,6 +125,12 @@ impl Identities {
         self.by_name.push((name.to_owned(), config));
     }
 
+    /// Whether there are none: no connection out is tls then.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
     fn find(&self, name: &str) -> Option<&Arc<ClientConfig>> {
         self.by_name.iter().find(|(n, _)| n == name).map(|(_, c)| c)
     }
@@ -279,10 +285,14 @@ impl Bound<'_> {
         U: Default + Send,
         A: for<'s, 'j> FnMut(&mut Streams<'s, U>, Instant, &Jobs<'j, Streams<'s, U>>) + Send,
     {
-        let tls = self
-            .listeners
-            .iter()
-            .any(|l| matches!(l.tls, Tls::Server { .. }));
+        // room for tls records, if any connection can be tls: one
+        // accepted on a tls listener, or one made out, which is tls only
+        // by an identity
+        let tls = !self.identities.is_empty()
+            || self
+                .listeners
+                .iter()
+                .any(|l| matches!(l.tls, Tls::Server { .. }));
         let records = if tls { size::RECORDS } else { 0 };
         // the dynamic table an h2 listener advertises, which Ss::new
         // checks every h2 listener agrees on
