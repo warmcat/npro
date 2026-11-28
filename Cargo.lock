@@ -117,6 +117,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "npro-gencrypto"
+version = "0.0.2"
+dependencies = [
+ "npro-core",
+ "zeroize",
+]
+
+[[package]]
 name = "npro-h1"
 version = "0.0.2"
 dependencies = [

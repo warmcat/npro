@@ -54,6 +54,7 @@ else is on it.  A new workspace crate is added to it when it is created.
 | crates | may depend on |
 |---|---|
 | the protocol crates: npro-core, -h1, -ws, -h2, -h3, -quic, -wt, -mqtt, -http | nothing, except crates agreed below, each behind an opt-in feature, `no_std`, and with no build script |
+| npro-gencrypto, and what does crypto through it (npro-jose) | `zeroize` alone, and never a crypto library: a library is bound to npro-gencrypto's traits by a backend outside this workspace, as tls' provider is ([crypto.md](crypto.md)) |
 | npro-io, the driver and the IO adapters | nothing without features; std, and the crates of each adapter's feature and of its tls decision ([io-model.md](io-model.md)) |
 | integrations with a runtime or framework, such as tokio | that runtime, in its own opt-in crate or feature, never a default |
 | npro-test, npro-fuzz, tools | what testing needs, admitted like anything else |
@@ -109,6 +110,13 @@ the Rust toolchain alone.
 Both are licensed MIT among alternatives (`miniz_oxide` MIT OR Zlib OR
 Apache-2.0, `adler2` 0BSD OR MIT OR Apache-2.0), and bring nothing else:
 their other dependencies are optional, and not enabled.
+
+Wiping secrets, npro-gencrypto's one dependency, in every build of it
+(decided with Andy, 2026-11-28, [crypto.md](crypto.md)):
+
+| crate | used by | feature | why | build script | unsafe | admitted in |
+|---|---|---|---|---|---|---|
+| `zeroize` 1.9 | npro-gencrypto | none: always | overwriting a key, or what a key was worked out from, before its memory is let go.  npro forbids `unsafe`, and safe Rust cannot promise it: a store to memory that is then dropped is one the compiler may remove.  Doing without would be an overwrite that may not happen, which is worse than a small, much-read crate's `unsafe`.  RustCrypto's, maintained actively, and already here as rustls' dependency (below).  `no_std`; without its default `alloc` feature, and without `derive`, so no proc-macro.  Its `rust-version` is 1.85, npro's.  Apache-2.0 OR MIT, and brings nothing with it | none | volatile writes and an atomic fence (18 uses), which is the whole of what it is for | the commit adding npro-gencrypto |
 
 tls, npro-io's opt-in `rustls` feature: rustls with no crypto provider,
 the application giving it one (decided with Andy, 2026-10-09,

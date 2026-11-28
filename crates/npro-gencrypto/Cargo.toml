@@ -1,0 +1,24 @@
+[package]
+name        = "npro-gencrypto"
+description = "Generic crypto for npro: the traits and key types a crypto library is bound to, and what needs no library"
+readme      = "../../README.md"
+keywords    = ["crypto", "sans-io", "no-std"]
+categories  = ["cryptography", "no-std"]
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+homepage.workspace     = true
+repository.workspace   = true
+
+[dependencies]
+# wiping secrets from memory, which forbid(unsafe_code) cannot promise:
+# docs/dependencies.md
+zeroize = { version = "1.9", default-features = false }
+
+[dev-dependencies]
+# its SHA-1, to hold the KDFs here to the RFCs' vectors with no library
+npro-core = { workspace = true }
+
+[lints]
+workspace = true

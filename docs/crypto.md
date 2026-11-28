@@ -1,9 +1,10 @@
 # Generic crypto and JOSE
 
-**Proposed (2026-11-27)**, not built: the design of `npro-gencrypto`
-and `npro-jose`, for Andy to decide; what he is asked is at the end.
-They come before the login and oauth2 work (ss-design.md, "Login and
-oauth2"), which is built on them.
+**Decided (2026-11-28)**, as proposed the day before and settled with
+Andy; built in the stages below, of which the first, `npro-gencrypto`,
+is done.  What is still open is at the end.  They come before the login
+and oauth2 work (ss-design.md, "Login and oauth2"), which is built on
+them.
 
 ## Why
 
@@ -51,7 +52,7 @@ npro does the same.
 ```
 npro-jose        JWK, JWS, JWE, JWT        no_std, sans-IO
     |
-npro-gencrypto   the traits and key types  no_std, no dependency
+npro-gencrypto   the traits and key types  no_std, zeroize alone
     ^
     | implemented by
 npro-aws-lc      aws-lc-rs                 its own workspace, as now
@@ -65,7 +66,8 @@ resolves; nothing new enters any graph.
 
 ### npro-gencrypto
 
-`no_std`, no dependencies, `forbid(unsafe_code)`.  It holds:
+`no_std`, `forbid(unsafe_code)`, and one dependency, `zeroize`, for
+wiping secrets (dependencies.md).  *Built (2026-11-28).*  It holds:
 
 - **The traits**, one per family, and `Crypto`, all of them together,
   which is what the code above is generic over (`fn verify<C: Crypto>`),
@@ -80,7 +82,7 @@ resolves; nothing new enters any graph.
   | `Aead` | AES-GCM, ChaCha20-Poly1305: iv, aad and tag the caller's | `lws_genaes_*` GCM, `lws_genchacha_crypt` |
   | `Rsa` | sign and verify, PKCS#1 v1.5 and PSS; OAEP and PKCS#1 v1.5 encryption; generation | `lws_genrsa_*` |
   | `Ec` | ECDSA sign and verify, signatures as R and S; ECDH; generation | `lws_genecdsa_*`, `lws_genecdh_*` |
-  | `Ed` | EdDSA | `lws_geneddsa_*` |
+  | `Okp` | EdDSA, and X25519's key agreement | `lws_geneddsa_*` |
   | `Kem` | ML-KEM-512, -768, -1024 | `lws_genkem_*` |
   | `Random` | bytes for keys, ivs and nonces | `lws_get_random()` |
 
@@ -92,10 +94,11 @@ resolves; nothing new enters any graph.
   be written.  A backend makes its own prepared key from one, once
   (an associated type), since a guard verifies a token on every request
   and must not parse the key each time.
-- **Algorithms as enums** (`Hash`, `Curve`, `AesMode`, `RsaPadding`):
+- **Algorithms as enums** (`HashAlg`, `Curve`, `AesMode`, `RsaSig`):
   no strings below JOSE.
 - **`Error`**: `Unsupported(what)`, `Key(why)`, `Failed` (a signature or
-  tag that does not verify, with no more said), `BufferTooSmall`.
+  tag that does not verify, with no more said), `BufferTooSmall`,
+  `Length`.
 - **What a backend lacks is `Unsupported`**, as C returns an error.
   `Crypto::supports(Op) -> bool` says so without trying, so that
   a tool can list it, and a test declares it (below).
@@ -108,7 +111,7 @@ resolves; nothing new enters any graph.
   - the concat KDF over `Digest`, HKDF's extract and label over `Mac`
     and expand;
   - AES key wrap (RFC 3394) over the backend's ECB, as a default a
-    backend overrides when it has its own (see "Open", 2);
+    backend overrides when it has its own;
   - `ct_eq`.
 - **`NoCrypto`**, the backend whose every operation is `Unsupported`,
   as `NoTls` is: what parsing tests and fuzzing are built with.
@@ -220,8 +223,9 @@ a `const`, and past it the input is refused.
 - **A public export keeps `encrypt`** among `key_ops` and drops `sign`,
   `decrypt` and the like; C drops `sign` and `encrypt`, and encrypting
   is what a public key is for.
-- **A secret is overwritten when dropped** as far as safe Rust can
-  ("Open", 3).
+- **A secret is wiped when dropped**, with `zeroize`: what npro holds
+  of one while it works, and a key it keeps.  What is written to a
+  caller's buffer is the caller's to wipe.
 
 ## Tests
 
@@ -293,30 +297,34 @@ Each a commit or a few, building and passing alone:
 
 Login needs 1 to 4.
 
+## Decided
+
+- 2026-11-28: JOSE in full, on a generic crypto layer, not ES256 alone
+  through rustls: "we have gencrypto so we don't get questions like
+  should I just support ES256 because that's what I wanted today".
+- 2026-11-28: npro is not held back by what C does not do yet:
+  PS256/384/512, `dir`, and GCM content encryption with every alg are
+  in.  A*GCMKW and PBES2 are not asked for yet.
+- 2026-11-28: AES key wrap is written once over the backend's ECB, the
+  default a backend may replace, so A192KW works on aws-lc.
+- 2026-11-28: `zeroize` is admitted, and its `unsafe` accepted: an
+  overwrite that may be optimised away is much the less safe.
+- 2026-11-28: stricter than C where a key says what it is for: its
+  `alg`, `use` and `key_ops` are held to.
+- 2026-11-28: the tests are not programs of their own: each crate's
+  `tests/`, suites in `npro-test` a backend is passed to, and fixtures
+  from the C tools; the tools are subcommands of `npro`.
+
 ## Open
 
-For Andy:
-
-1. **Beyond C**: PS256/384/512, `dir`, and GCM content encryption with
-   every alg are proposed, since each is small and the library has it.
-   A*GCMKW and PBES2 are not, as C has neither.
-2. **Key wrap over the backend's ECB.**  aws-lc-rs wraps with 128 and
-   256 bit keys only.  RFC 3394 is a short construction over the block
-   cipher, which aws-lc-rs has at 192, so a default in npro-gencrypto
-   gives A192KW (nine of C's test vectors) on any backend with ECB.
-   The other course is `Unsupported`.  Proposed: the default.
-3. **Overwriting secrets.**  `forbid(unsafe_code)` leaves no way to
-   promise a key's bytes are gone: a plain overwrite before a drop may
-   be removed by the compiler.  The `zeroize` crate does it with a
-   volatile write, in `unsafe`, and would be a dependency of the
-   protocol crates.  Proposed: overwrite through `core::hint::black_box`,
-   say in the docs that it is best effort, and keep secrets in the
-   backend's own types (which aws-lc zeroes) wherever a value need not
-   pass through npro's hands.
-4. **An RSA key without CRT terms** is refused on aws-lc, where C
+1. **An RSA key without CRT terms** is refused on aws-lc, where C
    takes it.
-5. **X.509 to JWK** is left for later.
-6. **Seen in C on the way**, for the C tree, not changed by this:
+2. **X.509 to JWK** (`lws-crypto-x509`) is left for later, with dtls
+   and ciphers of npro's own.
+3. **Streaming ciphers.**  `Aes::aes` and `Aead` take a whole message,
+   which is all JOSE needs; C's `lws_genaes_crypt()` may be called
+   again and again.  A hash and an HMAC do stream.
+4. **Seen in C on the way**, for the C tree, not changed by this:
    `test_genhkdf` and `test_genchacha` are never called;
    `keybits_min` is read by nothing, so RS256 verifies with a key of
    any size its library takes; `dir` is in the table with no code
