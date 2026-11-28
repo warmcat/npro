@@ -492,6 +492,19 @@ impl Target {
                 d.add_all(["\"AQAB\"", "\"\"", "=", "\"keys\":[", "x5c"]);
                 d.add_all(JSON_WORDS);
             }
+            Self::Jws => {
+                use npro_jose::jwa::{KeyManagement, Signing};
+                for m in npro_jose::Member::ALL {
+                    d.add(format!("\"{m}\":"));
+                }
+                d.add_all(Signing::ALL.map(Signing::name));
+                // what is refused: no algorithm, a JWE's, an extension
+                d.add_all(KeyManagement::ALL.map(KeyManagement::name));
+                d.add_all(["none", "JWT", "\"header\":{", "[\"b64\"]", "false"]);
+                // `{"alg":"` and `{}` as a header's text, a dot, padding
+                d.add_all(["eyJhbGciOiJ", "e30", ".", "=", "1300819380", "1e9", "-1"]);
+                d.add_all(JSON_WORDS);
+            }
             Self::CertdistUpdate => {
                 d.add_all(CERTDIST_WORDS);
                 d.add_all(JSON_WORDS);

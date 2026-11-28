@@ -41,6 +41,19 @@ The protocol crates' targets start from the C library's corpora
   them, keys to refuse, `tight-*` ones with the control byte's
   small scratch and store, and `regress-*`, which are what the target
   found: one key and no set, given with the white space after it;
+- `jws`: the tokens of `crates/npro-jose/tests/jws/`, which are RFC
+  7515's worked examples, RFC 8037's, and what C's `lws-crypto-jws`
+  signed (`c-*`), each behind the control byte that says what it is; and
+  some written for it: flattened JSON in another order, with a `header`,
+  and to refuse; headers' JSON, with a key in one, `crit`, `none`, a
+  JWE's, and `alg` twice; claims, RFC 7519's, C's test's, several
+  audiences, and to refuse; and `tight-*` ones with the control byte's
+  small scratch and store; C's `fuzz/fuzz-jose/seeds` for JWS, as `c-jws-*`
+  and `c-jose-hdr-jws`, each with npro's control byte in place of C's
+  two, which choose the api and a key: 0 for its compact ones, 1 for
+  its JSON, 2 for its header; and `regress-*`, which are what the
+  target found: a compact JWS with a NUL in its payload, which as JSON
+  would not be read back, and is now not written;
 - `ws-server`: C's `fuzz/fuzz-ws/seeds`, each behind a control byte of 0,
   named as there;
 - `ws-pmd`: C's `fuzz/fuzz-ws-pmd/seeds`, each behind a control byte of

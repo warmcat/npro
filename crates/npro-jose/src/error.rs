@@ -4,7 +4,8 @@ use core::fmt;
 
 use npro_gencrypto::KeyError;
 
-/// A member of a JWK, or of a JWK Set, that an [`Error`] is about.
+/// A member of a JWK, of a JWK Set, of a JOSE header, of a JWS or of a
+/// JWT's claims, that an [`Error`] is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Member {
     /// `kty`, the key's type.
@@ -45,11 +46,44 @@ pub enum Member {
     Oth,
     /// `keys`, a set's.
     Keys,
+    /// `typ`, a header's: what the whole is.
+    Typ,
+    /// `cty`, a header's: what the payload is.
+    Cty,
+    /// `crit`, a header's: the extensions that must be understood.
+    Crit,
+    /// `b64`, a header's (RFC 7797): whether the payload is encoded.
+    B64,
+    /// `zip`, a header's: the compression.
+    Zip,
+    /// `protected`, a JWS's: its header, the first part of a compact
+    /// one.
+    Protected,
+    /// `payload`, a JWS's: what is signed, the second part.
+    Payload,
+    /// `signature`, a JWS's: the third part.
+    Signature,
+    /// `signatures`, a JWS's in the general serialization: one for each signer.
+    Signatures,
+    /// `iss`, a JWT's claim: who issued it.
+    Iss,
+    /// `sub`, a JWT's claim: whom it is about.
+    Sub,
+    /// `aud`, a JWT's claim: whom it is for.
+    Aud,
+    /// `exp`, a JWT's claim: when it ends.
+    Exp,
+    /// `nbf`, a JWT's claim: when it begins.
+    Nbf,
+    /// `iat`, a JWT's claim: when it was issued.
+    Iat,
+    /// `jti`, a JWT's claim: its own name.
+    Jti,
 }
 
 impl Member {
     /// Every one.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 35] = [
         Self::Kty,
         Self::Kid,
         Self::Use,
@@ -69,6 +103,22 @@ impl Member {
         Self::K,
         Self::Oth,
         Self::Keys,
+        Self::Typ,
+        Self::Cty,
+        Self::Crit,
+        Self::B64,
+        Self::Zip,
+        Self::Protected,
+        Self::Payload,
+        Self::Signature,
+        Self::Signatures,
+        Self::Iss,
+        Self::Sub,
+        Self::Aud,
+        Self::Exp,
+        Self::Nbf,
+        Self::Iat,
+        Self::Jti,
     ];
 
     /// Its name in the JSON.
@@ -94,6 +144,22 @@ impl Member {
             Self::K => "k",
             Self::Oth => "oth",
             Self::Keys => "keys",
+            Self::Typ => "typ",
+            Self::Cty => "cty",
+            Self::Crit => "crit",
+            Self::B64 => "b64",
+            Self::Zip => "zip",
+            Self::Protected => "protected",
+            Self::Payload => "payload",
+            Self::Signature => "signature",
+            Self::Signatures => "signatures",
+            Self::Iss => "iss",
+            Self::Sub => "sub",
+            Self::Aud => "aud",
+            Self::Exp => "exp",
+            Self::Nbf => "nbf",
+            Self::Iat => "iat",
+            Self::Jti => "jti",
         }
     }
 }
@@ -152,6 +218,19 @@ pub enum Error {
     BufferTooSmall,
     /// The key says it is not for this.
     Refused(Refusal),
+    /// The algorithm is not one that is accepted, or not one the key's
+    /// type does.
+    Algorithm,
+    /// The signature is not the key's over what was signed.  No more is
+    /// said of why.
+    Signature,
+    /// A JWT's claim is not what was expected of it: another issuer, or
+    /// an audience that is someone else.
+    Claim(Member),
+    /// A JWT's time is over.
+    Expired,
+    /// A JWT's time has not begun.
+    NotYet,
     /// A symmetric key has no public part.
     Symmetric,
     /// The crypto library refused, or is not there.
@@ -178,6 +257,11 @@ impl fmt::Display for Error {
                 f.write_str("the key's \"key_ops\" do not have the operation")
             }
             Self::Refused(Refusal::Alg) => f.write_str("the key's \"alg\" is another algorithm"),
+            Self::Algorithm => f.write_str("not an algorithm accepted, or not one for the key"),
+            Self::Signature => f.write_str("the signature does not verify"),
+            Self::Claim(m) => write!(f, "\"{m}\" is not what is expected"),
+            Self::Expired => f.write_str("the token has expired"),
+            Self::NotYet => f.write_str("the token is not yet valid"),
             Self::Symmetric => f.write_str("a symmetric key has no public part"),
             Self::Crypto(e) => write!(f, "crypto: {e}"),
         }

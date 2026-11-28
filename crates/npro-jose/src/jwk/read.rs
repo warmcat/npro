@@ -8,6 +8,7 @@ use npro_gencrypto::{
 use npro_json::{Config, Event, Parser, Storage};
 
 use super::{ELEMENT_MAX, Jwk, KID_MAX, Key, KeyOp, KeyOps, Kty, Oct, Use};
+use crate::json::parse;
 use crate::jwa::Alg;
 use crate::{Error, Member};
 
@@ -62,12 +63,53 @@ struct Found {
     parts: Parts,
 }
 
+/// Whether a member is one of a key's own.
+const fn of_a_key(m: Member) -> bool {
+    match m {
+        Member::Kty
+        | Member::Kid
+        | Member::Use
+        | Member::KeyOps
+        | Member::Alg
+        | Member::Crv
+        | Member::X
+        | Member::Y
+        | Member::D
+        | Member::N
+        | Member::E
+        | Member::P
+        | Member::Q
+        | Member::Dp
+        | Member::Dq
+        | Member::Qi
+        | Member::K
+        | Member::Oth => true,
+        // a set's, a header's, a JWS's and a JWT's: nothing to a key
+        Member::Keys
+        | Member::Typ
+        | Member::Cty
+        | Member::Crit
+        | Member::B64
+        | Member::Zip
+        | Member::Protected
+        | Member::Payload
+        | Member::Signature
+        | Member::Signatures
+        | Member::Iss
+        | Member::Sub
+        | Member::Aud
+        | Member::Exp
+        | Member::Nbf
+        | Member::Iat
+        | Member::Jti => false,
+    }
+}
+
 /// The member of a key that a name is, if npro reads it.
 fn member(name: &str) -> Option<Member> {
     Member::ALL
         .into_iter()
-        // a set's, and nothing to a key
-        .filter(|m| *m != Member::Keys)
+        .filter(|m| of_a_key(*m))
         .find(|m| m.name() == name)
 }
 
@@ -136,44 +178,37 @@ impl Reader<'_> {
                 room.copy_from_slice(text.as_bytes());
                 self.found.kid = Some(span);
             }
-            Member::N
-            | Member::E
-            | Member::D
-            | Member::P
-            | Member::Q
-            | Member::Dp
-            | Member::Dq
-            | Member::Qi
-            | Member::X
-            | Member::Y
-            | Member::K => {
-                let span = Some(self.bytes(m, text)?);
-                let parts = &mut self.found.parts;
-                let slot = match m {
-                    Member::N => &mut parts.n,
-                    Member::E => &mut parts.e,
-                    Member::D => &mut parts.d,
-                    Member::P => &mut parts.p,
-                    Member::Q => &mut parts.q,
-                    Member::Dp => &mut parts.dp,
-                    Member::Dq => &mut parts.dq,
-                    Member::Qi => &mut parts.qi,
-                    Member::X => &mut parts.x,
-                    Member::Y => &mut parts.y,
-                    Member::K
-                    | Member::Kty
-                    | Member::Kid
-                    | Member::Use
-                    | Member::KeyOps
-                    | Member::Alg
-                    | Member::Crv
-                    | Member::Oth
-                    | Member::Keys => &mut parts.k,
-                };
-                *slot = span;
-            }
-            // not strings, and not members of a key
-            Member::KeyOps | Member::Oth | Member::Keys => return Err(Error::Type(m)),
+            Member::N => self.found.parts.n = Some(self.bytes(m, text)?),
+            Member::E => self.found.parts.e = Some(self.bytes(m, text)?),
+            Member::D => self.found.parts.d = Some(self.bytes(m, text)?),
+            Member::P => self.found.parts.p = Some(self.bytes(m, text)?),
+            Member::Q => self.found.parts.q = Some(self.bytes(m, text)?),
+            Member::Dp => self.found.parts.dp = Some(self.bytes(m, text)?),
+            Member::Dq => self.found.parts.dq = Some(self.bytes(m, text)?),
+            Member::Qi => self.found.parts.qi = Some(self.bytes(m, text)?),
+            Member::X => self.found.parts.x = Some(self.bytes(m, text)?),
+            Member::Y => self.found.parts.y = Some(self.bytes(m, text)?),
+            Member::K => self.found.parts.k = Some(self.bytes(m, text)?),
+            // not strings, and what `member` gives none of: not a key's
+            Member::KeyOps
+            | Member::Oth
+            | Member::Keys
+            | Member::Typ
+            | Member::Cty
+            | Member::Crit
+            | Member::B64
+            | Member::Zip
+            | Member::Protected
+            | Member::Payload
+            | Member::Signature
+            | Member::Signatures
+            | Member::Iss
+            | Member::Sub
+            | Member::Aud
+            | Member::Exp
+            | Member::Nbf
+            | Member::Iat
+            | Member::Jti => return Err(Error::Type(m)),
         }
         Ok(())
     }
@@ -319,27 +354,6 @@ impl Found {
             alg: self.alg,
         })
     }
-}
-
-/// Parses all of `input` as one document, each event to `take`.
-pub(super) fn parse<S: AsRef<[u8]> + AsMut<[u8]>>(
-    parser: &mut Parser<S>,
-    mut input: &[u8],
-    mut take: impl FnMut(Event<'_>) -> Result<(), Error>,
-) -> Result<(), Error> {
-    while !input.is_empty() {
-        let step = parser.next(input)?;
-        input = input.get(step.consumed..).unwrap_or_default();
-        match step.event {
-            Some(event) => take(event)?,
-            None if step.consumed == 0 => break,
-            None => {}
-        }
-    }
-    if let Some(event) = parser.end()? {
-        take(event)?;
-    }
-    Ok(())
 }
 
 impl<'a> Jwk<'a> {

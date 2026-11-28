@@ -1,0 +1,1 @@
+{"alg":"ES256","jwk":{"kty":"EC","crv":"P-256","x":"AA","ext":{"x":"Zm9v"},"y":"AA"},"x5c":["AA",["BB"]],"kid":"mine"}

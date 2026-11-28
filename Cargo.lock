@@ -106,6 +106,7 @@ dependencies = [
  "npro-cgi",
  "npro-core",
  "npro-files",
+ "npro-gencrypto",
  "npro-h1",
  "npro-h2",
  "npro-io",

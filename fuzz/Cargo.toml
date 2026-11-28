@@ -90,6 +90,13 @@ doc   = false
 bench = false
 
 [[bin]]
+name  = "jws"
+path  = "fuzz_targets/jws.rs"
+test  = false
+doc   = false
+bench = false
+
+[[bin]]
 name  = "ws-server"
 path  = "fuzz_targets/ws_server.rs"
 test  = false

@@ -3,7 +3,7 @@
 use npro_gencrypto::Zeroize;
 use npro_json::{Config, Event, Parser, Storage};
 
-use super::read::parse;
+use crate::json::parse;
 use crate::{Error, Member};
 
 /// Where in a set the walk is.
