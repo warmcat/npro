@@ -61,9 +61,12 @@ The protocol crates' targets start from the C library's corpora
   (another `pur`, none, grants that are a list, a level that is a
   string, a member twice); answers to a token request (`answer-*`):
   the lws auth server's, an error's, and what has no token to take;
-  and logins come back (`back-*`): a cookie on a line and the
+  logins come back (`back-*`): a cookie on a line and the
   callback's arguments, as the auth server sends them and as it does
-  not; with `tight-*` ones of each in less room;
+  not; and what a page asks of its guard (`asks-*`): each of the
+  guard's names, and a logout from the site's own page and from
+  another's, by `Sec-Fetch-Site` and by `Origin`; with `tight-*` ones
+  of each in less room;
 - `jwe`: the JWEs of `crates/npro-jose/tests/jwe/`, which are RFC
   7516's and RFC 7520's worked examples, node-jose's from C's test, and
   what C's `lws-crypto-jwe` encrypted (`c-*`), each behind the control

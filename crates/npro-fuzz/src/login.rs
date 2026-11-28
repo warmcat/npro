@@ -1,14 +1,17 @@
 //! The login target: npro-login's reading of a request's cookies, of a
-//! session's claims, of a token request's answer and of a login come
-//! back, and its guard with nothing to verify by.
+//! session's claims, of a token request's answer, of a login come
+//! back and of what a page asks, and its guard with nothing to verify
+//! by.
 
 use npro_gencrypto::NoCrypto;
 use npro_jose::jwk::{Jwk, Key, Oct};
 use npro_jose::jwt::NumericDate;
 use npro_json::Storage;
 use npro_login::flow::{self, Callback, Client, Sealing};
+use npro_login::page::{self, Asks, LogsIn};
 use npro_login::{
-    Anonymous, Config, Guard, Level, Rule, Session, State, TOKEN_MAX, Verdict, Why, Work, cookie,
+    Anonymous, Config, Guard, Level, Rule, Session, State, TOKEN_MAX, Verdict, Who, Why, Work,
+    cookie,
 };
 
 use crate::targets::{control, finding};
@@ -212,13 +215,76 @@ fn client(issuer: Issuer) -> Client<'static> {
     client
 }
 
+/// What a request asks of its guard, a line each: its path, and its
+/// `Sec-Fetch-Site`, `Origin` and `Host`, an empty line for one it has
+/// not.  A name of the guard's is the path's last segment whole; a
+/// request is the site's own only as the browser said, by the site or,
+/// with nothing said of that, by an origin that is the host; and
+/// nobody's status is written, or does not fit.
+fn asks(data: &[u8], small: bool) {
+    let mut lines = data.splitn(4, |b| *b == b'\n');
+    let path = lines.next().unwrap_or_default();
+    let mut said = || lines.next().filter(|l| !l.is_empty());
+    let (site, origin, host) = (said(), said(), said());
+
+    if let Some(asked) = Asks::of(path) {
+        let name = match asked {
+            Asks::Status => page::STATUS,
+            Asks::Start => page::START,
+            Asks::Logout => page::LOGOUT,
+            Asks::Script => page::SCRIPT,
+            Asks::Style => page::STYLE,
+        };
+        let before = path.strip_suffix(name.as_bytes());
+        if !before.is_some_and(|b| b.is_empty() || b.ends_with(b"/")) {
+            finding(TARGET, format_args!("{asked:?} is not what was asked"));
+        }
+    }
+
+    if page::own(site, origin, host) {
+        let by_site = site.is_some_and(|s| s.eq_ignore_ascii_case(b"same-origin"));
+        let by_origin = site.is_none()
+            && host.zip(origin).is_some_and(|(h, o)| {
+                o.len() > h.len()
+                    && o.get(o.len().saturating_sub(h.len())..)
+                        .is_some_and(|end| end.eq_ignore_ascii_case(h))
+            });
+        if !by_site && !by_origin {
+            finding(TARGET, format_args!("another site's request, taken"));
+        }
+    }
+
+    let mut when = [0u8; 8];
+    for (to, from) in when.iter_mut().zip(path) {
+        *to = *from;
+    }
+    let now = NumericDate::new(u64::from_be_bytes(when));
+    let mut out = vec![0u8; if small { 64 } else { page::STATUS_MAX }];
+    for (anonymous, logs_in) in [
+        (Anonymous::Refused, LogsIn::Here),
+        (Anonymous::Allowed, LogsIn::Elsewhere),
+    ] {
+        let Ok(rule) = Rule::new(SERVICE, Level::new(1), anonymous) else {
+            finding(TARGET, format_args!("a service is not one"));
+        };
+        match page::status(&Who::nobody(&rule), &rule, logs_in, now, &mut out) {
+            Ok(json) if !small && json.starts_with("{\"logged_in\":0,") && json.ends_with('}') => {}
+            Ok(json) => finding(TARGET, format_args!("nobody's status: {json}")),
+            Err(npro_login::Error::TooLong) if small => {}
+            Err(e) => finding(TARGET, format_args!("nobody's status: {e}")),
+        }
+    }
+}
+
 /// A request's cookies, a session's claims, a token request's answer,
 /// or a login come back.
 ///
-/// The first byte's low two bits say which the rest is: a `Cookie`
+/// The first byte's low three bits say which the rest is: a `Cookie`
 /// header, the JSON of a token's payload, the JSON a token request is
-/// answered with, or a login's cookie on a line and then its
-/// callback's arguments.  Its top bit gives the work less room.
+/// answered with, a login's cookie on a line and then its callback's
+/// arguments, or, for 4 and up, what a request asks of its guard: its
+/// path, and what its browser says of whose page sent it.  Its top bit
+/// gives the work less room.
 ///
 /// Each cookie found is a part of its header; with no crypto library
 /// no cookie is a session, so a route that asks for one refuses and one
@@ -226,14 +292,17 @@ fn client(issuer: Issuer) -> Client<'static> {
 /// two; claims are read the same whatever room the parser has, or
 /// refused, and so is an answer's access token; and no callback is a
 /// login come back, nothing having been sealed, with nothing left of it
-/// where it was worked on.
+/// where it was worked on; and a path asks the guard only by a name of
+/// its own as the last segment, and only what the browser called the
+/// site's own is taken for it.
 pub fn login(data: &[u8]) {
     let (c, rest) = control(data);
     let small = c & 0x80 != 0;
-    match c & 3 {
+    match c & 7 {
         0 => cookies(rest, small),
         1 => claims(rest, small),
         2 => answer(rest, small),
-        _ => returned(rest, small),
+        3 => returned(rest, small),
+        _ => asks(rest, small),
     }
 }

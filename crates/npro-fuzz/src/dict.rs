@@ -398,7 +398,8 @@ fn h2(d: &mut Dictionary) {
 
 /// npro-login's words: the session's cookie and what parts a `Cookie`
 /// header, the lws auth server's claims with numbers at a `u32`'s end,
-/// and the members and arguments the flow reads.
+/// the members and arguments the flow reads, and the names a page asks
+/// its guard by.
 fn login(d: &mut Dictionary) {
     d.add_all(["auth_session=", "auth_session", "; ", ";", "=", "\"", " "]);
     d.add_all(["\"pur\":", "\"sso\"", "\"sub\":", "\"uid\":", "\"sec\":"]);
@@ -409,6 +410,19 @@ fn login(d: &mut Dictionary) {
     d.add_all(["\"access_token\":", "\"token_type\":", "\"Bearer\""]);
     d.add_all(["code=", "state=", "error=", "&", "\n"]);
     d.add_all(["iss=https://auth.example"]);
+    // what a page asks of its guard, and how a browser says whose it is
+    d.add_all([
+        "/.lws-login-status",
+        "/.lws-login-start",
+        "/.lws-login-logout",
+    ]);
+    d.add_all([
+        "/lws-login.js",
+        "/lws-login.css",
+        "same-origin",
+        "cross-site",
+    ]);
+    d.add_all(["https://", "http://"]);
 }
 
 /// ws frame heads: each opcode, final and not, masked as a client sends
