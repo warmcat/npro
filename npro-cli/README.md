@@ -67,7 +67,8 @@ authority come after; nothing here stops them):
         { "path": "/chat", "to": "www", "exact": true,
           "ws": { "protocols": ["chat"], "default": "chat", "binary": false, "deflate": true } },
         { "path": "/count", "to": "count", "exact": true,
-          "ws": { "protocols": ["count"], "default": "count" } }
+          "ws": { "protocols": ["count"], "default": "count" } },
+        { "path": "/admin", "to": "git", "guard": "admins" }
       ]
     },
     "example.com-http": { "routes": [ { "path": "/", "to": "to-https" } ] }
@@ -82,7 +83,12 @@ authority come after; nothing here stops them):
                   "env": { "GIT_PROJECT_ROOT": "/srv/git", "GIT_HTTP_EXPORT_ALL": "" },
                   "dir": "/tmp", "timeout": 30 },
     "to-https": { "type": "redirect", "to": "https://example.com", "append-path": true },
-    "count":    { "type": "counter", "period": 1000 }
+    "count":    { "type": "counter", "period": 1000 },
+    "login":    { "type": "login", "key": "/etc/npro/auth.pub.jwk",
+                  "cookie": "auth_session", "issuer": "example.com", "leeway": 5 }
+  },
+  "guards": {
+    "admins":   { "by": "login", "service": "git", "min-grant": 2, "anonymous": false }
   },
   "npro": { "slots": 64, "workers": 2, "tasks": 16, "task-queue": 0, "log": "warn" },
   "cert-dist": {
@@ -109,7 +115,8 @@ authority come after; nothing here stops them):
 - **vhosts**: each has `routes`, C's mounts, the longest `path` that
   leads the request's winning (`exact` for one that must match whole),
   each sent `to` a service by name, with its own `headers` and, if `ws`
-  is given, ws taken on it with those `protocols`; `headers` on every
+  is given, ws taken on it with those `protocols`, and, if `guard`
+  names one of the `guards`, asked of it first; `headers` on every
   response; `not-found`, a document a request nothing serves is
   redirected to (C's `error-document-404`); and `access-log`, a file
   a line is appended to for each request, in C's (Apache's) form, as
@@ -151,6 +158,29 @@ authority come after; nothing here stops them):
     request on its route that does not ask for ws is answered 426.
     `src/counter.rs` is what to read before writing a service with a
     task of its own.
+  - `login`: no route goes `to` it: it is what the `guards` are `by`.
+    It knows a session of the lws auth server's when it sees one: the
+    JWT in the cookie `cookie` (`auth_session` if not given), verified
+    by the JWK in the file `key`, which is the auth server's public key
+    (`npro jwk --public` writes one) or a secret shared with it, read
+    once at start; a private key is refused.  `issuer`, if given, is
+    what a session's `iss` must be; `leeway` is the seconds of clock
+    difference allowed (0).  docs/login.md is the design, and says
+    what is still to come: nothing here yet sends anyone to log in.
+- **guards**: by name, what a route's `guard` asks before the route's
+  service sees a request, C's `interceptor-path`: `by` a login;
+  `service`, the name the auth server grants by; `min-grant`, the
+  least level granted for it that passes (1 if not given; a grant for
+  `*` stands in where the service has none); `anonymous`, whether a
+  request with no session, or too little granted, is served anyway,
+  as what it is.  A request with no session is answered 401, one with
+  too little granted 403, and neither reaches the service.  One that
+  passes to a `proxy` service goes onward with who is asking in C's
+  headers, `x-lws-login-state` (0 anonymous, 1 no grant, 2 user, 3 the
+  service's admin, 4 admin of everything), `-admin`, `-grant-level`,
+  `-sub` and `-service`; nothing a client sends under those names
+  reaches an origin, guarded or not.  A ws upgrade on a guarded route
+  is taken only once the guard has passed it.
 - **npro**: `slots`, how many streams at once; `workers`, how many
   threads for what is done off the loop (file reads); `tasks`, how many
   threads for tasks, each a stream's own for as long as the stream

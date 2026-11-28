@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use npro_cli::certdist::Dist;
-use npro_cli::front::{App, Front, Logs, act, check};
+use npro_cli::front::{App, Front, Logs, act, check, check_guards};
 use npro_cli::jose::{self, Tool};
 use npro_cli::policy::{self, Policy};
 use npro_cli::random::ProviderRandom;
@@ -180,6 +180,7 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
     let Policy {
         listeners,
         services,
+        guards,
         logs,
         dist,
         awaited,
@@ -192,6 +193,7 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
         return Err("policy: no listeners: nothing to serve".into());
     }
     check(&services, listeners).map_err(|e| format!("policy: {e}"))?;
+    check_guards(&guards, listeners).map_err(|e| format!("policy: {e}"))?;
     // what npro has to say, to stderr at the policy's level: the sink
     // lives as long as the process, as a logger does
     let log = level.map_or_else(Log::none, |l| {
@@ -242,6 +244,7 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
         services,
         logs,
         dist,
+        guards,
     };
     let stop = Stop::new();
     bound

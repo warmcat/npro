@@ -118,10 +118,23 @@ match login.check(&request, now) {
 - `Who` is `sub`, `uid`, the grant level for the route's service, and
   the state the onward headers carry: **`x-lws-login-state`,
   `-admin`, `-grant-level`, `-sub`, `-service`, as C's**, since what
-  is behind (sai) reads them.  The client's own copies are removed
-  whatever the verdict, which is what makes them safe to believe; a
-  service must also be reachable only through the guard, which is the
-  deployment's to see to, as with C.
+  is behind (sai) reads them.  They go to an origin, the proxy
+  service's, after the request's own headers, which go onward by a
+  list those names are not on: so what a client calls itself never
+  reaches the origin, on a guarded route or any other, which is what
+  makes them safe to believe.  A service must also be reachable only
+  through the guard, which is the deployment's to see to, as with C.
+  A script (cgi) is not told: C's is not either, its environment
+  being a list too.
+- What does not pass is answered before the route's service hears of
+  it: 401 for no session, 403 for a session with too little granted.
+  (With the flow, a navigation with no session is sent to log in
+  instead.)  The 401 names no `www-authenticate` scheme, there being
+  none for a cookie; C's has none either.
+- A request for ws on a guarded route is not answered by npro-ss
+  before anyone is asked, as one on an open route is: it waits for
+  the guard, and is taken once passed (`Ss::upgrade`), or answered
+  with the refusal.
 - A route may let the anonymous through (`unauth-allow`), stamped as
   what they are.
 
@@ -214,9 +227,31 @@ party asks for that properly is under "Asked of C".
 ] } }
 ```
 
-A guard naming a service that is not a login, or a login whose vhost
-has no route for its callback, fails the load, as any name that
-refers to nothing does.  The key is a file at first; from the auth
+That was the sketch.  **As built (stage 1)**, a guard has a name, as a
+service has, and a route gives the name, since a route carries names
+and the application resolves them (`Route::guard`, as `Route::to`):
+
+```json
+"services": {
+  "login": { "type": "login", "key": "/etc/npro/auth.pub.jwk",
+             "cookie": "auth_session", "issuer": "warmcat.com", "leeway": 5 },
+  "sai":   { "type": "proxy", "address": "unix:/run/sai.sock" }
+},
+"guards": {
+  "sai-users":  { "by": "login", "service": "sai", "min-grant": 1 },
+  "sai-anyone": { "by": "login", "service": "sai", "anonymous": true }
+},
+"vhosts": { "npro.rs": { "routes": [
+  { "path": "/sai", "to": "sai", "guard": "sai-users" }
+] } }
+```
+
+`auth`, `client-id`, the cookie's domain and the callback's route come
+with the flow.  A guard `by` what is not a login, or a route naming a
+guard that is not there, fails the load, as any name that refers to
+nothing does.  The key is a file: the auth server's public key, or a
+secret shared with it; a private key is refused, since a front
+verifies and has no business holding what signs.  From the auth
 server's `/api/.well-known/jwks.json` with the flow, once there is a
 stream to fetch it by.
 
@@ -247,8 +282,13 @@ stream to fetch it by.
    built (2026-11-28)*: `Guard::check` gives a `Verdict`, `Pass` with
    `Who` and the onward headers or `Refuse`, with its tests, the
    `login` fuzz target, and `npro_test::login`, which a backend's
-   tests run (aws-lc's do).  *Not yet*: the route guard in the policy
-   and the front, which is what makes a route guarded.
+   tests run (aws-lc's do).  *And the route guard (2026-11-28)*:
+   `Route::guard` and `Ss::upgrade` in npro-ss, `Asked::with_header`
+   in npro-proxy, and in npro-cli the `login` service, `guards`, and
+   the front asking before any service is, with `tests/login.rs`
+   over real sockets.  Stage 1 is done: a route is guarded by a
+   session a browser got elsewhere; nothing here yet sends one to log
+   in.
 2. The flow: the redirect to authorize, `/oauth/callback`, the token
    request over a client stream, the key from JWKS.
 3. What a page asks: the status, the script and stylesheet, logout.

@@ -20,6 +20,8 @@
 //!   config again when they change on disk;
 //! - [`jose`]: the `jwk`, `jws` and `jwe` tools, which make keys, sign
 //!   and verify, encrypt and decrypt, as C's `lws-crypto-*` do;
+//! - [`login`]: a route's guard, which asks who is asking before the
+//!   route's service sees a request, over npro-login;
 //! - [`privileges`]: every capability dropped once the listeners are bound;
 //! - [`random`]: npro's random from the tls provider's.
 //!
@@ -32,6 +34,7 @@ pub mod certdist;
 pub mod counter;
 pub mod front;
 pub mod jose;
+pub mod login;
 pub mod policy;
 pub mod privileges;
 pub mod random;

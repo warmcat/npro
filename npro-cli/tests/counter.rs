@@ -71,6 +71,7 @@ mod counter {
             services,
             logs: Logs::open(&[]).unwrap(),
             dist: None,
+            guards: npro_cli::login::Guards::NONE,
         };
         let bound = bind(&listeners).unwrap();
         let addr = bound.local_addr(ListenerId::new(0)).unwrap();

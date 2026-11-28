@@ -31,7 +31,8 @@
 //!         { "path": "/",    "to": "www" },
 //!         { "path": "/git", "to": "git", "headers": { "x-git": "1" } },
 //!         { "path": "/chat", "to": "chat", "exact": true,
-//!           "ws": { "protocols": ["chat"], "default": "chat" } }
+//!           "ws": { "protocols": ["chat"], "default": "chat" } },
+//!         { "path": "/admin", "to": "git", "guard": "admins" }
 //!       ]
 //!     },
 //!     "example.com-http": { "routes": [ { "path": "/", "to": "to-https" } ] }
@@ -43,7 +44,12 @@
 //!                   "mimes": { ".tar.gz": "application/x-gtar" } },
 //!     "git":      { "type": "proxy", "address": "unix:/var/run/gitohashi", "path": "/git" },
 //!     "to-https": { "type": "redirect", "to": "https://example.com", "append-path": true },
-//!     "chat":     { "type": "counter", "period": 1000 }
+//!     "chat":     { "type": "counter", "period": 1000 },
+//!     "login":    { "type": "login", "key": "/etc/npro/auth.jwk",
+//!                   "cookie": "auth_session", "issuer": "example.com", "leeway": 5 }
+//!   },
+//!   "guards": {
+//!     "admins":   { "by": "login", "service": "git", "min-grant": 2, "anonymous": false }
 //!   },
 //!   "npro": { "slots": 64, "workers": 2, "tasks": 16, "task-queue": 0, "log": "warn" }
 //! }
@@ -73,6 +79,7 @@ use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, 
 use crate::certdist::{DEFAULT_PKI, Server};
 use crate::counter::Counter;
 use crate::front::{Append, Redirect, Service, Services};
+use crate::login::{Gate, Guards, Login};
 
 /// The lowest layer: what npro does with no policy at all.
 pub const BUILT_IN: &str =
@@ -154,6 +161,13 @@ pub enum PolicyError {
     },
     /// A `-p` fragment is neither a JSON object nor `key.path=value`.
     Fragment(String),
+    /// A login service could not be made.
+    Login {
+        /// The service's path.
+        at: String,
+        /// Why.
+        error: crate::login::Error,
+    },
 }
 
 impl core::fmt::Display for PolicyError {
@@ -169,6 +183,7 @@ impl core::fmt::Display for PolicyError {
                 write!(f, "{at}: no {name:?}; there is {}", known.join(", "))
             }
             Self::Fragment(s) => write!(f, "{s:?}: not a JSON object, nor key.path=value"),
+            Self::Login { at, error } => write!(f, "{at}: {error}"),
         }
     }
 }
@@ -374,6 +389,8 @@ pub struct Policy {
     pub listeners: &'static [Listener<'static>],
     /// The services, for the front.
     pub services: Services<'static>,
+    /// The guards its routes name, for the front.
+    pub guards: Guards<'static>,
     /// Each vhost's access log, by the vhost's name, for the front's
     /// [`crate::front::Logs`].
     pub logs: &'static [(&'static str, &'static str)],
@@ -617,9 +634,17 @@ fn script_timeout(secs: Option<u64>) -> Duration {
 /// [`PolicyError`].
 pub fn policy(v: &Value) -> Result<Policy, PolicyError> {
     let top = Members::of(String::new(), v)?;
-    top.only(&["listeners", "vhosts", "services", "npro", "cert-dist"])?;
-    let services = services(&top)?;
-    let (vhosts, logs) = vhosts(&top, &services)?;
+    top.only(&[
+        "listeners",
+        "vhosts",
+        "services",
+        "guards",
+        "npro",
+        "cert-dist",
+    ])?;
+    let (services, logins) = services(&top)?;
+    let guards = guards(&top, &logins)?;
+    let (vhosts, logs) = vhosts(&top, &services, &guards)?;
     let listeners = listeners(&top, &vhosts)?;
     let dist = dist(&top)?;
     // a listener whose certificate is one the client installs may be
@@ -681,6 +706,9 @@ pub fn policy(v: &Value) -> Result<Policy, PolicyError> {
         services: Services {
             by_name: Vec::leak(services),
         },
+        guards: Guards {
+            by_name: Vec::leak(guards),
+        },
         logs: Vec::leak(logs),
         dist,
         awaited: Vec::leak(awaited),
@@ -736,15 +764,97 @@ fn files(m: &Members<'_>) -> Result<Service<'static>, PolicyError> {
     }))
 }
 
-fn services(top: &Members<'_>) -> Result<Vec<(&'static str, Service<'static>)>, PolicyError> {
-    let Some(all) = top.object("services")? else {
+/// The cookie the lws auth server's sessions are in.
+const DEFAULT_COOKIE: &str = "auth_session";
+
+/// A login service: what knows a session, for the guards that are `by`
+/// it.  Its key is read here, once.
+fn login(m: &Members<'_>) -> Result<&'static Login, PolicyError> {
+    m.only(&["type", "key", "cookie", "issuer", "leeway"])?;
+    let mut config = npro_login::Config::new(keep(m.string("cookie")?.unwrap_or(DEFAULT_COOKIE)));
+    if let Some(issuer) = m.string("issuer")? {
+        config = config.with_issuer(keep(issuer));
+    }
+    if let Some(secs) = m.number("leeway")? {
+        config = config.with_leeway(u32::try_from(secs).map_err(|_| PolicyError::Type {
+            at: m.path("leeway"),
+            expected: "seconds, fewer than 2^32",
+        })?);
+    }
+    let made =
+        Login::load(Path::new(m.required("key")?), config).map_err(|error| PolicyError::Login {
+            at: m.path("key"),
+            error,
+        })?;
+    Ok(Box::leak(Box::new(made)))
+}
+
+/// The logins, by name: services that serve no route of their own.
+type Logins = Vec<(&'static str, &'static Login)>;
+
+/// The `guards` member: each a login and what a route asks of a session.
+fn guards(
+    top: &Members<'_>,
+    logins: &Logins,
+) -> Result<Vec<(&'static str, Gate<'static>)>, PolicyError> {
+    let Some(all) = top.object("guards")? else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for (name, v) in all.members {
         let m = Members::of(all.path(name), v)?;
+        m.only(&["by", "service", "min-grant", "anonymous"])?;
+        let by = m.required("by")?;
+        let login = logins
+            .iter()
+            .find(|(n, _)| *n == by)
+            .map(|(_, l)| *l)
+            .ok_or_else(|| PolicyError::NoSuch {
+                at: m.path("by"),
+                name: by.to_owned(),
+                known: logins.iter().map(|(n, _)| (*n).to_owned()).collect(),
+            })?;
+        let min =
+            u32::try_from(m.number("min-grant")?.unwrap_or(1)).map_err(|_| PolicyError::Type {
+                at: m.path("min-grant"),
+                expected: "a grant level, less than 2^32",
+            })?;
+        let anonymous = if m.bool("anonymous")? == Some(true) {
+            npro_login::Anonymous::Allowed
+        } else {
+            npro_login::Anonymous::Refused
+        };
+        let rule = npro_login::Rule::new(
+            keep(m.required("service")?),
+            npro_login::Level::new(min),
+            anonymous,
+        )
+        .map_err(|_| PolicyError::Type {
+            at: m.path("service"),
+            expected: "a service's name as the auth server grants it: 1 to 63 printable characters, not `*`",
+        })?;
+        out.push((keep(name), Gate { login, rule }));
+    }
+    Ok(out)
+}
+
+/// The services a route may name, and the logins.
+type Declared = (Vec<(&'static str, Service<'static>)>, Logins);
+
+fn services(top: &Members<'_>) -> Result<Declared, PolicyError> {
+    let Some(all) = top.object("services")? else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut out = Vec::new();
+    let mut logins = Vec::new();
+    for (name, v) in all.members {
+        let m = Members::of(all.path(name), v)?;
         let kind = m.required("type")?;
         let service = match kind {
+            "login" => {
+                logins.push((keep(name), login(&m)?));
+                continue;
+            }
             "files" => files(&m)?,
             "proxy" => {
                 m.only(&["type", "address", "path", "host"])?;
@@ -797,13 +907,14 @@ fn services(top: &Members<'_>) -> Result<Vec<(&'static str, Service<'static>)>, 
                         "redirect".into(),
                         "cgi".into(),
                         "counter".into(),
+                        "login".into(),
                     ],
                 });
             }
         };
         out.push((keep(name), service));
     }
-    Ok(out)
+    Ok((out, logins))
 }
 
 /// The `cert-dist` member: the client, if there is one.
@@ -854,9 +965,56 @@ type Vhosts = (
     Vec<(&'static str, &'static str)>,
 );
 
+/// A route's `ws`: whether it takes a request's upgrade, and how.
+fn ws(rm: &Members<'_>) -> Result<Ws<'static>, PolicyError> {
+    match rm.object("ws")? {
+        None => Ok(Ws::NotTaken),
+        Some(w) => {
+            w.only(&["protocols", "default", "binary", "deflate"])?;
+            let protocols: Vec<&'static [u8]> = w
+                .strings("protocols")?
+                .ok_or_else(|| PolicyError::Missing(w.path("protocols")))?
+                .iter()
+                .map(|p| keep_bytes(p))
+                .collect();
+            let default = match w.string("default")? {
+                None => None,
+                Some(d) => Some(
+                    protocols
+                        .iter()
+                        .position(|p| *p == d.as_bytes())
+                        .ok_or_else(|| PolicyError::NoSuch {
+                            at: w.path("default"),
+                            name: d.to_owned(),
+                            known: protocols
+                                .iter()
+                                .map(|p| String::from_utf8_lossy(p).into_owned())
+                                .collect(),
+                        })?,
+                ),
+            };
+            Ok(Ws::Taken(WsServer {
+                protocols: Vec::leak(protocols),
+                default,
+                payload: if w.bool("binary")? == Some(true) {
+                    Payload::Binary
+                } else {
+                    Payload::Text
+                },
+                deflate: if w.bool("deflate")? == Some(true) {
+                    Deflate::Offered
+                } else {
+                    Deflate::Off
+                },
+            }))
+        }
+    }
+}
+
 fn vhosts(
     top: &Members<'_>,
     services: &[(&'static str, Service<'static>)],
+    guards: &[(&'static str, Gate<'static>)],
 ) -> Result<Vhosts, PolicyError> {
     let Some(all) = top.object("vhosts")? else {
         return Ok((Vec::new(), Vec::new()));
@@ -873,7 +1031,18 @@ fn vhosts(
         let mut routes = Vec::new();
         for (i, r) in m.array("routes")?.unwrap_or_default().iter().enumerate() {
             let rm = Members::of(format!("{}[{i}]", m.path("routes")), r)?;
-            rm.only(&["path", "to", "exact", "ws", "headers"])?;
+            rm.only(&["path", "to", "exact", "ws", "headers", "guard"])?;
+            let guard = match rm.string("guard")? {
+                None => None,
+                Some(g) if guards.iter().any(|(n, _)| *n == g) => Some(keep(g)),
+                Some(g) => {
+                    return Err(PolicyError::NoSuch {
+                        at: rm.path("guard"),
+                        name: g.to_owned(),
+                        known: guards.iter().map(|(n, _)| (*n).to_owned()).collect(),
+                    });
+                }
+            };
             let to = rm.required("to")?;
             if !known.iter().any(|k| k == to) {
                 return Err(PolicyError::NoSuch {
@@ -882,48 +1051,7 @@ fn vhosts(
                     known: known.clone(),
                 });
             }
-            let ws = match rm.object("ws")? {
-                None => Ws::NotTaken,
-                Some(w) => {
-                    w.only(&["protocols", "default", "binary", "deflate"])?;
-                    let protocols: Vec<&'static [u8]> = w
-                        .strings("protocols")?
-                        .ok_or_else(|| PolicyError::Missing(w.path("protocols")))?
-                        .iter()
-                        .map(|p| keep_bytes(p))
-                        .collect();
-                    let default = match w.string("default")? {
-                        None => None,
-                        Some(d) => Some(
-                            protocols
-                                .iter()
-                                .position(|p| *p == d.as_bytes())
-                                .ok_or_else(|| PolicyError::NoSuch {
-                                    at: w.path("default"),
-                                    name: d.to_owned(),
-                                    known: protocols
-                                        .iter()
-                                        .map(|p| String::from_utf8_lossy(p).into_owned())
-                                        .collect(),
-                                })?,
-                        ),
-                    };
-                    Ws::Taken(WsServer {
-                        protocols: Vec::leak(protocols),
-                        default,
-                        payload: if w.bool("binary")? == Some(true) {
-                            Payload::Binary
-                        } else {
-                            Payload::Text
-                        },
-                        deflate: if w.bool("deflate")? == Some(true) {
-                            Deflate::Offered
-                        } else {
-                            Deflate::Off
-                        },
-                    })
-                }
-            };
+            let ws = ws(&rm)?;
             routes.push(Route {
                 path: keep(rm.required("path")?),
                 matching: if rm.bool("exact")? == Some(true) {
@@ -934,7 +1062,7 @@ fn vhosts(
                 to: keep(to),
                 ws,
                 headers: keep_headers(&rm.pairs("headers")?),
-                guard: None,
+                guard,
             });
         }
         out.push((
@@ -1217,7 +1345,7 @@ mod tests {
         );
         assert_eq!(
             bad(r#"{"services": {"s": {"type": "php"}}}"#),
-            "services.s.type: no \"php\"; there is files, proxy, redirect, cgi, counter"
+            "services.s.type: no \"php\"; there is files, proxy, redirect, cgi, counter, login"
         );
         assert_eq!(
             bad(r#"{"services": {"s": {"type": "files"}}}"#),

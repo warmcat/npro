@@ -37,7 +37,8 @@ use npro_core::time::Instant;
 use npro_files::{Fs, Mount, Opened, Scheme, Served, Serving, serve};
 use npro_io::threads::Jobs;
 use npro_io::tls::rustls::RustlsAny;
-use npro_proxy::{Act, Asked, CAPACITY, Side, Storage, Upstream};
+use npro_login::{Verdict, Who, Why};
+use npro_proxy::{Act, AskError, Asked, CAPACITY, Side, Storage, Upstream};
 use npro_ss::access::{MAX_LINE, Record};
 use npro_ss::event::{End, Ended, Filled, Flow, Kind, Response, Txn};
 use npro_ss::id::StreamId;
@@ -45,6 +46,7 @@ use npro_ss::policy::{Listener, Tls};
 
 use crate::certdist::{self, Dist};
 use crate::counter::{self, Counter, Counting};
+use crate::login::{Gate, Guards};
 use crate::random::ProviderRandom;
 use crate::runner::Streams;
 
@@ -57,6 +59,8 @@ pub struct App<'p> {
     pub logs: Logs,
     /// The certificate distribution client, if the policy has one.
     pub dist: Option<Dist>,
+    /// The guards, by the name a route's `guard` gives.
+    pub guards: Guards<'p>,
 }
 
 /// A service the front was built with.
@@ -157,6 +161,45 @@ pub fn check(services: &Services<'_>, listeners: &[Listener<'_>]) -> Result<(), 
                             .iter()
                             .map(|(n, _)| (*n).to_owned())
                             .collect(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A route names a guard the front does not have.
+#[derive(Debug)]
+pub struct UnknownGuard {
+    /// The listener, the vhost and the route's path.
+    pub at: String,
+    /// What it named.
+    pub guard: String,
+}
+
+impl core::fmt::Display for UnknownGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}: no guard {:?}", self.at, self.guard)
+    }
+}
+
+impl core::error::Error for UnknownGuard {}
+
+/// Checks every guarded route of `listeners` names a guard of `guards`:
+/// one that names none would refuse every request.
+///
+/// # Errors
+///
+/// [`UnknownGuard`], the first found.
+pub fn check_guards(guards: &Guards<'_>, listeners: &[Listener<'_>]) -> Result<(), UnknownGuard> {
+    for l in listeners {
+        for v in l.vhosts {
+            for r in v.routes {
+                if let Some(name) = r.guard.filter(|name| guards.find(name).is_none()) {
+                    return Err(UnknownGuard {
+                        at: format!("{}, {}, {}", l.name, v.name, r.path),
+                        guard: name.to_owned(),
                     });
                 }
             }
@@ -689,6 +732,9 @@ enum Then {
     Status(u16),
     /// A ws stream on a counter's route: start its task.
     Count(Counter),
+    /// A request for ws its route's guard passed: take it, and then
+    /// what serves ws on the route has the stream.
+    Take(Option<Counter>),
     /// A counting stream's message has gone: on to its next.
     Pump,
     /// Close the stream's ws with this code.
@@ -815,9 +861,70 @@ fn redirect<S: AsRef<[u8]> + AsMut<[u8]>>(
     }
 }
 
+/// What a route's guard made of a request.
+enum Guarded<'p> {
+    /// The route has no guard.
+    Open,
+    /// The guard passed it, as this.
+    Passed(Who<'p>),
+    /// It is refused, with this status.
+    Refused(u16),
+}
+
+/// Asks the guard of the route `txn` is on, if it has one.
+fn guarded<'p>(guards: &Guards<'p>, txn: &Txn<'_, Vec<u8>>) -> Guarded<'p> {
+    let Some(name) = txn.route().and_then(|r| r.route.guard) else {
+        return Guarded::Open;
+    };
+    // never so, of a policy that was checked: and nothing is served
+    // on the say-so of a guard that is not there
+    let Some(Gate { login, rule }) = guards.find(name) else {
+        return Guarded::Refused(500);
+    };
+    match login.check(txn.values(b"cookie"), rule) {
+        Verdict::Pass(who) => Guarded::Passed(who),
+        // whoever it is must log in, or is known and may not
+        Verdict::Refuse(Why::NoSession) => Guarded::Refused(401),
+        Verdict::Refuse(Why::NoGrant) => Guarded::Refused(403),
+    }
+}
+
+/// The request to pass on to `up`, with what the route's guard found
+/// out about who is asking, if it has one: C's `x-lws-login-*`.
+fn asked_as(
+    up: &Upstream<'_>,
+    txn: &Txn<'_, Vec<u8>>,
+    who: Option<&Who<'_>>,
+) -> Result<Asked, AskError> {
+    let mut asked = Asked::of(up, txn);
+    if let Some(who) = who {
+        who.headers(|name, value| {
+            asked = core::mem::replace(&mut asked, Err(AskError::NoRoute))
+                .and_then(|a| a.with_header(name.as_bytes(), value));
+        });
+    }
+    asked
+}
+
+/// What serves ws on the route `txn` is on, for a request its guard
+/// passed: the same as an unguarded route's upgrade is given to.
+fn ws_service(services: &Services<'static>, txn: &Txn<'_, Vec<u8>>) -> Option<Counter> {
+    match txn.route().and_then(|r| services.find(r.route.to)) {
+        Some(Service::Counter(c)) => Some(*c),
+        Some(Service::Files(_) | Service::Proxy(_) | Service::Redirect(_) | Service::Cgi(_))
+        | None => None,
+    }
+}
+
 /// Answers the request `txn` holds from the service its route names,
-/// setting the stream's `state` for what follows.
-fn answer(services: &Services<'static>, txn: &mut Txn<'_, Vec<u8>>, user: &mut State) -> Then {
+/// setting the stream's `state` for what follows.  `who` is who its
+/// route's guard says is asking, if the route has one.
+fn answer(
+    services: &Services<'static>,
+    txn: &mut Txn<'_, Vec<u8>>,
+    user: &mut State,
+    who: Option<&Who<'_>>,
+) -> Then {
     let scheme = match txn.listener().tls {
         Tls::Plain => Scheme::Http,
         Tls::Server { .. } => Scheme::Https,
@@ -837,7 +944,7 @@ fn answer(services: &Services<'static>, txn: &mut Txn<'_, Vec<u8>>, user: &mut S
             }
             Err(_) => Then::Nothing,
         },
-        Some(Service::Proxy(up)) => match Asked::of(up, txn) {
+        Some(Service::Proxy(up)) => match asked_as(up, txn, who) {
             Ok(asked) => Then::Start(*up, Box::new(asked)),
             Err(e) => Then::Status(e.status()),
         },
@@ -865,6 +972,23 @@ fn answer(services: &Services<'static>, txn: &mut Txn<'_, Vec<u8>>, user: &mut S
             }
             Err(_) => Then::Nothing,
         },
+    }
+}
+
+/// A request in hand: its route's guard is asked, if it has one, and
+/// what passes is answered from the route's service, or, asking for
+/// ws, taken for it.
+fn request(
+    services: &Services<'static>,
+    guards: &Guards<'static>,
+    txn: &mut Txn<'_, Vec<u8>>,
+    user: &mut State,
+) -> Then {
+    match guarded(guards, txn) {
+        Guarded::Open => answer(services, txn, user, None),
+        Guarded::Passed(_) if txn.asks_ws() => Then::Take(ws_service(services, txn)),
+        Guarded::Passed(who) => answer(services, txn, user, Some(&who)),
+        Guarded::Refused(code) => Then::Status(code),
     }
 }
 
@@ -927,6 +1051,7 @@ pub fn act<'s>(
         services,
         logs,
         dist,
+        guards,
     } = app;
     if let Some(d) = dist.as_mut() {
         d.tick(ss, now, jobs);
@@ -973,7 +1098,7 @@ pub fn act<'s>(
             (State::Proxy(side), kind) => Then::Acts(npro_proxy::on_event(stream, side, kind)),
             (user, Kind::ServerTxn(mut txn)) => {
                 *log = logs.record(&txn);
-                answer(services, &mut txn, user)
+                request(services, guards, &mut txn, user)
             }
             (user, Kind::Tx(tx)) => {
                 tx.fill(|buf| match user {
@@ -1077,6 +1202,14 @@ fn carry_out<'s>(
                 // C's 1013: try again later
                 Err(why) => counter::close(ss, now, stream, 1013, why.to_string().as_bytes()),
             },
+            Then::Take(serving) => {
+                // refused, the refusal is its answer
+                if ss.upgrade(now, stream).is_ok() {
+                    if let Some(c) = serving {
+                        carry_out(Then::Count(c), stream, ss, now, jobs);
+                    }
+                }
+            }
             Then::Pump => counter::pump(ss, now, stream),
             Then::Close(code) => counter::close(ss, now, stream, code, b""),
             Then::Start(up, asked) => {

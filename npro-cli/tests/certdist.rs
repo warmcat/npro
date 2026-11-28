@@ -292,6 +292,7 @@ mod certdist {
         let mut app = App {
             services: Services { by_name: &[] },
             logs: Logs::none(),
+            guards: npro_cli::login::Guards::NONE,
             dist: Some(Dist::new(
                 Server::parse(&format!("wss://localhost:{port}")).unwrap(),
                 pki.to_path_buf(),

@@ -209,6 +209,7 @@ mod front {
             services,
             logs,
             dist: None,
+            guards: npro_cli::login::Guards::NONE,
         };
         let bound = bind(&listeners).unwrap();
         let addr = bound.local_addr(ListenerId::new(0)).unwrap();
@@ -367,6 +368,7 @@ mod front {
             services,
             logs: Logs::none(),
             dist: None,
+            guards: npro_cli::login::Guards::NONE,
         };
         let bound = bind(&listeners).unwrap();
         let addr = bound.local_addr(ListenerId::new(0)).unwrap();
@@ -430,6 +432,7 @@ mod front {
             services,
             logs: Logs::none(),
             dist: None,
+            guards: npro_cli::login::Guards::NONE,
         };
         let bound = bind(&listeners).unwrap();
         let addr = bound.local_addr(ListenerId::new(0)).unwrap();
@@ -493,6 +496,7 @@ mod front {
             services,
             logs: Logs::none(),
             dist: None,
+            guards: npro_cli::login::Guards::NONE,
         };
         let bound = bind(&listeners).unwrap();
         let addr = bound.local_addr(ListenerId::new(0)).unwrap();
@@ -646,6 +650,7 @@ mod front {
             services,
             logs: Logs::none(),
             dist: None,
+            guards: npro_cli::login::Guards::NONE,
         };
         let bound = bind(&listeners).unwrap();
         let addr = bound.local_addr(ListenerId::new(0)).unwrap();

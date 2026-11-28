@@ -41,6 +41,8 @@ npro-aws-lc = { path = "../npro-aws-lc" }
 # and JOSE itself
 npro-gencrypto = { path = "../crates/npro-gencrypto" }
 npro-jose   = { path = "../crates/npro-jose" }
+# a route's guard: who a request's session says is asking
+npro-login  = { path = "../crates/npro-login" }
 # as npro-aws-lc has it: the config builders, and the provider's random
 rustls      = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
