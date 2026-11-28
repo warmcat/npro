@@ -96,8 +96,9 @@ pub enum Target {
     /// [`jwe`]: a JWE, compact and as JSON, and its header, as npro-jose
     /// reads them.
     Jwe,
-    /// [`login`]: a request's cookies and a session's claims, as
-    /// npro-login reads them, and its guard with nothing to verify by.
+    /// [`login`]: a request's cookies, a session's claims, a token
+    /// request's answer and a login come back, as npro-login reads
+    /// them, and its guard with nothing to verify by.
     Login,
     /// [`ws_server`]: the ws frame parser, as a server.
     WsServer,

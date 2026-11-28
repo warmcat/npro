@@ -396,6 +396,21 @@ fn h2(d: &mut Dictionary) {
     ]);
 }
 
+/// npro-login's words: the session's cookie and what parts a `Cookie`
+/// header, the lws auth server's claims with numbers at a `u32`'s end,
+/// and the members and arguments the flow reads.
+fn login(d: &mut Dictionary) {
+    d.add_all(["auth_session=", "auth_session", "; ", ";", "=", "\"", " "]);
+    d.add_all(["\"pur\":", "\"sso\"", "\"sub\":", "\"uid\":", "\"sec\":"]);
+    d.add_all(["\"grants\":{", "\"sai\":", "\"*\":", "\"exp\":", "\"did\":"]);
+    // `{"alg":"` as a header's text, and a token's dots
+    d.add_all(["eyJhbGciOiJ", ".", "4294967295", "4294967296", "-1"]);
+    // a token request's answer, and a login come back
+    d.add_all(["\"access_token\":", "\"token_type\":", "\"Bearer\""]);
+    d.add_all(["code=", "state=", "error=", "&", "\n"]);
+    d.add_all(["iss=https://auth.example"]);
+}
+
 /// ws frame heads: each opcode, final and not, masked as a client sends
 /// and not, with the three length forms; RSV1, which permessage-deflate
 /// sets; close codes; and the empty deflate block's tail.
@@ -523,11 +538,7 @@ impl Target {
                 d.add_all(JSON_WORDS);
             }
             Self::Login => {
-                d.add_all(["auth_session=", "auth_session", "; ", ";", "=", "\"", " "]);
-                d.add_all(["\"pur\":", "\"sso\"", "\"sub\":", "\"uid\":", "\"sec\":"]);
-                d.add_all(["\"grants\":{", "\"sai\":", "\"*\":", "\"exp\":", "\"did\":"]);
-                // `{"alg":"` as a header's text, and a token's dots
-                d.add_all(["eyJhbGciOiJ", ".", "4294967295", "4294967296", "-1"]);
+                login(&mut d);
                 d.add_all(JSON_WORDS);
             }
             Self::CertdistUpdate => {
