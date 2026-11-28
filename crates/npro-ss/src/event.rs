@@ -165,30 +165,35 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Resp<'_, S> {
     /// join it to the one before; the first alone for any other.
     #[must_use]
     pub fn values(&self, name: &[u8]) -> Values<'_> {
-        let t = self.client.response();
-        let mut key = [0u8; MAX_NAME];
-        let known = name
-            .len()
-            .checked_add(1)
-            .and_then(|len| key.get_mut(..len))
-            .and_then(|key| {
-                let (body, colon) = key.split_at_mut(name.len());
-                body.copy_from_slice(name);
-                body.make_ascii_lowercase();
-                colon.copy_from_slice(b":");
-                match lookup(key) {
-                    Lookup::Matched(tok) => Some(tok),
-                    Lookup::Prefix | Lookup::Nothing => None,
-                }
-            });
-        match known {
-            Some(tok) => Values::Each(t.fragments(tok)),
-            None => Values::One(self.header(name)),
-        }
+        values(self.client.response(), name)
     }
 }
 
-/// The values of a header: [`Resp::values`].
+/// Every value of the header `name` in `t`, as [`Resp::values`] gives
+/// them.
+fn values<'t, S: AsRef<[u8]> + AsMut<[u8]>>(t: &'t HeaderTable<S>, name: &[u8]) -> Values<'t> {
+    let mut key = [0u8; MAX_NAME];
+    let known = name
+        .len()
+        .checked_add(1)
+        .and_then(|len| key.get_mut(..len))
+        .and_then(|key| {
+            let (body, colon) = key.split_at_mut(name.len());
+            body.copy_from_slice(name);
+            body.make_ascii_lowercase();
+            colon.copy_from_slice(b":");
+            match lookup(key) {
+                Lookup::Matched(tok) => Some(tok),
+                Lookup::Prefix | Lookup::Nothing => None,
+            }
+        });
+    match known {
+        Some(tok) => Values::Each(t.fragments(tok)),
+        None => Values::One(header(t, name)),
+    }
+}
+
+/// The values of a header: [`Resp::values`] and [`Txn::values`].
 #[derive(Debug)]
 pub enum Values<'a> {
     /// Each, of a header npro knows by name.
@@ -523,6 +528,16 @@ impl<'a, S: AsRef<[u8]> + AsMut<[u8]>> Txn<'a, S> {
     #[must_use]
     pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
         header(self.table()?, name)
+    }
+
+    /// Every value of the request's header `name`, in order, for one
+    /// that may come more than once, as [`Resp::values`] gives a
+    /// response's: `cookie` on h2, where each of a client's cookies may
+    /// be a field of its own (RFC 9113 8.2.3).  None if the stream went
+    /// while the request was in hand.
+    #[must_use]
+    pub fn values(&self, name: &[u8]) -> Values<'_> {
+        self.table().map_or(Values::One(None), |t| values(t, name))
     }
 
     /// Answers the request: the vhost's headers, then the route's, then

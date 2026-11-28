@@ -4395,7 +4395,8 @@ mod tests {
         read(
             &mut ss,
             conn,
-            b"HEAD /p?a=1&b=2 HTTP/1.1\r\nUser-Agent: me\r\nX-Foo: bar\r\n\r\n",
+            b"HEAD /p?a=1&b=2 HTTP/1.1\r\nUser-Agent: me\r\nX-Foo: bar\r\nCookie: a=1; b=2\r\n\
+              Cookie: c=3\r\n\r\n",
         );
         let mut checked = false;
         while let Some(ev) = ss.poll_event(T0) {
@@ -4408,6 +4409,15 @@ mod tests {
                 assert_eq!(t.header(b"x-foo"), Some(&b"bar"[..]));
                 assert_eq!(t.header(b"x-none"), None);
                 assert_eq!(t.header(&[b'x'; 100]), None);
+                // one that came twice: its first, or each
+                assert_eq!(t.header(b"cookie"), Some(&b"a=1; b=2"[..]));
+                assert_eq!(
+                    t.values(b"Cookie").collect::<Vec<_>>(),
+                    [&b"a=1; b=2"[..], b"c=3"]
+                );
+                assert_eq!(t.values(b"x-foo").collect::<Vec<_>>(), [b"bar"]);
+                assert_eq!(t.values(b"x-none").count(), 0);
+                assert_eq!(t.values(&[b'x'; 100]).count(), 0);
                 checked = true;
             }
         }
@@ -5675,6 +5685,31 @@ mod tests {
             ss.released(T0, conn).unwrap();
             assert!(ss.accepted(T0, ListenerId::new(0), None, None).is_ok());
             assert!(ss.accepted(T0, ListenerId::new(0), None, None).is_ok());
+        }
+
+        #[test]
+        fn each_of_a_requests_cookies_is_given_on_h2() {
+            let ls = [listener_h2(H2::PriorKnowledge(config()))];
+            let mut sl = h2_slots(2);
+            let mut ss = Ss::new(&ls, &mut sl).unwrap();
+            let conn = ss.accepted(T0, ListenerId::new(0), None, None).unwrap();
+            // a cookie to a field, as browsers send them (RFC 9113 8.2.3)
+            let request = frame(
+                FrameType::Headers,
+                Flags::END_HEADERS | Flags::END_STREAM,
+                1,
+                &block(b"GET", b"/", &[(b"cookie", b"a=1"), (b"cookie", b"b=2")]),
+            );
+            read(&mut ss, conn, &[PREFACE, &settings(&[]), &request].concat());
+            let ev = ss.poll_event(T0).unwrap();
+            let Kind::ServerTxn(t) = &ev.kind else {
+                panic!("{:?}", ev.kind);
+            };
+            assert_eq!(
+                t.values(b"cookie").collect::<Vec<_>>(),
+                [&b"a=1"[..], b"b=2"]
+            );
+            assert_eq!(t.header(b"cookie"), Some(&b"a=1"[..]));
         }
 
         /// A request for ws on `sid`, RFC 8441's: its stream stays open.
