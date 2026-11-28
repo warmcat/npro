@@ -6,12 +6,14 @@
 //! claims, by ES256 with a key made for the run, and by HS256 with a
 //! shared secret.
 
-use npro_gencrypto::{Crypto, Curve};
+use npro_core::base64::url;
+use npro_gencrypto::{Crypto, Curve, HashAlg};
 use npro_jose::jwa::Signing;
 use npro_jose::jwk::{Jwk, Kind};
 use npro_jose::jws::{self, Header, Signer};
 use npro_jose::jwt::NumericDate;
 use npro_json::Storage;
+use npro_login::flow::{self, Callback, Client, PENDING_SECS, SEALED_MAX, Sealing};
 use npro_login::{
     Anonymous, Config, Guard, Level, ONWARD, Rule, State, TOKEN_MAX, TRIED_MAX, Verdict, Why, Work,
 };
@@ -520,8 +522,428 @@ fn as_set_up<C: Crypto>(c: &C, keys: &Keys<'_>) -> Checked {
     )
 }
 
+/// A login begun for someone going to `/sai/?x=1`: its `state`, its PKCE
+/// challenge, and the cookie's value.
+fn begun<C: Crypto>(
+    c: &C,
+    key: &Sealing,
+    client: &Client<'_>,
+) -> Result<(String, String, String), String> {
+    let mut out = vec![0u8; 2048];
+    let began = flow::begin(
+        c,
+        key,
+        client,
+        b"/sai/?x=1",
+        NumericDate::new(NOW),
+        &mut out,
+    )
+    .map_err(|e| format!("beginning: {e}"))?;
+    let rest = began
+        .location
+        .strip_prefix(
+            "https://auth.example/api/authorize?client_id=npro%2Brs\
+             &redirect_uri=https%3A%2F%2Fnpro.rs%2Foauth%2Fcallback%3Fa%3D1&state=",
+        )
+        .ok_or_else(|| format!("sent to {}", began.location))?;
+    let (state, rest) = rest.split_once("&code_challenge=").ok_or("no challenge")?;
+    let challenge = rest
+        .strip_suffix("&code_challenge_method=S256&response_type=code&service_name=sai")
+        .ok_or_else(|| format!("sent to {}", began.location))?;
+    let word = |text: &str| {
+        text.len() == 43
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if !word(state) || !word(challenge) {
+        return Err(format!("a state {state:?}, a challenge {challenge:?}"));
+    }
+    // as the browser will send it back: its value
+    let cookie = began
+        .set_cookie
+        .strip_prefix("__Host-auth_oauth_state=")
+        .and_then(|kept| kept.strip_suffix("; Path=/; Max-Age=300; HttpOnly; Secure; SameSite=Lax"))
+        .ok_or_else(|| format!("a cookie {:?}", began.set_cookie))?;
+    if cookie.len() > SEALED_MAX || cookie.contains(['=', ';', ' ', '"']) {
+        return Err(format!("a cookie {cookie:?}"));
+    }
+    Ok((state.to_owned(), challenge.to_owned(), cookie.to_owned()))
+}
+
+/// What a login that came back is taken as: its form and where it
+/// goes back to, or why not.
+fn came_back<C: Crypto>(
+    c: &C,
+    key: &Sealing,
+    client: &Client<'_>,
+    args: &[&str],
+    cookie: Option<&str>,
+    after: u64,
+) -> Result<(String, String), npro_login::Error> {
+    let callback = Callback::of(args.iter().map(|a| a.as_bytes()))?;
+    let mut out = vec![0u8; 2048];
+    let returned = flow::finish(
+        c,
+        key,
+        client,
+        &callback,
+        cookie.map(str::as_bytes),
+        NumericDate::new(NOW.saturating_add(after)),
+        &mut out,
+    )?;
+    Ok((
+        String::from_utf8_lossy(returned.form).into_owned(),
+        returned.back.to_owned(),
+    ))
+}
+
+/// The auth server's `iss` argument, as the suite's client expects it.
+const ISS: &str = "iss=https://auth.example";
+
+/// A callback's `code` argument.
+const CODE: &str = "code=c";
+
+/// What `token` is planted as, at `now`, or why it is not.
+fn planted<C: Crypto>(
+    c: &C,
+    guard: &Guard<'_, C>,
+    token: &[u8],
+    domain: Option<&str>,
+    room: usize,
+) -> Result<String, npro_login::Error> {
+    let (mut out, mut text, mut names) = (vec![0u8; TOKEN_MAX], vec![0u8; 256], vec![0u8; 1024]);
+    let mut work = Work {
+        out: &mut out,
+        json: Storage {
+            token: &mut text,
+            names: &mut names,
+        },
+    };
+    let mut set = vec![0u8; room];
+    guard
+        .plant(
+            c,
+            &String::from_utf8_lossy(token),
+            domain,
+            NumericDate::new(NOW),
+            &mut work,
+            &mut set,
+        )
+        .map(str::to_owned)
+}
+
+/// A token is planted as a browser's session only if it is one: what
+/// an auth server answered with is read before it is believed.
+fn a_session_planted<C: Crypto>(c: &C, keys: &Keys<'_>, guard: &Guard<'_, C>) -> Checked {
+    use npro_login::Error;
+    let good = claims("andy", r#"{"sai":1}"#, 600);
+    let token = signed(c, &keys.auth, Signing::Es256, &good)?;
+    let text = String::from_utf8_lossy(&token).into_owned();
+    let kept = "Max-Age=600; HttpOnly; Secure; SameSite=Lax";
+    is(
+        &planted(c, guard, &token, None, 8192),
+        &Ok(format!("auth_session={text}; Path=/; {kept}")),
+        "the host's own",
+    )?;
+    let shared = format!("auth_session={text}; Path=/; Domain=example.com; {kept}");
+    is(
+        &planted(c, guard, &token, Some("example.com"), 8192),
+        &Ok(shared.clone()),
+        "a domain's",
+    )?;
+    // and what was planted is the session the guard then finds
+    let users = rule(1, Anonymous::Refused)?;
+    is(
+        &onward(&asked(c, guard, &[shared.as_bytes()], &users, NOW))?.len(),
+        &5,
+        "found again",
+    )?;
+    is(
+        // a byte short of the host's own, which is the shorter
+        &planted(
+            c,
+            guard,
+            &token,
+            None,
+            shared
+                .len()
+                .saturating_sub("; Domain=example.com".len())
+                .saturating_sub(1),
+        ),
+        &Err(Error::TooLong),
+        "no room",
+    )?;
+    for not in ["", "a b", "a;b", "example.com\r\nx: y", "ex/ample"] {
+        is(
+            &planted(c, guard, &token, Some(not), 8192),
+            &Err(Error::Cookie),
+            not,
+        )?;
+    }
+    let forged = signed(c, &keys.other, Signing::Es256, &good)?;
+    let ended = signed(c, &keys.auth, Signing::Es256, &claims("andy", "{}", 0))?;
+    let device = signed(
+        c,
+        &keys.auth,
+        Signing::Es256,
+        &good.replace(r#""sso""#, r#""device""#),
+    )?;
+    for (what, bad) in [
+        ("forged", &forged),
+        ("ended", &ended),
+        ("not a session", &device),
+    ] {
+        if planted(c, guard, bad, None, 8192).is_ok() {
+            return Err(format!("planted, {what}"));
+        }
+    }
+    for not in [
+        "a.b.c; Domain=evil.example",
+        "a.b c",
+        "a.b.c\r\n",
+        "caf\u{e9}",
+    ] {
+        is(
+            &planted(c, guard, not.as_bytes(), None, 8192),
+            &Err(Error::Token),
+            not,
+        )?;
+    }
+    let long = "a".repeat(TOKEN_MAX.saturating_add(1));
+    is(
+        &planted(c, guard, long.as_bytes(), None, 8192),
+        &Err(Error::Token),
+        "too long",
+    )?;
+    let mut set = [0u8; 128];
+    is(
+        &guard.forget(Some("example.com"), &mut set),
+        &Ok("auth_session=; Path=/; Domain=example.com; Max-Age=0; HttpOnly; Secure; SameSite=Lax"),
+        "forgotten",
+    )?;
+    is(
+        &guard.forget(Some("a b"), &mut set),
+        &Err(Error::Cookie),
+        "forgotten where",
+    )?;
+    is(
+        &guard.forget(None, &mut set[..10]),
+        &Err(Error::TooLong),
+        "forgotten, no room",
+    )
+}
+
+/// What the flow's checks work with: the key logins are sealed under,
+/// and the client they are for.
+struct Flow<'a, C> {
+    c: &'a C,
+    key: Sealing,
+    client: Client<'static>,
+}
+
+/// A login come back as it went: the form asks with the code it was
+/// given and the verifier whose hash was the challenge.
+fn comes_back<C: Crypto>(f: &Flow<'_, C>, state: &str, challenge: &str, cookie: &str) -> Checked {
+    let ours = format!("state={state}");
+    let args = ["code=c0de/+&=", &ours, ISS, "session_state=x"];
+    let (form, back) = came_back(f.c, &f.key, &f.client, &args, Some(cookie), 299)
+        .map_err(|e| format!("coming back: {e}"))?;
+    is(&back.as_str(), &"/sai/?x=1", "where it goes back to")?;
+    let verifier = form
+        .strip_prefix(
+            "grant_type=authorization_code&client_id=npro%2Brs\
+             &redirect_uri=https%3A%2F%2Fnpro.rs%2Foauth%2Fcallback%3Fa%3D1\
+             &code=c0de%2F%2B%26%3D&code_verifier=",
+        )
+        .ok_or_else(|| format!("the form {form}"))?;
+    // PKCE: the challenge sent was the hash of the verifier kept
+    let hashed =
+        f.c.hash(HashAlg::Sha256, &[verifier.as_bytes()])
+            .map_err(|e| e.to_string())?;
+    let mut encoded = [0u8; 43];
+    url::encode(hashed.as_ref(), &mut encoded).map_err(|_| "a hash's length")?;
+    is(&&encoded[..], &challenge.as_bytes(), "the challenge")
+}
+
+/// What is not the login's own cookie, in time, under this key: each
+/// is no login begun here.  `other` is another login's state and
+/// cookie.
+fn not_its_cookie<C: Crypto>(
+    f: &Flow<'_, C>,
+    state: &str,
+    cookie: &str,
+    other: (&str, &str),
+) -> Checked {
+    let another = Sealing::new(f.c).map_err(|e| e.to_string())?;
+    let (ours, theirs) = (format!("state={state}"), format!("state={}", other.0));
+    let mut bytes = cookie.as_bytes().to_vec();
+    if let Some(b) = bytes.get_mut(40) {
+        *b = if *b == b'A' { b'B' } else { b'A' };
+    }
+    let changed = String::from_utf8_lossy(&bytes).into_owned();
+    let long = "A".repeat(SEALED_MAX.saturating_add(1));
+    let good = Some(cookie);
+    for (what, key, said, jar, after) in [
+        ("too late", &f.key, &ours, good, PENDING_SECS),
+        ("another process' key", &another, &ours, good, 0),
+        ("another login's state", &f.key, &theirs, good, 0),
+        ("another login's cookie", &f.key, &ours, Some(other.1), 0),
+        ("a cookie changed", &f.key, &ours, Some(changed.as_str()), 0),
+        ("no cookie", &f.key, &ours, None, 0),
+        ("a cookie that is none", &f.key, &ours, Some("!"), 0),
+        ("a cookie cut short", &f.key, &ours, Some("AAAA"), 0),
+        ("a cookie too long", &f.key, &ours, Some(long.as_str()), 0),
+    ] {
+        is(
+            &came_back(f.c, key, &f.client, &[CODE, said, ISS], jar, after),
+            &Err(npro_login::Error::State),
+            what,
+        )?;
+    }
+    Ok(())
+}
+
+/// What is not the auth server's callback with a code, each refused as
+/// what it is, its cookie as good as it may be.
+fn not_its_callback<C: Crypto>(f: &Flow<'_, C>, state: &str, cookie: &str) -> Checked {
+    use npro_login::Error;
+    let ours = format!("state={state}");
+    let cases: [(&str, &[&str], Error); 8] = [
+        (
+            "another issuer",
+            &[CODE, &ours, "iss=https://evil.example"],
+            Error::Issuer,
+        ),
+        ("no issuer", &[CODE, &ours], Error::Issuer),
+        (
+            "refused there",
+            &["error=access_denied", &ours, ISS],
+            Error::Denied,
+        ),
+        ("no code", &[&ours, ISS], Error::Callback),
+        ("an empty code", &["code=", &ours, ISS], Error::Callback),
+        (
+            "a code with a new line",
+            &["code=a\nb", &ours, ISS],
+            Error::Callback,
+        ),
+        ("no state", &[CODE, ISS], Error::Callback),
+        (
+            "a state that is none",
+            &[CODE, "state=short", ISS],
+            Error::Callback,
+        ),
+    ];
+    for (what, args, why) in cases {
+        is(
+            &came_back(f.c, &f.key, &f.client, args, Some(cookie), 0),
+            &Err(why),
+            what,
+        )?;
+    }
+    Ok(())
+}
+
+/// Where a login goes back to is a path on this site, and nothing
+/// else.
+fn back_is_on_this_site<C: Crypto>(f: &Flow<'_, C>) -> Checked {
+    let long = format!("/{}", "p".repeat(flow::BACK_MAX));
+    for not in [
+        "",
+        "sai",
+        "//evil.example/",
+        "/\\evil.example",
+        "https://evil.example/",
+        "/a b",
+        "/a\r\nb",
+        &long,
+    ] {
+        let mut out = vec![0u8; 2048];
+        let began = flow::begin(
+            f.c,
+            &f.key,
+            &f.client,
+            not.as_bytes(),
+            NumericDate::new(NOW),
+            &mut out,
+        );
+        is(&began.map(|_| ()), &Err(npro_login::Error::Back), not)?;
+    }
+    Ok(())
+}
+
+/// What does not fit where it is to go leaves nothing of itself there:
+/// neither the login begun, nor the verifier of one come back.
+fn too_long_is_wiped<C: Crypto>(f: &Flow<'_, C>, state: &str, cookie: &str) -> Checked {
+    let now = NumericDate::new(NOW);
+    let mut small = vec![0xffu8; 200];
+    let began = flow::begin(f.c, &f.key, &f.client, b"/sai/", now, &mut small);
+    is(
+        &began.map(|_| ()),
+        &Err(npro_login::Error::TooLong),
+        "room too small to begin in",
+    )?;
+    is(
+        &small.iter().all(|b| *b == 0),
+        &true,
+        "what was begun, wiped",
+    )?;
+    let ours = format!("state={state}");
+    let callback =
+        Callback::of([CODE, &ours, ISS].map(str::as_bytes)).map_err(|e| e.to_string())?;
+    let mut tight = vec![0xffu8; 100];
+    let returned = flow::finish(
+        f.c,
+        &f.key,
+        &f.client,
+        &callback,
+        Some(cookie.as_bytes()),
+        now,
+        &mut tight,
+    );
+    is(
+        &returned.map(|_| ()),
+        &Err(npro_login::Error::TooLong),
+        "room too small to come back in",
+    )?;
+    is(&tight.iter().all(|b| *b == 0), &true, "the verifier, wiped")
+}
+
+/// A login begun, sent to the auth server, and come back.
+fn the_flow<C: Crypto>(c: &C) -> Checked {
+    let client = Client::new(
+        "https://auth.example/api/authorize",
+        "npro+rs",
+        "https://npro.rs/oauth/callback?a=1",
+    )
+    .and_then(|client| client.with_service("sai"))
+    .and_then(|client| client.with_issuer("https://auth.example"))
+    .map_err(|e| e.to_string())?;
+    let f = Flow {
+        c,
+        key: Sealing::new(c).map_err(|e| e.to_string())?,
+        client,
+    };
+    let (state, challenge, cookie) = begun(c, &f.key, &f.client)?;
+    let other = begun(c, &f.key, &f.client)?;
+    if state == other.0 || challenge == other.1 || cookie == other.2 {
+        return Err("two logins begun alike".into());
+    }
+    comes_back(&f, &state, &challenge, &cookie)?;
+    not_its_cookie(&f, &state, &cookie, (&other.0, &other.2))?;
+    not_its_callback(&f, &state, &cookie)?;
+    // and it is still good after all that: nothing was used up
+    let ours = format!("state={state}");
+    came_back(c, &f.key, &f.client, &[CODE, &ours, ISS], Some(&cookie), 0)
+        .map_err(|e| format!("coming back again: {e}"))?;
+    back_is_on_this_site(&f)?;
+    too_long_is_wiped(&f, &state, &cookie)
+}
+
 /// Runs the suite on `c`, which must sign and verify by ES256 and
-/// HS256 and make keys for them.
+/// HS256 and make keys for them, and for the flow have random, SHA-256
+/// and AES-256-GCM.
 ///
 /// # Errors
 ///
@@ -542,7 +964,7 @@ pub fn run<C: Crypto>(c: &C) -> Result<(), Failure> {
         check: "keys",
         why: e.to_string(),
     })?;
-    let checks: [(&'static str, &dyn Fn() -> Checked); 5] = [
+    let checks: [(&'static str, &dyn Fn() -> Checked); 7] = [
         ("who they are", &|| who_they_are(c, &keys, &guard)),
         ("what is no session", &|| {
             what_is_no_session(c, &keys, &guard)
@@ -552,6 +974,8 @@ pub fn run<C: Crypto>(c: &C) -> Result<(), Failure> {
         }),
         ("several cookies", &|| several(c, &keys, &guard)),
         ("as set up", &|| as_set_up(c, &keys)),
+        ("the flow", &|| the_flow(c)),
+        ("a session planted", &|| a_session_planted(c, &keys, &guard)),
     ];
     for (check, tried) in checks {
         tried().map_err(|why| Failure { check, why })?;
