@@ -343,6 +343,10 @@ pub enum AskError {
     NoRoute,
     /// The onward path, or a header going onward, does not fit.
     TooLong,
+    /// A header the front adds ([`Asked::with_header`]) is none: its
+    /// name is not a lowercase token, or its value has what a field's
+    /// may not.
+    NotAHeader,
 }
 
 impl AskError {
@@ -352,6 +356,7 @@ impl AskError {
         match self {
             Self::NoRoute => 404,
             Self::TooLong => 414,
+            Self::NotAHeader => 500,
         }
     }
 }
@@ -417,11 +422,57 @@ impl Asked {
         })
     }
 
+    /// A header of the front's own, to go onward after the request's:
+    /// what a route's guard found out about who is asking, say, as C's
+    /// lws-login adds `x-lws-login-*` before the mount proxies the
+    /// request.  The request's own headers go onward by a list
+    /// ([`Asked::of`]), so one the front adds cannot have come from the
+    /// client under the same name.
+    ///
+    /// ```no_run
+    /// # use npro_proxy::{AskError, Asked, Upstream};
+    /// # fn with(up: &Upstream<'_>, txn: &npro_ss::event::Txn<'_, Vec<u8>>) -> Result<Asked, AskError> {
+    /// Asked::of(up, txn)?.with_header(b"x-lws-login-state", b"2")
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`AskError::NotAHeader`] unless `name` is a token (RFC 9110 5.1)
+    /// in lowercase and `value` is visible ASCII, SP and HTAB with no SP
+    /// or HTAB at either end; [`AskError::TooLong`] if it does not fit
+    /// with the rest.
+    pub fn with_header(mut self, name: &[u8], value: &[u8]) -> Result<Self, AskError> {
+        if !is_field(name, value) {
+            return Err(AskError::NotAHeader);
+        }
+        if self.headers.add(name, value) {
+            Ok(self)
+        } else {
+            Err(AskError::TooLong)
+        }
+    }
+
     /// The onward path, with its arguments.
     #[must_use]
     pub fn path(&self) -> &[u8] {
         self.path.as_bytes()
     }
+}
+
+/// Whether `name` and `value` are a header the front may add: a token
+/// in lowercase, and visible ASCII with SP and HTAB only inside it.
+fn is_field(name: &[u8], value: &[u8]) -> bool {
+    let token =
+        |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(b);
+    let blank = |b: Option<&u8>| matches!(b, Some(b' ' | b'\t'));
+    !name.is_empty()
+        && name.iter().all(token)
+        && value
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | 0x21..=0x7e))
+        && !blank(value.first())
+        && !blank(value.last())
 }
 
 /// A `Content-Length` value: digits alone.
@@ -860,6 +911,48 @@ pub const fn is_done<B: AsRef<[u8]> + AsMut<[u8]>>(side: &Side<B>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_the_front_adds_is_a_header() {
+        for (name, value) in [
+            (&b"x-lws-login-sub"[..], &b"andy"[..]),
+            (b"x-lws-login-sub", b""),
+            (b"x", b"a b\tc"),
+            (b"x_1.2", b"~!"),
+        ] {
+            assert!(is_field(name, value), "{name:?}: {value:?}");
+        }
+        for (name, value) in [
+            (&b""[..], &b"1"[..]),
+            (b"X-Upper", b"1"),
+            (b"x y", b"1"),
+            (b"x:", b"1"),
+            (b"x\r\ny", b"1"),
+            (b"x", b"1\r\nhost: other"),
+            (b"x", b"1\n"),
+            (b"x", b"a\0b"),
+            (b"x", b" 1"),
+            (b"x", b"1\t"),
+            (b"x", b"caf\xc3\xa9"),
+            (b"x", b"\x7f"),
+        ] {
+            assert!(!is_field(name, value), "{name:?}: {value:?}");
+        }
+        assert_eq!(AskError::NotAHeader.status(), 500);
+    }
+
+    #[test]
+    fn headers_going_onward_are_bounded() {
+        let mut headers = Headers::empty();
+        for _ in 0..MAX_HEADERS {
+            assert!(headers.add(b"x", b"1"));
+        }
+        assert!(!headers.add(b"x", b"1"));
+        let mut bytes = Headers::empty();
+        assert!(bytes.add(b"x", &[b'a'; MAX_HEAD - 1]));
+        assert!(!bytes.add(b"y", b""));
+        assert!(Headers::empty().add(b"", b""));
+    }
 
     #[test]
     fn a_content_length_is_digits_alone() {

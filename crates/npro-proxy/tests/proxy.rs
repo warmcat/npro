@@ -11,7 +11,7 @@ mod proxy {
     use npro_h1::server::Config;
     use npro_io::driver::{Buffers, Io, NetBuffers, Want};
     use npro_proxy::{
-        Act, Asked, Side, Storage, Upstream, answer, moved, on_event, origin_gone, start,
+        Act, AskError, Asked, Side, Storage, Upstream, answer, moved, on_event, origin_gone, start,
     };
     use npro_ss::event::{Filled, Kind};
     use npro_ss::id::{ConnId, ListenerId, StreamId};
@@ -26,14 +26,39 @@ mod proxy {
         host: "origin",
     };
 
-    const ROUTES: [Route<'static>; 1] = [Route {
-        path: "/up",
-        matching: Match::Prefix,
-        to: "proxy",
-        ws: Ws::NotTaken,
-        headers: &[(b"x-route", b"up")],
-        guard: None,
-    }];
+    const ROUTES: [Route<'static>; 2] = [
+        Route {
+            path: "/up",
+            matching: Match::Prefix,
+            to: "proxy",
+            ws: Ws::NotTaken,
+            headers: &[(b"x-route", b"up")],
+            guard: None,
+        },
+        // the front says who is asking, as a guard would have it say
+        Route {
+            path: "/who",
+            matching: Match::Prefix,
+            to: "proxy",
+            ws: Ws::NotTaken,
+            headers: &[],
+            guard: Some("who"),
+        },
+    ];
+
+    /// What the front adds to a request on the guarded route.
+    const WHO: [(&[u8], &[u8]); 2] = [(b"x-lws-login-state", b"2"), (b"x-lws-login-sub", b"")];
+
+    /// The request copied out, with what the route's guard adds.
+    fn asked(txn: &npro_ss::event::Txn<'_, Vec<u8>>) -> Result<Asked, AskError> {
+        let guarded = txn.route().is_some_and(|r| r.route.guard.is_some());
+        let added: &[(&[u8], &[u8])] = if guarded { &WHO } else { &[] };
+        added
+            .iter()
+            .try_fold(Asked::of(&UP, txn)?, |asked, (name, value)| {
+                asked.with_header(name, value)
+            })
+    }
 
     const VHOSTS: [Vhost<'static>; 1] = [Vhost {
         name: "test",
@@ -121,7 +146,7 @@ mod proxy {
             let then = match (user, ev.kind) {
                 (App::Idle | App::Answered, Kind::ServerTxn(txn)) => {
                     match txn.route().map(|r| r.route.to) {
-                        Some("proxy") => match Asked::of(&UP, &txn) {
+                        Some("proxy") => match asked(&txn) {
                             Ok(asked) => Then::Start(stream, Box::new(asked)),
                             Err(e) => Then::Status(stream, e.status()),
                         },
@@ -401,6 +426,24 @@ mod proxy {
             "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\nx-route: up\r\n\
              set-cookie: a=1\r\nset-cookie: b=2\r\n\r\nhello"
         );
+    }
+
+    #[test]
+    fn what_the_front_adds_goes_on_and_what_the_client_called_the_same_does_not() {
+        let (got, sent) = proxied(
+            b"GET /who/is HTTP/1.1\r\nHost: test\r\nX-Lws-Login-State: 4\r\n\
+              x-lws-login-admin: 1\r\nCookie: s=1\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            true,
+            4096,
+            Ok(()),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&sent),
+            "GET /git/is HTTP/1.1\r\nHost: test\r\nconnection: close\r\ncookie: s=1\r\n\
+             x-lws-login-state: 2\r\nx-lws-login-sub: \r\n\r\n"
+        );
+        assert!(got.starts_with(b"HTTP/1.1 200 OK\r\n"));
     }
 
     #[test]
