@@ -6,13 +6,14 @@
 //! npro-jose does with no library (reading, writing, refusing) is tested
 //! in its own crate, over the same keys, which are [`keys`].
 //!
-//! JSON Web Keys so far: signatures, encryption and tokens join it as
-//! they are built.
+//! JSON Web Keys, signatures and tokens so far: encryption joins it
+//! when it is built.
 
 use core::fmt::{self, Write as _};
 
 use npro_gencrypto::{Crypto, Curve, Error as CryptoError, HashAlg, OkpCurve, RsaSig};
 use npro_jose::Error;
+use npro_jose::jwa::Signing;
 use npro_jose::jwk::{self, Jwk, Key, Keys, Kind, Part};
 use npro_json::Storage;
 
@@ -40,6 +41,10 @@ pub mod keys {
     pub const RFC_8037_A1: &[u8] = br#"{"kty":"OKP","crv":"Ed25519","d":"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#;
 }
 
+mod sig;
+
+pub use sig::tokens;
+
 /// One thing the suite holds a backend to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check {
@@ -53,6 +58,21 @@ pub enum Check {
     Rfc8037,
     /// A key of this kind made, written, read back, and used.
     Generate(Kind),
+    /// A JWS by this algorithm: the RFC's worked example verified where
+    /// there is one (RFC 7515 A.1 to A.4, RFC 8037 A.4), a token signed
+    /// and verified, compact and as flattened JSON, and what must not
+    /// verify refused.
+    Jws(Signing),
+    /// RS256 by a key that is `d` alone: RFC 7515 A.2's signature.
+    JwsNoCrt,
+    /// A public key's bytes used as an HMAC secret forge nothing: the
+    /// algorithm is the key's, whatever a token says.
+    Confusion,
+    /// What C's `lws-crypto-jws` signed, with keys C's
+    /// `lws-crypto-jwk` made, verified.
+    CSigned,
+    /// A JWT signed and validated, and its claims held to.
+    Jwt,
 }
 
 impl fmt::Display for Check {
@@ -62,6 +82,11 @@ impl fmt::Display for Check {
             Self::Rfc7517 => f.write_str("RFC 7517's keys"),
             Self::Rfc8037 => f.write_str("RFC 8037's key"),
             Self::Generate(kind) => write!(f, "making a key, {kind:?}"),
+            Self::Jws(alg) => write!(f, "a JWS by {alg}"),
+            Self::JwsNoCrt => f.write_str("a JWS by an RSA key without its CRT terms"),
+            Self::Confusion => f.write_str("a key used for another type's algorithm"),
+            Self::CSigned => f.write_str("what C signed"),
+            Self::Jwt => f.write_str("a JWT"),
         }
     }
 }
@@ -88,6 +113,13 @@ pub fn checks() -> Vec<Check> {
         ]
         .map(|curve| Check::Generate(Kind::Okp(curve))),
     );
+    all.extend(Signing::ALL.map(Check::Jws));
+    all.extend([
+        Check::JwsNoCrt,
+        Check::Confusion,
+        Check::CSigned,
+        Check::Jwt,
+    ]);
     all
 }
 
@@ -191,6 +223,11 @@ fn try_one<C: Crypto>(c: &C, check: Check) -> Checked {
         Check::Rfc7517 => rfc_7517(c),
         Check::Rfc8037 => rfc_8037(c),
         Check::Generate(kind) => generate(c, kind),
+        Check::Jws(alg) => sig::alg(c, alg),
+        Check::JwsNoCrt => sig::no_crt(c),
+        Check::Confusion => sig::confusion(c),
+        Check::CSigned => sig::c_signed(c),
+        Check::Jwt => sig::token(c),
     }
 }
 
@@ -202,8 +239,13 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Self {
+        Self::of(jwk::TOKEN_LEN)
+    }
+
+    /// With a `token` of this length: what holds a payload's text.
+    fn of(token: usize) -> Self {
         Self {
-            token: vec![0; jwk::TOKEN_LEN],
+            token: vec![0; token],
             names: vec![0; jwk::NAMES_LEN],
         }
     }
