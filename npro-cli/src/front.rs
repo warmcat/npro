@@ -47,6 +47,7 @@ use npro_h1::client::{Connection, Request, RequestBody, Scheme as ClientScheme};
 use npro_io::threads::Jobs;
 use npro_io::tls::rustls::RustlsAny;
 use npro_login::flow::STATE_FORGOTTEN;
+use npro_login::page::{self, Asks};
 use npro_login::{TOKEN_MAX, Verdict, Who, Why};
 use npro_proxy::{Act, AskError, Asked, CAPACITY, Side, Storage, Upstream};
 use npro_ss::access::{MAX_LINE, Record};
@@ -496,6 +497,33 @@ pub enum State {
     Login(StreamId),
     /// Asking an auth server for a token: boxed, it holds the answer.
     Token(Box<Asking>),
+    /// What a guard answers itself, from memory: a page's status, or
+    /// its script.
+    Page(Sending),
+}
+
+/// A short answer's payload, and how much of it has gone.
+#[derive(Debug)]
+pub struct Sending {
+    body: Cow<'static, [u8]>,
+    sent: usize,
+}
+
+impl Sending {
+    /// The next of it, into `buf`.
+    fn fill(&mut self, buf: &mut [u8]) -> Filled {
+        let left = self.body.get(self.sent..).unwrap_or_default();
+        let n = left.len().min(buf.len());
+        if let (Some(to), Some(from)) = (buf.get_mut(..n), left.get(..n)) {
+            to.copy_from_slice(from);
+        }
+        self.sent = self.sent.saturating_add(n);
+        if n == left.len() {
+            Filled::Last(n)
+        } else {
+            Filled::More(n)
+        }
+    }
 }
 
 /// The longest answer to a token request taken: the token, and as much
@@ -557,7 +585,8 @@ fn proxy_side(u: &mut Front) -> Option<&mut Side<Vec<u8>>> {
         | State::Dist(_)
         | State::Task(_)
         | State::Login(_)
-        | State::Token(_) => None,
+        | State::Token(_)
+        | State::Page(_) => None,
     }
 }
 
@@ -1059,7 +1088,8 @@ fn asking(user: &mut State, kind: Kind<'_, Vec<u8>, ProviderRandom, RustlsAny>) 
         | State::Cgi(_)
         | State::Dist(_)
         | State::Task(_)
-        | State::Login(_) => Then::Nothing,
+        | State::Login(_)
+        | State::Page(_) => Then::Nothing,
     }
 }
 
@@ -1181,6 +1211,122 @@ enum Guarded<'p> {
     Refused(u16),
     /// It has no session and can be sent for one.
     LogIn(Box<Begun>),
+    /// It asked the guard itself, which answers it.
+    Own(Own),
+}
+
+/// What a guard answers itself: `npro_login::page`.
+enum Own {
+    /// This, of that type, kept by a cache as `cache` says.
+    Text {
+        kind: &'static [u8],
+        cache: &'static [u8],
+        body: Cow<'static, [u8]>,
+    },
+    /// The session is ended here, by this `Set-Cookie`.
+    LoggedOut(String),
+}
+
+/// How long a browser keeps the guard's script and stylesheet: they
+/// change with npro, and not often.
+const PAGE_CACHE: &[u8] = b"max-age=3600";
+
+/// Where a login begun from a page goes back to: its `back`, or with
+/// none, where the page is, which is where it asked from.
+fn back_to(txn: &Txn<'_, Vec<u8>>) -> Option<Vec<u8>> {
+    if let Some(back) = txn.args().find_map(|a| a.strip_prefix(b"back=")) {
+        return Some(back.to_vec());
+    }
+    let path = txn.path()?;
+    let dir = path.iter().rposition(|b| *b == b'/')?;
+    path.get(..=dir).map(<[u8]>::to_vec)
+}
+
+/// Answers what a request asks of its route's guard itself.
+fn asked_of<'p>(gate: &Gate<'p>, asks: Asks, txn: &Txn<'_, Vec<u8>>) -> Guarded<'p> {
+    let Gate { login, rule } = gate;
+    let text = |kind, body: &'static str| {
+        Guarded::Own(Own::Text {
+            kind,
+            cache: PAGE_CACHE,
+            body: Cow::Borrowed(body.as_bytes()),
+        })
+    };
+    match (asks, txn.method()) {
+        (Asks::Logout, Some(b"POST")) => {
+            // only the site's own pages log anyone out
+            let ours = page::own(
+                txn.header(b"sec-fetch-site"),
+                txn.header(b"origin"),
+                txn.header(b"host"),
+            );
+            match login.forgotten() {
+                Some(set) if ours => Guarded::Own(Own::LoggedOut(set)),
+                Some(_) => Guarded::Refused(403),
+                None => Guarded::Refused(500),
+            }
+        }
+        (Asks::Status, Some(b"GET")) => {
+            login
+                .status(txn.values(b"cookie"), rule)
+                .map_or(Guarded::Refused(500), |json| {
+                    Guarded::Own(Own::Text {
+                        kind: b"application/json",
+                        cache: b"no-store",
+                        body: Cow::Owned(json.into_bytes()),
+                    })
+                })
+        }
+        (Asks::Script, Some(b"GET")) => text(b"text/javascript", page::SCRIPT_TEXT),
+        (Asks::Style, Some(b"GET")) => text(b"text/css", page::STYLE_TEXT),
+        (Asks::Start, Some(b"GET")) => {
+            // a login with no auth server begins none; and a `back`
+            // that is nowhere on this site is not gone back to
+            if login.token().is_none() {
+                return Guarded::Refused(404);
+            }
+            back_to(txn)
+                .and_then(|back| login.begin(rule.service(), &back))
+                .map_or(Guarded::Refused(400), |b| Guarded::LogIn(Box::new(b)))
+        }
+        (Asks::Logout | Asks::Status | Asks::Script | Asks::Style | Asks::Start, _) => {
+            Guarded::Refused(405)
+        }
+    }
+}
+
+/// Answers `txn` with what its guard answers itself.
+fn own_answer(txn: &mut Txn<'_, Vec<u8>>, user: &mut State, own: Own) -> Then {
+    let (answered, next) = match own {
+        Own::Text { kind, cache, body } => (
+            txn.respond(Response {
+                status: 200,
+                content_type: Some(kind),
+                content_length: u64::try_from(body.len()).ok(),
+                headers: &[(b"cache-control", cache)],
+            }),
+            State::Page(Sending { body, sent: 0 }),
+        ),
+        Own::LoggedOut(set) => (
+            txn.respond(Response {
+                status: 204,
+                content_type: None,
+                content_length: None,
+                headers: &[
+                    (b"set-cookie", set.as_bytes()),
+                    (b"cache-control", b"no-store"),
+                ],
+            }),
+            State::Answered,
+        ),
+    };
+    match answered {
+        Ok(()) => {
+            *user = next;
+            Then::Tx
+        }
+        Err(_) => Then::Nothing,
+    }
 }
 
 /// Whether `txn` is a browser going somewhere, which can be sent
@@ -1216,9 +1362,14 @@ fn guarded<'p>(guards: &Guards<'p>, txn: &Txn<'_, Vec<u8>>) -> Guarded<'p> {
     };
     // never so, of a policy that was checked: and nothing is served
     // on the say-so of a guard that is not there
-    let Some(Gate { login, rule }) = guards.find(name) else {
+    let Some(gate) = guards.find(name) else {
         return Guarded::Refused(500);
     };
+    // what is asked of the guard itself, anyone may ask
+    if let Some(asks) = txn.path().and_then(Asks::of) {
+        return asked_of(gate, asks, txn);
+    }
+    let Gate { login, rule } = gate;
     match login.check(txn.values(b"cookie"), rule) {
         Verdict::Pass(who) => Guarded::Passed(who),
         // whoever it is must log in, or is known and may not
@@ -1351,6 +1502,7 @@ fn request(
         Guarded::Passed(who) => answer(services, txn, user, Some(&who)),
         Guarded::Refused(code) => Then::Status(code),
         Guarded::LogIn(begun) => Then::LogIn(begun),
+        Guarded::Own(own) => own_answer(txn, user, own),
     }
 }
 
@@ -1413,6 +1565,7 @@ fn payload(
         }
         // not so: a token stream's events are asking()'s
         State::Token(a) => a.fill(buf),
+        State::Page(p) => p.fill(buf),
         State::File(s) => s.fill(buf),
         State::Cgi(r) => r.fill(buf),
         // not so: a counting stream's events are counting()'s
@@ -1435,7 +1588,8 @@ fn payload(
         | State::Proxy(_)
         | State::Dist(_)
         | State::Login(_)
-        | State::Token(_) => Then::Nothing,
+        | State::Token(_)
+        | State::Page(_) => Then::Nothing,
     }
 }
 
@@ -1466,7 +1620,10 @@ pub fn act<'s>(
                 Some(d) => Then::Dist(d.event(*i, kind, now, jobs)),
                 None => Then::Nothing,
             },
-            (State::Idle | State::Answered | State::File(_), Kind::ServerTxnEnd(ended)) => {
+            (
+                State::Idle | State::Answered | State::File(_) | State::Page(_),
+                Kind::ServerTxnEnd(ended),
+            ) => {
                 if let Some((at, record)) = log.take() {
                     logs.write(at, &record, ended);
                 }
@@ -1522,7 +1679,12 @@ pub fn act<'s>(
                 write_cgi_off_the_turn(r, stream, data.to_vec(), end, jobs)
             }
             (
-                State::Idle | State::Answered | State::File(_) | State::Cgi(_) | State::Login(_),
+                State::Idle
+                | State::Answered
+                | State::File(_)
+                | State::Cgi(_)
+                | State::Login(_)
+                | State::Page(_),
                 Kind::ServerUpgrade { .. }
                 | Kind::UpgradeRefused(_)
                 | Kind::ClientUpgraded { .. }
@@ -1533,7 +1695,7 @@ pub fn act<'s>(
                 | Kind::ConnectFailed,
             )
             | (
-                State::Idle | State::Answered | State::File(_),
+                State::Idle | State::Answered | State::File(_) | State::Page(_),
                 Kind::Rx { .. } | Kind::Disconnected,
             )
             | (State::Login(_), Kind::Rx { .. }) => Then::Nothing,

@@ -194,8 +194,7 @@ authority come after; nothing here stops them):
     under a key made at start: a restart ends the logins under way,
     which begin again.  The cookies are `Secure`: the site is to be
     served over tls.  docs/login.md is the design, and says what is
-    still to come (a page's login status, logout, the key from the
-    auth server's JWKS).
+    still to come (the key from the auth server's JWKS, revocation).
 - **guards**: by name, what a route's `guard` asks before the route's
   service sees a request, C's `interceptor-path`: `by` a login;
   `service`, the name the auth server grants by; `min-grant`, the
@@ -212,6 +211,25 @@ authority come after; nothing here stops them):
   `-sub` and `-service`; nothing a client sends under those names
   reaches an origin, guarded or not.  A ws upgrade on a guarded route
   is taken only once the guard has passed it.
+
+  A page on a guarded route shows who is logged in by loading
+  `lws-login.js` beside itself and calling
+  `renderLwsLoginStatus('the-id-of-a-div')`, as a page behind C's
+  `lws-login` does.  The guard answers five names itself, each as the
+  last segment of any url on its route, to anyone, and what the route
+  serves never sees them:
+
+  | | |
+  |---|---|
+  | `GET lws-login.js`, `lws-login.css` | npro's script and its stylesheet.  The script makes no markup of text and runs none: a `content-security-policy` of `script-src 'self'; style-src 'self'; connect-src 'self'` is enough for it |
+  | `GET .lws-login-status` | who is there, as JSON: `logged_in`, `login_state` (as `x-lws-login-state`), `server_now`, `unauth_allow` (the guard's `anonymous`), `login_url` (`.lws-login-start`, or empty if the login has no `auth`), and of someone logged in `exp`, `identity`, `grant_level` (-1 for none), `has_grant` (it is `min-grant` or more) and `is_admin` (of everything) |
+  | `GET .lws-login-start[?back=/path]` | begins a login, as navigating to the route with no session does, and comes back to `back`, a path on this site (400 if it is not), or with none to where it was asked from; 404 if the login has no `auth` |
+  | `POST .lws-login-logout` | ends the session here: 204, with the cookie cleared.  Only from the site's own pages: the request's `Sec-Fetch-Site` must be `same-origin`, or, from a browser that sends none, its `Origin` must be the `Host` asked; 403 otherwise.  C's is a GET, which any site's page can cause |
+
+  Any other method on one of them is 405.  Logging out here does not
+  end the session at the auth server, which has no way yet for a site
+  to ask that: until it has, someone logged out who logs in again is
+  let straight back while that session lasts.
 - **npro**: `slots`, how many streams at once; `workers`, how many
   threads for what is done off the loop (file reads); `tasks`, how many
   threads for tasks, each a stream's own for as long as the stream

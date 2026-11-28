@@ -40,6 +40,7 @@ mod flow {
     use npro_jose::jwa::Signing;
     use npro_jose::jwk::{Jwk, Kind, Part};
     use npro_jose::jws::{self, Header, Signer};
+    use npro_login::page;
     use npro_login::{Anonymous, Level, Rule};
     use npro_proxy::Upstream;
     use npro_ss::id::ListenerId;
@@ -616,7 +617,180 @@ mod flow {
             assert!(got.starts_with("HTTP/1.1 401 "), "{got}");
             let back = ask(addr, "GET", "/oauth/callback?code=c&state=s", "");
             assert!(back.starts_with("HTTP/1.1 404 "), "{back}");
+            // nor does a page's script offer to: the status has no way
+            // in, and there is none
+            let status = ask(addr, "GET", "/up/.lws-login-status", "");
+            assert!(status.ends_with(r#","login_url":""}"#), "{status}");
+            let start = ask(addr, "GET", "/up/.lws-login-start", NAVIGATE);
+            assert!(start.starts_with("HTTP/1.1 404 "), "{start}");
         });
+    }
+
+    /// A request with no payload saying so.
+    const EMPTY: &str = "Content-Length: 0\r\n";
+
+    /// The answer's payload.
+    fn body(answer: &str) -> &str {
+        answer.split_once("\r\n\r\n").unwrap().1
+    }
+
+    /// A login for `auth`'s sessions, with the auth server at `port`,
+    /// that plants them for a domain.
+    fn for_a_domain(auth: &Jwk<'static>, port: u16, ca: &str) -> Login {
+        Login::new(
+            &auth.public().unwrap(),
+            npro_login::Config::new("auth_session"),
+        )
+        .unwrap()
+        .with_remote(
+            "login",
+            &Remote {
+                domain: Some("example.test".to_owned()),
+                ..remote(port, ca_file(ca))
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, tls and threads: native runs keep it")]
+    fn what_a_page_asks_of_its_guard_the_guard_answers() {
+        let auth = key();
+        let session = token(&auth, "andy", "sso");
+        let (port, asked) = auth_server(vec![granted(&session), granted(&session)]);
+        let login = for_a_domain(&auth, port, "page");
+        // nothing here is the origin's to answer: there is none
+        with_front(login, "127.0.0.1:1", |addr| {
+            // who is there: nobody, and then somebody
+            let nobody = ask(addr, "GET", "/up/.lws-login-status", "");
+            assert!(nobody.starts_with("HTTP/1.1 200 "), "{nobody}");
+            assert_eq!(header(&nobody, "content-type"), ["application/json"]);
+            assert_eq!(header(&nobody, "cache-control"), ["no-store"]);
+            let json = body(&nobody);
+            assert!(
+                json.starts_with(r#"{"logged_in":0,"login_state":0,"server_now":"#),
+                "{json}"
+            );
+            assert!(
+                json.ends_with(r#","unauth_allow":0,"login_url":".lws-login-start"}"#),
+                "{json}"
+            );
+            let jar = format!("Cookie: auth_session={session}\r\n");
+            let somebody = ask(addr, "GET", "/up/deep/er/.lws-login-status", &jar);
+            let theirs = body(&somebody);
+            assert!(
+                theirs.starts_with(r#"{"logged_in":1,"login_state":2,"#),
+                "{theirs}"
+            );
+            assert!(
+                theirs
+                    .ends_with(r#","identity":"andy","grant_level":1,"has_grant":1,"is_admin":0}"#),
+                "{theirs}"
+            );
+
+            // the script a page loads, and its stylesheet
+            for (path, kind, text) in [
+                ("/up/lws-login.js", "text/javascript", page::SCRIPT_TEXT),
+                ("/up/a/lws-login.css", "text/css", page::STYLE_TEXT),
+            ] {
+                let got = ask(addr, "GET", path, "");
+                assert!(got.starts_with("HTTP/1.1 200 "), "{got}");
+                assert_eq!(header(&got, "content-type"), [kind]);
+                assert_eq!(header(&got, "cache-control"), ["max-age=3600"]);
+                assert_eq!(body(&got), text);
+            }
+
+            // a way in from a page: round the flow, and back to where
+            // the page said, or with nothing said, to where it is
+            for (start, back) in [
+                (
+                    "/up/.lws-login-start?back=%2Fup%2Fpage%3Fq%3D1",
+                    "/up/page?q=1",
+                ),
+                ("/up/dir/.lws-login-start", "/up/dir/"),
+            ] {
+                let (state, _, kept) = begun(addr, port, start);
+                let got = ask(addr, "GET", &callback(port, &state), &kept);
+                assert!(got.starts_with("HTTP/1.1 302 "), "{got}");
+                assert_eq!(header(&got, "location"), [back]);
+            }
+            // and never to another site
+            for elsewhere in ["%2F%2Fevil.example", "https%3A%2F%2Fevil.example", ""] {
+                let path = format!("/up/.lws-login-start?back={elsewhere}");
+                let got = ask(addr, "GET", &path, NAVIGATE);
+                assert!(got.starts_with("HTTP/1.1 400 "), "{elsewhere}: {got}");
+                assert_eq!(header(&got, "set-cookie").len(), 0, "{got}");
+            }
+        });
+        assert_eq!(asked.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, tls and threads: native runs keep it")]
+    fn only_the_sites_own_pages_log_anyone_out_and_by_a_post() {
+        let auth = key();
+        let (port, asked) = auth_server(Vec::new());
+        let login = for_a_domain(&auth, port, "out");
+        with_front(login, "127.0.0.1:1", |addr| {
+            // a way out: a POST, from one of the site's own pages
+            for ours in [
+                "Sec-Fetch-Site: same-origin\r\n",
+                "Origin: http://localhost\r\n",
+            ] {
+                let out = ask(
+                    addr,
+                    "POST",
+                    "/up/.lws-login-logout",
+                    &format!("{ours}{EMPTY}"),
+                );
+                assert!(out.starts_with("HTTP/1.1 204 "), "{ours}: {out}");
+                assert_eq!(header(&out, "cache-control"), ["no-store"]);
+                assert_eq!(
+                    header(&out, "set-cookie"),
+                    [
+                        "auth_session=; Path=/; Domain=example.test; Max-Age=0; HttpOnly; Secure; \
+                      SameSite=Lax"
+                    ]
+                );
+            }
+            for (theirs, code) in [
+                (
+                    "Sec-Fetch-Site: cross-site\r\nOrigin: http://localhost\r\n",
+                    "403",
+                ),
+                ("Sec-Fetch-Site: same-site\r\n", "403"),
+                ("Origin: https://evil.example\r\n", "403"),
+                ("Origin: null\r\n", "403"),
+                ("", "403"),
+            ] {
+                let out = ask(
+                    addr,
+                    "POST",
+                    "/up/.lws-login-logout",
+                    &format!("{theirs}{EMPTY}"),
+                );
+                assert!(
+                    out.starts_with(&format!("HTTP/1.1 {code} ")),
+                    "{theirs}: {out}"
+                );
+                assert_eq!(header(&out, "set-cookie").len(), 0, "{out}");
+            }
+
+            // each by its own method only: a GET logs nobody out
+            for (method, path) in [
+                ("GET", "/up/.lws-login-logout"),
+                ("POST", "/up/.lws-login-status"),
+                ("POST", "/up/.lws-login-start"),
+                ("POST", "/up/lws-login.js"),
+                ("HEAD", "/up/lws-login.css"),
+            ] {
+                let extra = format!("Sec-Fetch-Site: same-origin\r\n{EMPTY}");
+                let got = ask(addr, method, path, &extra);
+                assert!(got.starts_with("HTTP/1.1 405 "), "{method} {path}: {got}");
+                assert_eq!(header(&got, "set-cookie").len(), 0, "{got}");
+            }
+        });
+        assert_eq!(asked.join().unwrap().len(), 0);
     }
 
     /// `key`'s public part as JSON in a file of the test's own.

@@ -206,6 +206,51 @@ POST does not carry), and clears the session.  Ending the auth
 server's own session as well is its `/api/logout`: how a relying
 party asks for that properly is under "Asked of C".
 
+**As built (stage 3)**, `npro_login::page`:
+
+- `Asks::of` says which of the guard's names a path's last segment
+  is, exactly: `.lws-login-status`, `.lws-login-start`,
+  `.lws-login-logout`, `lws-login.js`, `lws-login.css`.  The front
+  looks before it asks the guard whether the request passes, so
+  anyone may ask, on a route that refuses them too: a page that has
+  just told someone they are logged out still has its script.
+- **The status** (`page::status`) is written from `Guard::who`, which
+  is `Guard::check` without the verdict: who it is, though the route
+  refuses them.  Its members are C's where they mean the same:
+  `logged_in`, `login_state`, `server_now`, `unauth_allow`,
+  `login_url`, and of somebody `exp`, `identity`, `grant_level`,
+  `has_grant`, `is_admin`.  C's `auth_server_url` is not there: its
+  script used it for the auth server's admin console and a picture,
+  neither a relying party's.  `identity` is the `sub`, which is kept
+  only if it is printable ASCII, and has its `"` and `\` escaped.
+- **The script** is written for a page with a strict
+  `content-security-policy`: it builds elements and sets their text,
+  and never makes markup of a string (C's composes `innerHTML`, with
+  an escaping function between it and each value).  It shows the name
+  and a Logout button, or "Not logged in" and a Login link if the
+  guard can begin one, and looks again when the session ends.  It has
+  no silent renewal: there is no grant to renew by ("A session's
+  end").
+- **`.lws-login-start`** is the Login link: a route that lets nobody
+  look sends them nowhere by itself, so the page needs a url that
+  does.  It begins the flow as a navigation with no session does, and
+  comes back to its `back` argument, held to what `flow::begin` holds
+  any return to (a path on this site), or to where it was asked from.
+- **Logout** (`page::own`): the POST is the site's own if its
+  `Sec-Fetch-Site` is `same-origin`; from a browser that sends none,
+  if its `Origin` is the `Host` asked, whatever the scheme, which a
+  front behind a proxy cannot know; and with neither, not.  Then 204
+  and `Guard::forget`'s cookie, for the login's `domain` if it has
+  one.  It needs no session, and so no cookie: the check is all that
+  keeps another site's page from logging someone out.
+- **It ends the session here only.**  The auth server's lasts, so on
+  a route that refuses nobody's requests, Login after Logout is
+  answered by the auth server at once, with no form: logged out here
+  is not logged out there until the auth server has a way to be asked
+  ("Asked of C", 2).  The script does not reload the page after
+  logging out, which on such a route would go straight round and
+  back in: it shows "Not logged in" over the page as it was.
+
 ### Where it differs from C, on purpose
 
 - one service, and the guard begins the flow;
@@ -365,6 +410,12 @@ to fetch it by is there now (the token request's).
    verifies; `npro-cli/tests/flow.rs`, against an auth server the
    test plays over tls.  Not yet: the key from JWKS (it is a file).
 3. What a page asks: the status, the script and stylesheet, logout.
+   *Built (2026-11-28)*: `npro_login::page` and `Guard::who`, with
+   their tests, the suite's "a page's status", and the `login` fuzz
+   target reading what a request asks; and in npro-cli the front
+   answering the five names on any guarded route, in
+   `tests/flow.rs` over real sockets.  The script has been run in no
+   browser yet: there is no JavaScript engine where this was built.
 4. Revocation ("Open").
 5. Against auth.warmcat.com, and then npro.rs' own routes.  *The
    flow has been run against it (2026-11-28)*, as "Tests" says, the

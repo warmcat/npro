@@ -32,6 +32,7 @@ use npro_jose::jwk::{self, Jwk};
 use npro_jose::jwt::NumericDate;
 use npro_json::Storage;
 use npro_login::flow::{self, BEGUN_MAX, Callback, Client, STATE_COOKIE, Sealing};
+use npro_login::page::{self, LogsIn};
 use npro_login::{Config, Guard, Rule, TOKEN_MAX, Verdict, Work, cookie};
 
 use crate::jose::KEY_FILE_MAX;
@@ -378,6 +379,49 @@ impl Login {
             .plant(&AwsLc, token, f.domain, now(), &mut work, &mut set)
             .ok()
             .map(str::to_owned)
+    }
+
+    /// What a page on a route that asks `rule` is told of who sent
+    /// these `Cookie` headers, now: the status its script asks for, as
+    /// JSON (`npro_login::page::status`).  `None` only if it could not
+    /// be written, which its room does not allow.
+    #[must_use]
+    pub fn status<'h>(
+        &self,
+        cookies: impl IntoIterator<Item = &'h [u8]>,
+        rule: &Rule<'_>,
+    ) -> Option<String> {
+        let (mut out, mut token, mut names) = (
+            vec![0u8; TOKEN_MAX],
+            vec![0u8; CLAIM_MAX],
+            vec![0u8; NAMES_MAX],
+        );
+        let mut work = Work {
+            out: &mut out,
+            json: Storage {
+                token: &mut token,
+                names: &mut names,
+            },
+        };
+        let at = now();
+        let who = self.guard.who(&AwsLc, cookies, rule, at, &mut work);
+        let logs_in = match self.flow {
+            Some(_) => LogsIn::Here,
+            None => LogsIn::Elsewhere,
+        };
+        let mut json = [0u8; page::STATUS_MAX];
+        page::status(&who, rule, logs_in, at, &mut json)
+            .ok()
+            .map(str::to_owned)
+    }
+
+    /// The `Set-Cookie` that ends a browser's session here: for the
+    /// domain sessions are planted for, if the login has one.
+    #[must_use]
+    pub fn forgotten(&self) -> Option<String> {
+        let domain = self.flow.as_ref().and_then(|f| f.domain);
+        let mut out = [0u8; 512];
+        self.guard.forget(domain, &mut out).ok().map(str::to_owned)
     }
 
     /// A login whose key is the JWK in the file `path`: a public key, or
