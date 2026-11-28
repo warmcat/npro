@@ -15,6 +15,9 @@ npro-gencrypto = { workspace = true }
 # and the JOSE suite, over the same
 npro-jose      = { workspace = true }
 npro-json      = { path = "../npro-json", version = "0.0.2" }
+# base64url, to take a JWE apart and put one together that must not
+# decrypt
+npro-core      = { workspace = true }
 
 [dev-dependencies]
 npro-core = { path = "../npro-core", features = ["replay"] }

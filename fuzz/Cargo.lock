@@ -209,6 +209,7 @@ dependencies = [
 name = "npro-test"
 version = "0.0.2"
 dependencies = [
+ "npro-core",
  "npro-gencrypto",
  "npro-jose",
  "npro-json",

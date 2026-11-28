@@ -13,7 +13,7 @@ use core::fmt::{self, Write as _};
 
 use npro_gencrypto::{Crypto, Curve, Error as CryptoError, HashAlg, OkpCurve, RsaSig};
 use npro_jose::Error;
-use npro_jose::jwa::Signing;
+use npro_jose::jwa::{Encryption, KeyManagement, Signing};
 use npro_jose::jwk::{self, Jwk, Key, Keys, Kind, Part};
 use npro_json::Storage;
 
@@ -41,8 +41,10 @@ pub mod keys {
     pub const RFC_8037_A1: &[u8] = br#"{"kty":"OKP","crv":"Ed25519","d":"nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#;
 }
 
+mod enc;
 mod sig;
 
+pub use enc::sealed;
 pub use sig::tokens;
 
 /// One thing the suite holds a backend to.
@@ -73,6 +75,20 @@ pub enum Check {
     CSigned,
     /// A JWT signed and validated, and its claims held to.
     Jwt,
+    /// A JWE by this `alg` with this `enc`: the worked examples there
+    /// are of the two (RFC 7516 A.1 and A.3, RFC 7520 5, node-jose's
+    /// as C's test has them), a JWE made and decrypted, compact and as
+    /// flattened JSON, and what must not decrypt refused.
+    Jwe(KeyManagement, Encryption),
+    /// AES-CBC under an HMAC by itself: RFC 7518 B.2 and B.3, and a
+    /// padding that is wrong refused as a tag that is wrong is.
+    JweContent,
+    /// The key agreement: RFC 7518 C's key, the two parties named, and
+    /// a sender's key that is not one refused.
+    JweAgreement,
+    /// What C's `lws-crypto-jwe` encrypted, to keys C's
+    /// `lws-crypto-jwk` made, decrypted.
+    CEncrypted,
 }
 
 impl fmt::Display for Check {
@@ -87,6 +103,10 @@ impl fmt::Display for Check {
             Self::Confusion => f.write_str("a key used for another type's algorithm"),
             Self::CSigned => f.write_str("what C signed"),
             Self::Jwt => f.write_str("a JWT"),
+            Self::Jwe(alg, enc) => write!(f, "a JWE by {alg} with {enc}"),
+            Self::JweContent => f.write_str("AES-CBC under an HMAC"),
+            Self::JweAgreement => f.write_str("a JWE's key agreement"),
+            Self::CEncrypted => f.write_str("what C encrypted"),
         }
     }
 }
@@ -120,6 +140,10 @@ pub fn checks() -> Vec<Check> {
         Check::CSigned,
         Check::Jwt,
     ]);
+    for alg in KeyManagement::ALL {
+        all.extend(Encryption::ALL.map(|enc| Check::Jwe(alg, enc)));
+    }
+    all.extend([Check::JweContent, Check::JweAgreement, Check::CEncrypted]);
     all
 }
 
@@ -228,6 +252,10 @@ fn try_one<C: Crypto>(c: &C, check: Check) -> Checked {
         Check::Confusion => sig::confusion(c),
         Check::CSigned => sig::c_signed(c),
         Check::Jwt => sig::token(c),
+        Check::Jwe(alg, enc) => enc::pair(c, alg, enc),
+        Check::JweContent => enc::content(c),
+        Check::JweAgreement => enc::agreement(c),
+        Check::CEncrypted => enc::c_encrypted(c),
     }
 }
 

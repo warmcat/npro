@@ -90,7 +90,7 @@ pub mod tokens {
 const JOE: &[u8] =
     b"{\"iss\":\"joe\",\r\n \"exp\":1300819380,\r\n \"http://example.com/is_root\":true}";
 
-fn is<T: PartialEq + core::fmt::Debug>(got: &T, want: &T, what: &str) -> Checked {
+pub(super) fn is<T: PartialEq + core::fmt::Debug>(got: &T, want: &T, what: &str) -> Checked {
     if got == want {
         Ok(())
     } else {
@@ -136,7 +136,7 @@ fn signed<C: Crypto>(
 }
 
 /// `text` with the byte at `at` changed to another of base64url's.
-fn changed(text: &[u8], at: usize) -> Vec<u8> {
+pub(super) fn changed(text: &[u8], at: usize) -> Vec<u8> {
     let mut other = text.to_vec();
     if let Some(b) = other.get_mut(at) {
         *b = if *b == b'A' { b'B' } else { b'A' };
