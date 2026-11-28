@@ -46,7 +46,10 @@
 //!     "to-https": { "type": "redirect", "to": "https://example.com", "append-path": true },
 //!     "chat":     { "type": "counter", "period": 1000 },
 //!     "login":    { "type": "login", "key": "/etc/npro/auth.jwk",
-//!                   "cookie": "auth_session", "issuer": "example.com", "leeway": 5 }
+//!                   "cookie": "auth_session", "issuer": "example.com", "leeway": 5,
+//!                   "auth": "https://auth.example.com", "client-id": "example",
+//!                   "redirect": "https://example.com/oauth/callback",
+//!                   "ca": "/etc/ssl/certs/ca-bundle.crt" }
 //!   },
 //!   "guards": {
 //!     "admins":   { "by": "login", "service": "git", "min-grant": 2, "anonymous": false }
@@ -79,7 +82,7 @@ use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, 
 use crate::certdist::{DEFAULT_PKI, Server};
 use crate::counter::Counter;
 use crate::front::{Append, Redirect, Service, Services};
-use crate::login::{Gate, Guards, Login};
+use crate::login::{Gate, Guards, Login, Remote};
 
 /// The lowest layer: what npro does with no policy at all.
 pub const BUILT_IN: &str =
@@ -769,8 +772,24 @@ const DEFAULT_COOKIE: &str = "auth_session";
 
 /// A login service: what knows a session, for the guards that are `by`
 /// it.  Its key is read here, once.
-fn login(m: &Members<'_>) -> Result<&'static Login, PolicyError> {
-    m.only(&["type", "key", "cookie", "issuer", "leeway"])?;
+///
+/// With `auth`, the auth server's url, it is a route's service too:
+/// those with no session are sent there, and come back to the route
+/// that is `to` it, the `redirect` registered there for `client-id`.
+fn login(name: &str, m: &Members<'_>) -> Result<&'static Login, PolicyError> {
+    m.only(&[
+        "type",
+        "key",
+        "cookie",
+        "issuer",
+        "leeway",
+        "auth",
+        "client-id",
+        "redirect",
+        "auth-issuer",
+        "ca",
+        "domain",
+    ])?;
     let mut config = npro_login::Config::new(keep(m.string("cookie")?.unwrap_or(DEFAULT_COOKIE)));
     if let Some(issuer) = m.string("issuer")? {
         config = config.with_issuer(keep(issuer));
@@ -786,10 +805,33 @@ fn login(m: &Members<'_>) -> Result<&'static Login, PolicyError> {
             at: m.path("key"),
             error,
         })?;
+    let Some(auth) = m.string("auth")? else {
+        // what only the flow reads, with no auth server to flow to
+        for of_the_flow in ["client-id", "redirect", "auth-issuer", "ca", "domain"] {
+            if m.get(of_the_flow).is_some() {
+                return Err(PolicyError::Missing(m.path("auth")));
+            }
+        }
+        return Ok(Box::leak(Box::new(made)));
+    };
+    let remote = Remote {
+        auth: auth.to_owned(),
+        client_id: m.required("client-id")?.to_owned(),
+        redirect: m.required("redirect")?.to_owned(),
+        issuer: m.string("auth-issuer")?.map(str::to_owned),
+        ca: PathBuf::from(m.required("ca")?),
+        domain: m.string("domain")?.map(str::to_owned),
+    };
+    let made = made
+        .with_remote(name, &remote)
+        .map_err(|error| PolicyError::Login {
+            at: m.path("auth"),
+            error,
+        })?;
     Ok(Box::leak(Box::new(made)))
 }
 
-/// The logins, by name: services that serve no route of their own.
+/// The logins, by name, for the guards that are `by` them.
 type Logins = Vec<(&'static str, &'static Login)>;
 
 /// The `guards` member: each a login and what a route asks of a session.
@@ -852,8 +894,9 @@ fn services(top: &Members<'_>) -> Result<Declared, PolicyError> {
         let kind = m.required("type")?;
         let service = match kind {
             "login" => {
-                logins.push((keep(name), login(&m)?));
-                continue;
+                let login = login(name, &m)?;
+                logins.push((keep(name), login));
+                Service::Login(login)
             }
             "files" => files(&m)?,
             "proxy" => {

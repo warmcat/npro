@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use npro_cli::certdist::Dist;
-use npro_cli::front::{App, Front, Logs, act, check, check_guards};
+use npro_cli::front::{App, Front, Logs, act, check, check_guards, check_logins};
 use npro_cli::jose::{self, Tool};
 use npro_cli::policy::{self, Policy};
 use npro_cli::random::ProviderRandom;
@@ -194,6 +194,7 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
     }
     check(&services, listeners).map_err(|e| format!("policy: {e}"))?;
     check_guards(&guards, listeners).map_err(|e| format!("policy: {e}"))?;
+    check_logins(&services, listeners).map_err(|e| format!("policy: {e}"))?;
     // what npro has to say, to stderr at the policy's level: the sink
     // lives as long as the process, as a logger does
     let log = level.map_or_else(Log::none, |l| {
@@ -225,6 +226,11 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
             )
         }
     };
+    // and what each login's auth server is trusted by
+    for (name, ca) in services.logins().filter_map(|l| l.trust()) {
+        let config = tls::trust(ca).map_err(|e| format!("{name}: {e}"))?;
+        identities.add(name, config);
+    }
     let bound = bind_awaiting(listeners, awaited)
         .map_err(|e| e.to_string())?
         .with_identities(identities)

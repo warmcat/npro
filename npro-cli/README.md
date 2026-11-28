@@ -85,7 +85,10 @@ authority come after; nothing here stops them):
     "to-https": { "type": "redirect", "to": "https://example.com", "append-path": true },
     "count":    { "type": "counter", "period": 1000 },
     "login":    { "type": "login", "key": "/etc/npro/auth.pub.jwk",
-                  "cookie": "auth_session", "issuer": "example.com", "leeway": 5 }
+                  "cookie": "auth_session", "issuer": "example.com", "leeway": 5,
+                  "auth": "https://auth.example.com", "client-id": "example",
+                  "redirect": "https://example.com/oauth/callback",
+                  "ca": "/etc/ssl/certs/ca-bundle.crt" }
   },
   "guards": {
     "admins":   { "by": "login", "service": "git", "min-grant": 2, "anonymous": false }
@@ -158,23 +161,51 @@ authority come after; nothing here stops them):
     request on its route that does not ask for ws is answered 426.
     `src/counter.rs` is what to read before writing a service with a
     task of its own.
-  - `login`: no route goes `to` it: it is what the `guards` are `by`.
-    It knows a session of the lws auth server's when it sees one: the
+  - `login`: what the `guards` are `by`.  It knows a session of the lws auth server's when it sees one: the
     JWT in the cookie `cookie` (`auth_session` if not given), verified
     by the JWK in the file `key`, which is the auth server's public key
     (`npro jwk --public` writes one) or a secret shared with it, read
     once at start; a private key is refused.  `issuer`, if given, is
     what a session's `iss` must be; `leeway` is the seconds of clock
-    difference allowed (0).  docs/login.md is the design, and says
-    what is still to come: nothing here yet sends anyone to log in.
+    difference allowed (0).
+
+    With `auth`, the lws auth server's url (`https://host[:port][/path]`,
+    under which are its `/api/authorize` and `/api/token`), a browser
+    navigating to a guarded route with no session is sent there to log
+    in: oauth2's authorization code flow with PKCE.  `client-id` is
+    this site's id there, and `redirect` the redirect uri registered
+    for it, byte for byte, which must be a route here that goes `to`
+    this service (`{ "path": "/oauth/callback", "to": "login" }`),
+    with no guard of its own, which is refused when the policy is
+    loaded: the auth server sends the browser back to it with a
+    code, npro asks the auth server for the session's token, over tls
+    verified by the CA file `ca` (PEM; a private CA's, or the system's
+    bundle), and only a token that verifies as a session by `key` is
+    planted as the cookie, for this host, or for `domain` and every
+    host under it if given.  The browser is then sent on to where it
+    was going.  `auth-issuer`, if given, is what the auth server must
+    say it is when it sends a login back (`iss`, RFC 9207).  What is
+    not a navigation (a script's request, a POST, a ws upgrade) is
+    not sent anywhere: 401, as with no `auth`.  A login come back that
+    was not begun here by that browser in the last 300 s is 400; one
+    the auth server refused, 403; a token request that fails or is
+    answered with no session, 502.  What a login begun must remember
+    is kept by the browser, sealed, in `__Host-auth_oauth_state`,
+    under a key made at start: a restart ends the logins under way,
+    which begin again.  The cookies are `Secure`: the site is to be
+    served over tls.  docs/login.md is the design, and says what is
+    still to come (a page's login status, logout, the key from the
+    auth server's JWKS).
 - **guards**: by name, what a route's `guard` asks before the route's
   service sees a request, C's `interceptor-path`: `by` a login;
   `service`, the name the auth server grants by; `min-grant`, the
   least level granted for it that passes (1 if not given; a grant for
   `*` stands in where the service has none); `anonymous`, whether a
   request with no session, or too little granted, is served anyway,
-  as what it is.  A request with no session is answered 401, one with
-  too little granted 403, and neither reaches the service.  One that
+  as what it is.  A request with no session is answered 401, or, if
+  it is a browser navigating and the login has an `auth` server, sent
+  there to log in; one with too little granted 403; and neither
+  reaches the service.  One that
   passes to a `proxy` service goes onward with who is asking in C's
   headers, `x-lws-login-state` (0 anonymous, 1 no grant, 2 user, 3 the
   service's admin, 4 admin of everything), `-admin`, `-grant-level`,

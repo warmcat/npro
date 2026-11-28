@@ -443,8 +443,11 @@ mod login {
             p.guards.find("anyone").unwrap().rule,
             Rule::new("sai", Level::new(2), Anonymous::Allowed).unwrap()
         );
-        // the login is no service a route goes to: it guards them
-        assert_eq!(p.services.by_name.len(), 1);
+        // the login is a service too, with no auth server to send
+        // anyone to
+        assert_eq!(p.services.by_name.len(), 2);
+        assert_eq!(p.services.logins().count(), 1);
+        assert!(p.services.logins().all(|l| l.trust().is_none()));
         // and it knows a session the key's owner signed, with the issuer
         // it was told
         let jar = format!(
@@ -500,12 +503,6 @@ mod login {
                 users,
                 r#"{"path": "/", "to": "up", "guard": "admins"}"#,
                 "vhosts.v.routes[0].guard: no \"admins\"; there is users, anyone",
-            ),
-            (
-                public,
-                users,
-                r#"{"path": "/", "to": "login"}"#,
-                "vhosts.v.routes[0].to: no \"login\"; there is up",
             ),
         ] {
             let e = policy_of(&with(key, guards, route)).unwrap_err();

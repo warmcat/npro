@@ -104,6 +104,45 @@ pub enum Presence {
     Awaited,
 }
 
+fn read(p: &Path) -> Result<Vec<u8>, CertError> {
+    fs::read(p).map_err(|error| CertError::Read {
+        path: p.to_path_buf(),
+        error,
+    })
+}
+
+/// The certificates of the CA file `ca` (PEM, one or more), to verify
+/// a server's by.
+fn roots(ca: &Path) -> Result<RootCertStore, CertError> {
+    let mut roots = RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(&read(ca)?) {
+        let c = c.map_err(|_| CertError::Cert(ca.to_path_buf()))?;
+        roots.add(c).map_err(CertError::Refused)?;
+    }
+    if roots.is_empty() {
+        return Err(CertError::Cert(ca.to_path_buf()));
+    }
+    Ok(roots)
+}
+
+/// What a server is trusted by, for a connection out that presents
+/// nothing of its own: the CA file (PEM, one certificate or more) its
+/// certificate is verified by, a private CA's or the system's bundle.
+/// Offers h1 alone by ALPN.
+///
+/// # Errors
+///
+/// [`CertError`], as for a listener's.
+pub fn trust(ca: &Path) -> Result<Arc<ClientConfig>, CertError> {
+    let mut config = ClientConfig::builder_with_provider(npro_aws_lc::provider())
+        .with_safe_default_protocol_versions()
+        .map_err(CertError::Refused)?
+        .with_root_certificates(roots(ca)?)
+        .with_no_client_auth();
+    config.alpn_protocols = Offer::H1.protocols();
+    Ok(Arc::new(config))
+}
+
 /// A client identity: the chain and key presented to a server that asks
 /// who the client is (mTLS), and the CA file (PEM, one certificate or
 /// more) the server's own certificate is verified by, since a private
@@ -114,20 +153,7 @@ pub enum Presence {
 ///
 /// [`CertError`], as for a listener's.
 pub fn identity(ca: &Path, cert: &Path, key: &Path) -> Result<Arc<ClientConfig>, CertError> {
-    let read = |p: &Path| {
-        fs::read(p).map_err(|error| CertError::Read {
-            path: p.to_path_buf(),
-            error,
-        })
-    };
-    let mut roots = RootCertStore::empty();
-    for c in CertificateDer::pem_slice_iter(&read(ca)?) {
-        let c = c.map_err(|_| CertError::Cert(ca.to_path_buf()))?;
-        roots.add(c).map_err(CertError::Refused)?;
-    }
-    if roots.is_empty() {
-        return Err(CertError::Cert(ca.to_path_buf()));
-    }
+    let roots = roots(ca)?;
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&read(cert)?)
         .collect::<Result<_, _>>()
         .map_err(|_| CertError::Cert(cert.to_path_buf()))?;

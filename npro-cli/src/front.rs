@@ -22,6 +22,13 @@
 //!
 //! A counter service ([`Service::Counter`]) is the front's example of a
 //! task, a thread that lives with a ws stream: [`crate::counter`].
+//!
+//! A route may have a guard ([`crate::login`]), asked before its
+//! service is.  One whose login has an auth server sends whoever
+//! navigates there with no session to log in; the login's own route
+//! ([`Service::Login`]) takes them back, and there the front asks the
+//! auth server for the session's token over a stream connecting out
+//! ([`Asking`]), the browser's request waiting on it.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -35,18 +42,22 @@ use npro_certdist::hash::MESSAGE_LEN;
 use npro_cgi::{DEFAULT_DIR, Head, Progress, Script, Vars};
 use npro_core::time::Instant;
 use npro_files::{Fs, Mount, Opened, Scheme, Served, Serving, serve};
+use npro_gencrypto::Zeroizing;
+use npro_h1::client::{Connection, Request, RequestBody, Scheme as ClientScheme};
 use npro_io::threads::Jobs;
 use npro_io::tls::rustls::RustlsAny;
-use npro_login::{Verdict, Who, Why};
+use npro_login::flow::STATE_FORGOTTEN;
+use npro_login::{TOKEN_MAX, Verdict, Who, Why};
 use npro_proxy::{Act, AskError, Asked, CAPACITY, Side, Storage, Upstream};
 use npro_ss::access::{MAX_LINE, Record};
 use npro_ss::event::{End, Ended, Filled, Flow, Kind, Response, Txn};
 use npro_ss::id::StreamId;
 use npro_ss::policy::{Listener, Tls};
+use npro_ss::ss::ClientTls;
 
 use crate::certdist::{self, Dist};
 use crate::counter::{self, Counter, Counting};
-use crate::login::{Gate, Guards};
+use crate::login::{Begun, Exchange, Gate, Guards, Login};
 use crate::random::ProviderRandom;
 use crate::runner::Streams;
 
@@ -76,6 +87,9 @@ pub enum Service<'p> {
     Cgi(Script<'p>),
     /// The counter, for a route that takes ws: each stream has a task.
     Counter(Counter),
+    /// A login that has an auth server: its route is where the auth
+    /// server sends a login back, the client's redirect uri.
+    Login(&'p Login),
 }
 
 /// A redirect: every request on the route is answered 301 to `to`, with
@@ -110,6 +124,20 @@ pub struct Services<'p> {
 }
 
 impl<'p> Services<'p> {
+    /// The logins among them: each that has an auth server connects
+    /// out to it, and the runner must be told what that connection
+    /// trusts ([`Login::trust`]).
+    pub fn logins(&self) -> impl Iterator<Item = &'p Login> {
+        self.by_name.iter().filter_map(|(_, s)| match s {
+            Service::Login(login) => Some(*login),
+            Service::Files(_)
+            | Service::Proxy(_)
+            | Service::Redirect(_)
+            | Service::Cgi(_)
+            | Service::Counter(_) => None,
+        })
+    }
+
     fn find(&self, name: &str) -> Option<&Service<'p>> {
         self.by_name
             .iter()
@@ -161,6 +189,52 @@ pub fn check(services: &Services<'_>, listeners: &[Listener<'_>]) -> Result<(), 
                             .iter()
                             .map(|(n, _)| (*n).to_owned())
                             .collect(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A route that goes to a login has a guard: where logins come back
+/// is where those with no session yet arrive, and a guard there would
+/// send each one off to log in again, for ever.
+#[derive(Debug)]
+pub struct GuardedLogin {
+    /// The listener, the vhost and the route's path.
+    pub at: String,
+}
+
+impl core::fmt::Display for GuardedLogin {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{}: a route to a login cannot have a guard: logins come back to it with no session yet",
+            self.at
+        )
+    }
+}
+
+impl core::error::Error for GuardedLogin {}
+
+/// Checks no route of `listeners` that goes to a login of `services`
+/// has a guard.
+///
+/// # Errors
+///
+/// [`GuardedLogin`], the first found.
+pub fn check_logins(
+    services: &Services<'_>,
+    listeners: &[Listener<'_>],
+) -> Result<(), GuardedLogin> {
+    for l in listeners {
+        for v in l.vhosts {
+            for r in v.routes {
+                let to_login = matches!(services.find(r.to), Some(Service::Login(_)));
+                if to_login && r.guard.is_some() {
+                    return Err(GuardedLogin {
+                        at: format!("{}, {}, {}", l.name, v.name, r.path),
                     });
                 }
             }
@@ -378,6 +452,14 @@ impl Front {
         &mut self.state
     }
 
+    /// A stream that asks an auth server for a token.
+    fn token(asking: Asking) -> Self {
+        Self {
+            state: State::Token(Box::new(asking)),
+            log: None,
+        }
+    }
+
     /// A stream that is the certificate distribution client's link `i`.
     pub(crate) const fn dist(i: usize) -> Self {
         Self {
@@ -409,6 +491,59 @@ pub enum State {
     /// A ws stream of the counter's, with its task: boxed, as the
     /// others that hold buffers are.
     Task(Box<Counting>),
+    /// A login come back, its request waiting while this stream asks
+    /// the auth server for the session's token.
+    Login(StreamId),
+    /// Asking an auth server for a token: boxed, it holds the answer.
+    Token(Box<Asking>),
+}
+
+/// The longest answer to a token request taken: the token, and as much
+/// again for what the auth server says beside it.
+const ANSWER_MAX: usize = TOKEN_MAX * 2;
+
+/// A token being asked of an auth server, for a login come back.
+#[derive(Debug)]
+pub struct Asking {
+    /// Whose auth server it is.
+    login: &'static Login,
+    /// The stream whose request waits on it.
+    client: StreamId,
+    /// The request's body, and how much of it has gone.
+    form: Zeroizing<Vec<u8>>,
+    sent: usize,
+    /// Where the browser goes once it has its session.
+    back: String,
+    /// The answer: its status, 0 until its head came, and its body.
+    status: u16,
+    answer: Vec<u8>,
+}
+
+impl Asking {
+    /// The next of the form, into `buf`.
+    fn fill(&mut self, buf: &mut [u8]) -> Filled {
+        let left = self.form.get(self.sent..).unwrap_or_default();
+        let n = left.len().min(buf.len());
+        if let (Some(to), Some(from)) = (buf.get_mut(..n), left.get(..n)) {
+            to.copy_from_slice(from);
+        }
+        self.sent = self.sent.saturating_add(n);
+        if n == left.len() {
+            Filled::Last(n)
+        } else {
+            Filled::More(n)
+        }
+    }
+
+    /// A piece of the answer's body: one longer than any token's
+    /// answer is no answer.
+    fn take(&mut self, data: &[u8]) {
+        if self.answer.len().saturating_add(data.len()) > ANSWER_MAX {
+            self.status = 0;
+        } else {
+            self.answer.extend_from_slice(data);
+        }
+    }
 }
 
 /// The proxy's side of a front stream, if it is one.
@@ -420,7 +555,9 @@ fn proxy_side(u: &mut Front) -> Option<&mut Side<Vec<u8>>> {
         | State::File(_)
         | State::Cgi(_)
         | State::Dist(_)
-        | State::Task(_) => None,
+        | State::Task(_)
+        | State::Login(_)
+        | State::Token(_) => None,
     }
 }
 
@@ -741,6 +878,15 @@ enum Then {
     Close(u16),
     /// The proxy's calls.
     Acts(npro_proxy::Acts),
+    /// The browser is sent to log in.
+    LogIn(Box<Begun>),
+    /// A login came back: its token is asked of the auth server.
+    Exchange(&'static Login, Box<Exchange>),
+    /// The auth server answered, or will not: the login's request is
+    /// answered.
+    Landed(Box<Asking>),
+    /// That stream is over with.
+    Destroy(StreamId),
 }
 
 /// Answers the stream with C's status page and ends its answer.
@@ -750,6 +896,170 @@ fn status(ss: &mut Streams<'_, Front>, now: Instant, stream: StreamId, code: u16
             u.state = State::Answered;
         }
         let _ = ss.request_tx(stream);
+    }
+}
+
+/// Answers the stream with a 302 to `location`, with `cookies` set,
+/// and ends its answer: nothing of it is to be kept by a cache.
+fn sent_away(
+    ss: &mut Streams<'_, Front>,
+    now: Instant,
+    stream: StreamId,
+    location: &str,
+    cookies: &[&str],
+) {
+    let mut headers: Vec<(&[u8], &[u8])> = vec![
+        (b"location", location.as_bytes()),
+        (b"cache-control", b"no-store"),
+    ];
+    headers.extend(cookies.iter().map(|c| (&b"set-cookie"[..], c.as_bytes())));
+    let answered = ss.respond(
+        stream,
+        Response {
+            status: 302,
+            content_type: None,
+            content_length: Some(0),
+            headers: &headers,
+        },
+    );
+    match answered {
+        Ok(()) => {
+            if let Ok(u) = ss.user(stream) {
+                u.state = State::Answered;
+            }
+            let _ = ss.request_tx(stream);
+        }
+        Err(_) => status(ss, now, stream, 500),
+    }
+}
+
+/// Asks `login`'s auth server for the token of the login that came
+/// back on `stream`, which waits for it.
+fn exchange(
+    ss: &mut Streams<'_, Front>,
+    now: Instant,
+    stream: StreamId,
+    login: &'static Login,
+    exchange: Exchange,
+) {
+    let Some(token) = login.token() else {
+        return status(ss, now, stream, 500);
+    };
+    let Exchange { form, back } = exchange;
+    let request = Request {
+        method: b"POST",
+        path: token.path.as_bytes(),
+        host: Some(token.host.as_bytes()),
+        origin: None,
+        scheme: ClientScheme::Https,
+        no_cache: false,
+        connection: Connection::Close,
+        headers: &[
+            (b"content-type", b"application/x-www-form-urlencoded"),
+            (b"accept", b"application/json"),
+        ],
+        body: RequestBody::Length(u64::try_from(form.len()).unwrap_or(u64::MAX)),
+    };
+    let tls = ClientTls {
+        server_name: token.host,
+        identity: Some(token.trust),
+    };
+    let asking = Asking {
+        login,
+        client: stream,
+        form,
+        sent: 0,
+        back,
+        status: 0,
+        answer: Vec::new(),
+    };
+    match ss.connect(token.address, Some(tls), request, Front::token(asking)) {
+        Ok(asked) => {
+            // the form is there before the connection is
+            let _ = ss.request_tx(asked);
+            if let Ok(u) = ss.user(stream) {
+                u.state = State::Login(asked);
+            }
+        }
+        Err(_) => status(ss, now, stream, 502),
+    }
+}
+
+/// The auth server answered `asking`, on `stream`, or never will: the
+/// login's request, if it still waits, is sent on with its session, or
+/// told what became of it.  A token is a session only if it verifies
+/// as one: C plants what the auth server answered unread.
+fn landed(ss: &mut Streams<'_, Front>, now: Instant, stream: StreamId, asking: &Asking) {
+    let _ = ss.destroy(now, stream);
+    match ss.user(asking.client) {
+        Ok(Front {
+            state: State::Login(asked),
+            ..
+        }) if *asked == stream => {}
+        Ok(_) | Err(_) => return,
+    }
+    let session = match asking.status {
+        200 => asking.login.session(&asking.answer),
+        // the auth server will not have the code
+        400..=499 => return status(ss, now, asking.client, 403),
+        _ => None,
+    };
+    match session {
+        Some(set) => sent_away(
+            ss,
+            now,
+            asking.client,
+            &asking.back,
+            &[&set, STATE_FORGOTTEN],
+        ),
+        None => status(ss, now, asking.client, 502),
+    }
+}
+
+/// A token stream's event: the form goes as it is asked for, the
+/// answer is kept as it comes, and at its end, or the connection's,
+/// the login lands.
+fn asking(user: &mut State, kind: Kind<'_, Vec<u8>, ProviderRandom, RustlsAny>) -> Then {
+    let State::Token(asking) = user else {
+        return Then::Nothing;
+    };
+    // whether the asking is over with this
+    let asked = match kind {
+        Kind::Tx(tx) => {
+            tx.fill(|buf| asking.fill(buf));
+            End::More
+        }
+        Kind::Response(r) => {
+            asking.status = r.status();
+            End::More
+        }
+        Kind::Rx { data, end } => {
+            asking.take(data);
+            end
+        }
+        Kind::ConnectFailed | Kind::Disconnected => End::Last,
+        Kind::ServerTxn(_)
+        | Kind::ServerUpgrade { .. }
+        | Kind::UpgradeRefused(_)
+        | Kind::ServerTxnEnd(_)
+        | Kind::ClientUpgraded { .. }
+        | Kind::NotUpgraded { .. }
+        | Kind::Pong
+        | Kind::PeerClose { .. } => End::More,
+    };
+    if asked == End::More {
+        return Then::Nothing;
+    }
+    match core::mem::replace(user, State::Answered) {
+        State::Token(done) => Then::Landed(done),
+        State::Idle
+        | State::Answered
+        | State::File(_)
+        | State::Proxy(_)
+        | State::Cgi(_)
+        | State::Dist(_)
+        | State::Task(_)
+        | State::Login(_) => Then::Nothing,
     }
 }
 
@@ -869,6 +1179,34 @@ enum Guarded<'p> {
     Passed(Who<'p>),
     /// It is refused, with this status.
     Refused(u16),
+    /// It has no session and can be sent for one.
+    LogIn(Box<Begun>),
+}
+
+/// Whether `txn` is a browser going somewhere, which can be sent
+/// somewhere else and come back: a GET that says it navigates, or,
+/// from what says nothing of that, one that would take a page.  A
+/// script's request, a form's POST and a ws upgrade are not: sent to
+/// the auth server they would be lost there.
+fn navigates(txn: &Txn<'_, Vec<u8>>) -> bool {
+    if txn.method() != Some(b"GET") || txn.asks_ws() {
+        return false;
+    }
+    match txn.header(b"sec-fetch-mode") {
+        Some(mode) => mode.eq_ignore_ascii_case(b"navigate"),
+        None => txn
+            .header(b"accept")
+            .is_some_and(|a| a.windows(9).any(|w| w.eq_ignore_ascii_case(b"text/html"))),
+    }
+}
+
+/// Where `txn` was going: its path and its query, to come back to.
+fn going(txn: &Txn<'_, Vec<u8>>) -> Option<Vec<u8>> {
+    let mut back = txn.path()?.to_vec();
+    let mut query = [0u8; MAX_LOCATION];
+    let n = txn.query(&mut query).ok()?;
+    back.extend_from_slice(query.get(..n)?);
+    Some(back)
 }
 
 /// Asks the guard of the route `txn` is on, if it has one.
@@ -884,7 +1222,14 @@ fn guarded<'p>(guards: &Guards<'p>, txn: &Txn<'_, Vec<u8>>) -> Guarded<'p> {
     match login.check(txn.values(b"cookie"), rule) {
         Verdict::Pass(who) => Guarded::Passed(who),
         // whoever it is must log in, or is known and may not
-        Verdict::Refuse(Why::NoSession) => Guarded::Refused(401),
+        Verdict::Refuse(Why::NoSession) => {
+            let begun = if navigates(txn) {
+                going(txn).and_then(|back| login.begin(rule.service(), &back))
+            } else {
+                None
+            };
+            begun.map_or(Guarded::Refused(401), |b| Guarded::LogIn(Box::new(b)))
+        }
         Verdict::Refuse(Why::NoGrant) => Guarded::Refused(403),
     }
 }
@@ -911,7 +1256,13 @@ fn asked_as(
 fn ws_service(services: &Services<'static>, txn: &Txn<'_, Vec<u8>>) -> Option<Counter> {
     match txn.route().and_then(|r| services.find(r.route.to)) {
         Some(Service::Counter(c)) => Some(*c),
-        Some(Service::Files(_) | Service::Proxy(_) | Service::Redirect(_) | Service::Cgi(_))
+        Some(
+            Service::Files(_)
+            | Service::Proxy(_)
+            | Service::Redirect(_)
+            | Service::Cgi(_)
+            | Service::Login(_),
+        )
         | None => None,
     }
 }
@@ -965,6 +1316,16 @@ fn answer(
         },
         // it serves ws, and this did not ask for it
         Some(Service::Counter(_)) => Then::Status(426),
+        // a login come back from the auth server
+        Some(Service::Login(login)) => {
+            if txn.method() != Some(b"GET") {
+                return Then::Status(405);
+            }
+            match login.returned(txn.args(), txn.values(b"cookie")) {
+                Ok(exchange) => Then::Exchange(login, Box::new(exchange)),
+                Err(code) => Then::Status(code),
+            }
+        }
         None => match txn.status(404) {
             Ok(()) => {
                 *user = State::Answered;
@@ -989,6 +1350,7 @@ fn request(
         Guarded::Passed(_) if txn.asks_ws() => Then::Take(ws_service(services, txn)),
         Guarded::Passed(who) => answer(services, txn, user, Some(&who)),
         Guarded::Refused(code) => Then::Status(code),
+        Guarded::LogIn(begun) => Then::LogIn(begun),
     }
 }
 
@@ -1034,6 +1396,46 @@ fn counting(
         | Kind::PeerClose { .. }
         | Kind::Response(_)
         | Kind::ConnectFailed => Then::Nothing,
+    }
+}
+
+/// A stream's chance to write: it gives its payload, and what reads
+/// the next of it is asked to.
+fn payload(
+    user: &mut State,
+    tx: npro_ss::event::Tx<'_, Vec<u8>, ProviderRandom, RustlsAny>,
+    stream: StreamId,
+    jobs: &Jobs<'_, Streams<'_, Front>>,
+) -> Then {
+    tx.fill(|buf| match user {
+        State::Idle | State::Answered | State::Proxy(_) | State::Dist(_) | State::Login(_) => {
+            Filled::Last(0)
+        }
+        // not so: a token stream's events are asking()'s
+        State::Token(a) => a.fill(buf),
+        State::File(s) => s.fill(buf),
+        State::Cgi(r) => r.fill(buf),
+        // not so: a counting stream's events are counting()'s
+        State::Task(c) => c.fill(buf),
+    });
+    match user {
+        State::File(serving) => {
+            read_off_the_turn(serving, stream, jobs);
+            Then::Nothing
+        }
+        State::Cgi(r) => {
+            if r.wants_read() {
+                read_cgi_off_the_turn(r, stream, jobs);
+            }
+            Then::Nothing
+        }
+        State::Task(_) => Then::Pump,
+        State::Idle
+        | State::Answered
+        | State::Proxy(_)
+        | State::Dist(_)
+        | State::Login(_)
+        | State::Token(_) => Then::Nothing,
     }
 }
 
@@ -1090,49 +1492,37 @@ pub fn act<'s>(
             (State::Idle, Kind::ServerUpgrade { route, .. }) => match services.find(route.to) {
                 Some(Service::Counter(c)) => Then::Count(*c),
                 Some(
-                    Service::Files(_) | Service::Proxy(_) | Service::Redirect(_) | Service::Cgi(_),
+                    Service::Files(_)
+                    | Service::Proxy(_)
+                    | Service::Redirect(_)
+                    | Service::Cgi(_)
+                    | Service::Login(_),
                 )
                 | None => Then::Nothing,
             },
+            (user @ State::Token(_), kind) => asking(user, kind),
+            // a login's request over, or its browser gone, while its
+            // token was asked for: nobody is waiting for the token
+            (State::Login(asked), Kind::ServerTxnEnd(ended)) => {
+                if let Some((at, record)) = log.take() {
+                    logs.write(at, &record, ended);
+                }
+                Then::Destroy(*asked)
+            }
+            (State::Login(asked), Kind::Disconnected) => Then::Destroy(*asked),
             (user @ State::Task(_), kind) => counting(user, kind, log, logs),
             (State::Proxy(side), kind) => Then::Acts(npro_proxy::on_event(stream, side, kind)),
             (user, Kind::ServerTxn(mut txn)) => {
                 *log = logs.record(&txn);
                 request(services, guards, &mut txn, user)
             }
-            (user, Kind::Tx(tx)) => {
-                tx.fill(|buf| match user {
-                    State::Idle | State::Answered | State::Proxy(_) | State::Dist(_) => {
-                        Filled::Last(0)
-                    }
-                    State::File(s) => s.fill(buf),
-                    State::Cgi(r) => r.fill(buf),
-                    // not so: a counting stream's events are counting()'s
-                    State::Task(c) => c.fill(buf),
-                });
-                match user {
-                    State::File(serving) => {
-                        read_off_the_turn(serving, stream, jobs);
-                        Then::Nothing
-                    }
-                    State::Cgi(r) => {
-                        if r.wants_read() {
-                            read_cgi_off_the_turn(r, stream, jobs);
-                        }
-                        Then::Nothing
-                    }
-                    State::Task(_) => Then::Pump,
-                    State::Idle | State::Answered | State::Proxy(_) | State::Dist(_) => {
-                        Then::Nothing
-                    }
-                }
-            }
+            (user, Kind::Tx(tx)) => payload(user, tx, stream, jobs),
             // the request's body goes to the script
             (State::Cgi(r), Kind::Rx { data, end }) => {
                 write_cgi_off_the_turn(r, stream, data.to_vec(), end, jobs)
             }
             (
-                State::Idle | State::Answered | State::File(_) | State::Cgi(_),
+                State::Idle | State::Answered | State::File(_) | State::Cgi(_) | State::Login(_),
                 Kind::ServerUpgrade { .. }
                 | Kind::UpgradeRefused(_)
                 | Kind::ClientUpgraded { .. }
@@ -1145,7 +1535,8 @@ pub fn act<'s>(
             | (
                 State::Idle | State::Answered | State::File(_),
                 Kind::Rx { .. } | Kind::Disconnected,
-            ) => Then::Nothing,
+            )
+            | (State::Login(_), Kind::Rx { .. }) => Then::Nothing,
         };
         carry_out(then, stream, ss, now, jobs);
     }
@@ -1231,6 +1622,14 @@ fn carry_out<'s>(
                 for a in acts.iter() {
                     apply(ss, now, a);
                 }
+            }
+            Then::LogIn(begun) => {
+                sent_away(ss, now, stream, &begun.location, &[&begun.set_cookie]);
+            }
+            Then::Exchange(login, came) => exchange(ss, now, stream, login, *came),
+            Then::Landed(asking) => landed(ss, now, stream, &asking),
+            Then::Destroy(other) => {
+                let _ = ss.destroy(now, other);
             }
         }
     }

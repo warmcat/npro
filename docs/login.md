@@ -263,14 +263,35 @@ and the application resolves them (`Route::guard`, as `Route::to`):
 ] } }
 ```
 
-`auth`, `client-id`, the cookie's domain and the callback's route come
-with the flow.  A guard `by` what is not a login, or a route naming a
+**And with the flow (stage 2)**, the login is told its auth server,
+and is a route's service, where logins come back:
+
+```json
+"services": {
+  "login": { "type": "login", "key": "/etc/npro/auth.pub.jwk",
+             "auth": "https://auth.warmcat.com", "client-id": "npro-rs",
+             "redirect": "https://npro.rs/oauth/callback",
+             "auth-issuer": "https://auth.warmcat.com",
+             "ca": "/etc/ssl/certs/ca-bundle.crt", "domain": "npro.rs" }
+},
+"vhosts": { "npro.rs": { "routes": [
+  { "path": "/oauth/callback", "to": "login" },
+  { "path": "/sai", "to": "sai", "guard": "sai-users" }
+] } }
+```
+
+`redirect` is given whole, and not made from the request's host: it
+must be, byte for byte, what the auth server has registered, and a
+`Host` header is the client's to say.  `ca` is what the token
+request's tls verifies the auth server by: npro carries no trust
+store of its own.  `service_name` in the authorize url is the
+guard's `service`.  A guard `by` what is not a login, or a route naming a
 guard that is not there, fails the load, as any name that refers to
 nothing does.  The key is a file: the auth server's public key, or a
 secret shared with it; a private key is refused, since a front
 verifies and has no business holding what signs.  From the auth
-server's `/api/.well-known/jwks.json` with the flow, once there is a
-stream to fetch it by.
+server's `/api/.well-known/jwks.json` is still to come: the stream
+to fetch it by is there now (the token request's).
 
 ## Tests
 
@@ -313,9 +334,13 @@ stream to fetch it by.
    (the token request's form, and where to go back to) and
    `access_token` (the answer read); its tests with no library, the
    suite's "the flow" over a backend, and the `login` fuzz target
-   reading answers and callbacks too.  Not yet: the front carrying
-   it (the 302, the callback's route, the token request over a
-   client stream, the session's cookie planted), and JWKS.
+   reading answers and callbacks too.  *And the front carries it
+   (2026-11-28)*: a navigation with no session answered 302 to the
+   auth server; `Service::Login`, the callback's route; the token
+   request over a client stream on tls, the browser's request waiting
+   on it; `Guard::plant`, the session's cookie only once the token
+   verifies; `npro-cli/tests/flow.rs`, against an auth server the
+   test plays over tls.  Not yet: the key from JWKS (it is a file).
 3. What a page asks: the status, the script and stylesheet, logout.
 4. Revocation ("Open").
 5. Against auth.warmcat.com, and then npro.rs' own routes.
