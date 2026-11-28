@@ -160,7 +160,7 @@ pub struct Who<'r> {
 }
 
 /// A number, written in decimal.
-fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
+pub(crate) fn decimal(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
     let mut at = buf.len();
     loop {
         at = at.saturating_sub(1);
@@ -176,6 +176,16 @@ fn decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
 }
 
 impl<'r> Who<'r> {
+    /// Nobody, asking of a route with this `rule`: what a request with
+    /// no session is from.
+    #[must_use]
+    pub const fn nobody(rule: &Rule<'r>) -> Self {
+        Self {
+            service: rule.service,
+            user: None,
+        }
+    }
+
     /// The service of the route asked for.
     #[must_use]
     pub const fn service(&self) -> &'r str {
@@ -218,7 +228,7 @@ impl<'r> Who<'r> {
     /// out ([`ONWARD`]).
     pub fn headers(&self, mut each: impl FnMut(&'static str, &[u8])) {
         let [state, admin, grant, sub, service] = ONWARD;
-        let mut number = [0u8; 10];
+        let mut number = [0u8; 20];
         let who = self.state();
         each(state, &[b'0'.saturating_add(who.code())]);
         each(
@@ -231,7 +241,7 @@ impl<'r> Who<'r> {
         );
         let level = self.user.and_then(|u| u.granted().level());
         match level {
-            Some(l) => each(grant, decimal(l.get(), &mut number)),
+            Some(l) => each(grant, decimal(u64::from(l.get()), &mut number)),
             None => each(grant, b"-1"),
         }
         each(sub, self.user.as_ref().map_or("", User::sub).as_bytes());
@@ -291,6 +301,18 @@ impl<'r> Rule<'r> {
     #[must_use]
     pub const fn service(&self) -> &'r str {
         self.service
+    }
+
+    /// The least grant of the service that passes.
+    #[must_use]
+    pub const fn min_grant(&self) -> Level {
+        self.min_grant
+    }
+
+    /// Whether a request nobody is logged in for passes.
+    #[must_use]
+    pub const fn anonymous(&self) -> Anonymous {
+        self.anonymous
     }
 }
 
@@ -455,7 +477,7 @@ impl<'k, C: Crypto> Guard<'k, C> {
         // whose service it is does not matter to whether it is one
         let user = self.user(c, token.as_bytes(), "", now, work)?;
         let left = user.exp.secs().saturating_sub(now.secs());
-        let mut digits = [0u8; 10];
+        let mut digits = [0u8; 20];
         let mut w = Out { buf: out, len: 0 };
         w.put(self.config.cookie.as_bytes())?;
         w.put(b"=")?;
@@ -466,10 +488,7 @@ impl<'k, C: Crypto> Guard<'k, C> {
             w.put(d.as_bytes())?;
         }
         w.put(b"; Max-Age=")?;
-        w.put(decimal(
-            u32::try_from(left).unwrap_or(u32::MAX),
-            &mut digits,
-        ))?;
+        w.put(decimal(left.min(u64::from(u32::MAX)), &mut digits))?;
         w.put(b"; HttpOnly; Secure; SameSite=Lax")?;
         let len = w.len;
         let out: &'o [u8] = out;
@@ -559,6 +578,32 @@ impl<'k, C: Crypto> Guard<'k, C> {
         now: NumericDate,
         work: &mut Work<'_>,
     ) -> Verdict<'r> {
+        let who = self.who(c, cookies, rule, now, work);
+        let enough = who
+            .user
+            .and_then(|u| u.granted().level())
+            .is_some_and(|l| l >= rule.min_grant);
+        // where nobody may pass, so may somebody with no grant, as that
+        match (rule.anonymous, who.user) {
+            (_, Some(_)) if enough => Verdict::Pass(who),
+            (Anonymous::Allowed, _) => Verdict::Pass(who),
+            (Anonymous::Refused, None) => Verdict::Refuse(Why::NoSession),
+            (Anonymous::Refused, Some(_)) => Verdict::Refuse(Why::NoGrant),
+        }
+    }
+
+    /// Who a request is from, at `now`, on a route that asks `rule`,
+    /// whether or not it passes: what a page's status is told from
+    /// ([`crate::page::status`]), which someone the route refuses asks
+    /// for too.  The session is found as [`Guard::check`] finds it.
+    pub fn who<'r, 'h>(
+        &self,
+        c: &C,
+        cookies: impl IntoIterator<Item = &'h [u8]>,
+        rule: &Rule<'r>,
+        now: NumericDate,
+        work: &mut Work<'_>,
+    ) -> Who<'r> {
         let mut best: Option<User> = None;
         let tokens = cookies
             .into_iter()
@@ -575,19 +620,9 @@ impl<'k, C: Crypto> Guard<'k, C> {
                 best = Some(user);
             }
         }
-        let who = Who {
+        Who {
             service: rule.service,
             user: best,
-        };
-        let enough = best
-            .and_then(|u| u.granted().level())
-            .is_some_and(|l| l >= rule.min_grant);
-        // where nobody may pass, so may somebody with no grant, as that
-        match (rule.anonymous, best) {
-            (_, Some(_)) if enough => Verdict::Pass(who),
-            (Anonymous::Allowed, _) => Verdict::Pass(who),
-            (Anonymous::Refused, None) => Verdict::Refuse(Why::NoSession),
-            (Anonymous::Refused, Some(_)) => Verdict::Refuse(Why::NoGrant),
         }
     }
 }
@@ -598,12 +633,13 @@ mod tests {
 
     #[test]
     fn a_number_is_written_in_decimal() {
-        let mut buf = [0u8; 10];
+        let mut buf = [0u8; 20];
         for (n, text) in [
             (0, "0"),
             (7, "7"),
             (10, "10"),
             (4_294_967_295, "4294967295"),
+            (u64::MAX, "18446744073709551615"),
         ] {
             assert_eq!(decimal(n, &mut buf), text.as_bytes());
         }

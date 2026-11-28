@@ -9,6 +9,9 @@
 //! is ([`Who::headers`]), which are C's `lws-login`'s, since what is
 //! behind a guard reads those.
 //!
+//! A guarded page shows who is logged in, and lets them out, by what
+//! [`page`] has: the guard answers that too.
+//!
 //! Getting someone a session is [`flow`]: oauth2's authorization code
 //! grant with PKCE, begun for whoever has none and finished when the
 //! auth server sends them back.
@@ -57,6 +60,7 @@ pub mod cookie;
 mod error;
 pub mod flow;
 mod guard;
+pub mod page;
 mod session;
 
 pub use error::{Claim, Error};
