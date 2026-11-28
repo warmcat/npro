@@ -308,9 +308,32 @@ to fetch it by is there now (the token request's).
   that does not verify).
 - **Against the lws auth server**, at auth.warmcat.com, reached on
   the LAN (Andy, 2026-11-28): it publishes its key (EC, P-256) at
-  `/api/.well-known/jwks.json`.  A run through the flow needs a row in
-  its `oauth_clients` for the test host's callback, and a user to log
-  in as, which are Andy's to give.
+  `/api/.well-known/jwks.json`.  *Run through by hand (2026-11-28)*,
+  an `npro serve` on a loopback port with that key in a file, the
+  system's ca bundle, and a guard on a grant the test identity holds:
+  - a navigation with no session: `302` to its `/api/authorize`;
+  - authorize, with a session there: `302` to the redirect uri with
+    `code`, `state` and `iss=https://auth.warmcat.com`, so
+    `auth-issuer` is that, and holding to it passes;
+  - the callback: npro's token request over tls is answered, the
+    token (`{"alg":"ES256"}`, `iss` `warmcat.com`, one hour) verifies
+    by the published key with `issuer` held to, and the session is
+    planted with `Max-Age=3600`;
+  - the guarded page with that session: `200`; a route wanting more
+    grant than it has: `403`; the token with its signature damaged:
+    `401`;
+  - the same callback again: `403`, the auth server refusing the
+    spent code, which is what the sealed cookie leaves to it.
+
+  The client was one the auth server already has, another site's
+  (its redirect uri names that site), and the callback's query was
+  carried to npro by hand in place of the browser following it: every
+  message of the flow is the real one, but no browser has yet gone
+  round it.  That wants a row in `oauth_clients` for a host npro
+  serves, which is Andy's to give.  Seen on the way: asked to
+  authorize for a `service_name` the session has no grant of, the
+  auth server sends the browser to its login page, and nothing comes
+  back to the relying party.
 
 ## In stages
 
@@ -343,7 +366,10 @@ to fetch it by is there now (the token request's).
    test plays over tls.  Not yet: the key from JWKS (it is a file).
 3. What a page asks: the status, the script and stylesheet, logout.
 4. Revocation ("Open").
-5. Against auth.warmcat.com, and then npro.rs' own routes.
+5. Against auth.warmcat.com, and then npro.rs' own routes.  *The
+   flow has been run against it (2026-11-28)*, as "Tests" says, the
+   callback carried by hand; a browser round it, and npro.rs' routes,
+   wait on its own client there.
 
 ## Asked of C
 
