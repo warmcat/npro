@@ -6,10 +6,15 @@ the thing a test runs against.  Its package is `npro-cli`, since
 policy (docs/ss-policy.md), never by options mirroring the policy's
 keys.
 
-So far it serves.
+So far it serves, and has the JOSE tools ("Keys, signatures and
+encryption", at the end).
 
 ```text
 npro serve [--policy FILE] [-p FRAGMENT]...
+npro jwk -t RSA|OCT|EC|OKP [-b BITS] [--curve NAME] [--kid ID]
+         [--use sig|enc] [--alg ALG] [--key-ops OPS] [--public FILE]
+npro jws -k KEY [-s ALG] [-f]
+npro jwe -k KEY [-e "ALG ENC"] [-f]
 npro --help | --version
 ```
 
@@ -198,3 +203,96 @@ it loading.
 Not in this form yet: the h1 limits and timeouts per listener (the
 defaults are C's), client streamtypes, the deployment and front layers
 with their instances, the login guard, and `cgi-chroot`.
+
+## Keys, signatures and encryption
+
+`npro jwk`, `npro jws` and `npro jwe` are C's `lws-crypto-jwk`,
+`lws-crypto-jws` and `lws-crypto-jwe`, with their options, over
+npro-jose and aws-lc (docs/crypto.md).  They are subcommands, not
+programs of their own, and `src/jose.rs` is the worked example of
+npro-jose: a key made ready once, a token taken apart, its header
+read, and only then anything verified or decrypted.
+
+```text
+$ npro jwk -t EC --kid site-1 --use sig --public site.pub.json > site.key.json
+$ printf '{"iss":"me","exp":4102444800}' | npro jws -s ES256 -k site.key.json > token
+$ npro jws -k site.pub.json < token
+{"iss":"me","exp":4102444800}
+
+$ npro jwk -t RSA -b 2048 --public box.pub.json > box.key.json
+$ echo secret | npro jwe -e "RSA-OAEP A256GCM" -k box.pub.json | npro jwe -k box.key.json
+secret
+```
+
+### `npro jwk`: a key made
+
+The key is written to stdout as a JWK, private part and all, so stdout
+is to go somewhere only its owner reads.
+
+| | |
+|---|---|
+| `-t TYPE` | `RSA`, `OCT` (symmetric), `EC` or `OKP`; needed |
+| `-b BITS` | of an RSA key, 2048 to 4096, 4096 if not given; of an OCT one, in whole bytes, 256 if not given |
+| `--curve NAME` | of an EC key, `P-256` (if not given), `P-384` or `P-521`; of an OKP one, `Ed25519` (if not given) or `X25519`.  C's tool has it as `-v`, which is taken too |
+| `--kid ID` | the key's `kid` |
+| `--use USE` | its `use`: `sig` or `enc` |
+| `--alg ALG` | its `alg`: the one algorithm it is for |
+| `--key-ops OPS` | its `key_ops`, with commas or spaces between: `sign`, `verify`, `encrypt`, `decrypt`, `wrapKey`, `unwrapKey`, `deriveKey`, `deriveBits` |
+| `--public FILE` | also writes the public key alone to FILE, with `use` and `alg` as they are and of `key_ops` what a public key does |
+
+`Ed448` and `X448` are names npro-jose has and aws-lc has not the
+curves for: asked for, they fail saying so.  C's `-c`, a key as a C
+string, is not here.
+
+What a key says of itself it is held to, by these tools and by
+anything else over npro-jose: a key with `--use sig` does not decrypt,
+one with `--alg ES256` does not sign as ES384.  C's tools hold a key
+to none of it.
+
+### `npro jws`: signed, and verified
+
+With `-s ALG` stdin is the payload and stdout the JWS; without, stdin
+is a JWS and stdout its payload, exactly, if the signature is the
+key's.
+
+| | |
+|---|---|
+| `-k KEY` | the key's file, a JWK: the private key to sign, either to verify; needed |
+| `-s ALG` | signs: `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `ES512` or `EdDSA` |
+| `-f` | the JWS is flattened JSON, written or read; the compact form if not given |
+
+A verification takes whichever algorithm the token names of those the
+key's own type does, and no other: an RSA public key verifies RS256
+and PS256, never HS256.  The header of what is signed is its `alg`,
+and the key's `kid` if it has one.
+
+### `npro jwe`: encrypted, and decrypted
+
+With `-e "ALG ENC"` stdin is the plaintext and stdout the JWE;
+without, stdin is a JWE and stdout its plaintext.
+
+| | |
+|---|---|
+| `-k KEY` | the key's file, a JWK: either to encrypt, the private key to decrypt; needed |
+| `-e "ALG ENC"` | encrypts.  ALG: `RSA-OAEP`, `RSA-OAEP-256`, `A128KW`, `A192KW`, `A256KW`, `dir`, `ECDH-ES`, `ECDH-ES+A128KW`, `ECDH-ES+A192KW`, `ECDH-ES+A256KW`.  ENC: `A128CBC-HS256`, `A192CBC-HS384`, `A256CBC-HS512`, `A128GCM`, `A192GCM`, `A256GCM` |
+| `-f` | the JWE is flattened JSON, written or read |
+
+Every ALG goes with every ENC.  A key wrap's key is its own length
+(`A128KW`, 128 bits), and `dir`'s is the content encryption's: 128,
+192 or 256 bits for the GCMs, 256, 384 and 512 for the CBC-HMACs.
+
+### What they share
+
+- Exit 0 when done; 1, with why on stderr and nothing on stdout, when
+  not: a key that is not one or is for something else, a signature
+  that is not the key's, a JWE that does not decrypt (of which no more
+  is said than that).  2 for a command line not understood, with the
+  help.  C's `lws-crypto-jwe` exits 0 either way.
+- A key and flattened JSON are written with a new line after them; a
+  compact token with nothing after it, as C's tools write one; a
+  payload or a plaintext as the bytes it is.  White space after a
+  compact token is passed over when it is read.
+- At most 1 MiB is read from stdin, and 64 KiB of a key file.
+- What they make C's tools read, and what C's make they read, but for
+  what docs/crypto.md lists as differences: "Against C" there has what
+  was tried, each way.

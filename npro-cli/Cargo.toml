@@ -37,6 +37,10 @@ npro-cgi    = { path = "../crates/npro-cgi" }
 npro-certdist = { path = "../crates/npro-certdist" }
 npro-ws     = { path = "../crates/npro-ws", features = ["pmd"] }
 npro-aws-lc = { path = "../npro-aws-lc" }
+# the jwk, jws and jwe tools, over npro-aws-lc's crypto: a secret wiped,
+# and JOSE itself
+npro-gencrypto = { path = "../crates/npro-gencrypto" }
+npro-jose   = { path = "../crates/npro-jose" }
 # as npro-aws-lc has it: the config builders, and the provider's random
 rustls      = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 

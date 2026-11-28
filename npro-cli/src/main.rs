@@ -1,9 +1,15 @@
-//! `npro`: npro's utility.  So far, the server: `npro serve` serves
-//! everything its policy says (docs/ss-design.md, "Where the utility
-//! lives").
+//! `npro`: npro's utility.  So far, the server, and the JOSE tools:
+//! `npro serve` serves everything its policy says (docs/ss-design.md,
+//! "Where the utility lives"), and `npro jwk`, `jws` and `jwe` make
+//! keys, sign and verify, and encrypt and decrypt, as C's
+//! `lws-crypto-jwk`, `-jws` and `-jwe` (`npro_cli::jose`).
 //!
 //! ```text
 //! npro serve [--policy FILE] [-p FRAGMENT]...
+//! npro jwk -t RSA|OCT|EC|OKP [-b BITS] [--curve NAME] [--kid ID]
+//!          [--use sig|enc] [--alg ALG] [--key-ops OPS] [--public FILE]
+//! npro jws -k KEY [-s ALG] [-f]
+//! npro jwe -k KEY [-e "ALG ENC"] [-f]
 //! npro --help | --version
 //! ```
 //!
@@ -30,6 +36,7 @@ use std::process::ExitCode;
 
 use npro_cli::certdist::Dist;
 use npro_cli::front::{App, Front, Logs, act, check};
+use npro_cli::jose::{self, Tool};
 use npro_cli::policy::{self, Policy};
 use npro_cli::random::ProviderRandom;
 use npro_cli::runner::{Identities, Streams, bind_awaiting};
@@ -39,10 +46,14 @@ use npro_io::log::Stderr;
 use npro_io::threads::{Stop, Workers};
 use npro_ss::id::ListenerId;
 
-const HELP: &str = "npro: npro's utility
+const HELP: &str = r#"npro: npro's utility
 
 usage:
   npro serve [--policy FILE] [-p FRAGMENT]...
+  npro jwk -t RSA|OCT|EC|OKP [-b BITS] [--curve NAME] [--kid ID]
+           [--use sig|enc] [--alg ALG] [--key-ops OPS] [--public FILE]
+  npro jws -k KEY [-s ALG] [-f]
+  npro jwe -k KEY [-e "ALG ENC"] [-f]
   npro --help
   npro --version
 
@@ -60,7 +71,45 @@ The policy is read in layers, each over the last: what is built in,
 /etc/npro/defaults.json, ~/.config/npro/defaults.json, the policy
 file, then the fragments.  docs/ss-policy.md says what goes in it;
 npro-cli/README.md, the shape this version reads.
-";
+
+jwk          makes a key, and writes it, private part and all, to
+             stdout as a JWK
+-t TYPE      RSA, OCT (symmetric), EC or OKP
+-b BITS      of an RSA key, 2048 to 4096 (4096 if not given), or of
+             an OCT one (256)
+--curve NAME of an EC key, P-256 (if not given), P-384 or P-521; of
+             an OKP one, Ed25519 (if not given) or X25519.  Also -v
+--kid ID     the key's "kid"
+--use USE    its "use": sig or enc
+--alg ALG    its "alg": the one algorithm it is for
+--key-ops OPS  its "key_ops", with commas or spaces between: sign,
+             verify, encrypt, decrypt, wrapKey, unwrapKey, deriveKey,
+             deriveBits
+--public FILE  also writes the public key alone to FILE
+
+jws          signs stdin, or with no -s verifies the JWS on stdin and
+             writes its payload to stdout
+-k KEY       the key's file, a JWK: the private key to sign, either
+             to verify
+-s ALG       signs, by HS256, HS384, HS512, RS256, RS384, RS512,
+             PS256, PS384, PS512, ES256, ES384, ES512 or EdDSA
+-f           the JWS is flattened JSON, written or read; compact if
+             not given
+
+jwe          encrypts stdin, or with no -e decrypts the JWE on stdin
+             and writes its plaintext to stdout
+-k KEY       the key's file, a JWK: either to encrypt, the private
+             key to decrypt
+-e "ALG ENC" encrypts: ALG is RSA-OAEP, RSA-OAEP-256, A128KW, A192KW,
+             A256KW, dir, ECDH-ES, ECDH-ES+A128KW, ECDH-ES+A192KW or
+             ECDH-ES+A256KW; ENC is A128CBC-HS256, A192CBC-HS384,
+             A256CBC-HS512, A128GCM, A192GCM or A256GCM
+-f           the JWE is flattened JSON, written or read
+
+A key is held to what it says it is for: its "use", "key_ops" and
+"alg".  jws and jwe exit 1, having written nothing, when a signature
+is not the key's or a JWE does not decrypt.  They read at most 1 MiB.
+"#;
 
 /// What the command line asked for.
 enum Command {
@@ -70,6 +119,7 @@ enum Command {
         policy: Option<PathBuf>,
         fragments: Vec<String>,
     },
+    Jose(Tool),
 }
 
 /// Why the command line was not understood.
@@ -104,6 +154,21 @@ fn parse(args: &[String]) -> Result<Command, Usage> {
                 }
             }
             Ok(Command::Serve { policy, fragments })
+        }
+        tool @ ("jwk" | "jws" | "jwe") => {
+            let rest = it.as_slice();
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                return Ok(Command::Help);
+            }
+            let asked = match tool {
+                "jwk" => Tool::jwk(rest),
+                "jws" => Tool::jws(rest),
+                _ => Tool::jwe(rest),
+            };
+            match asked {
+                Ok(t) => Ok(Command::Jose(t)),
+                Err(e) => Err(Usage(e.to_string())),
+            }
         }
         other => Err(Usage(format!("{other:?} is not a command"))),
     }
@@ -215,5 +280,20 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Jose(tool) => {
+            // what is made is written whole or not at all
+            let (mut stdin, mut stdout) = (std::io::stdin().lock(), std::io::stdout().lock());
+            match tool.run(&mut stdin, &mut stdout) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e @ jose::Error::Usage(_)) => {
+                    eprintln!("npro: {e}\n\n{HELP}");
+                    ExitCode::from(2)
+                }
+                Err(e) => {
+                    eprintln!("npro: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }

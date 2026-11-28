@@ -31,6 +31,7 @@ allow = [
 	"npro-cli",
 	"npro-aws-lc",
 	"npro-gencrypto",
+	"npro-jose",
 	"npro-ss",
 	"npro-files",
 	"npro-proxy",

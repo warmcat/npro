@@ -18,17 +18,20 @@
 //!   types the runner and the front take;
 //! - [`tls`]: a listener's certificate and key, by path, made into a
 //!   config again when they change on disk;
+//! - [`jose`]: the `jwk`, `jws` and `jwe` tools, which make keys, sign
+//!   and verify, encrypt and decrypt, as C's `lws-crypto-*` do;
 //! - [`privileges`]: every capability dropped once the listeners are bound;
 //! - [`random`]: npro's random from the tls provider's.
 //!
 //! The command, `npro`, is `src/main.rs`: `npro serve` serves everything
-//! its policy says.
+//! its policy says, and `npro jwk`, `jws` and `jwe` are the tools.
 
 #![forbid(unsafe_code)]
 
 pub mod certdist;
 pub mod counter;
 pub mod front;
+pub mod jose;
 pub mod policy;
 pub mod privileges;
 pub mod random;

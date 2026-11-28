@@ -1,10 +1,10 @@
 # Generic crypto and JOSE
 
 **Decided (2026-11-28)**, as proposed the day before and settled with
-Andy; built in the stages below, of which the first five are done:
+Andy; built in the stages below, all of which are done:
 `npro-gencrypto`, the aws-lc backend with the suite that holds it to
-vectors, and `npro-jose`'s keys, signatures, tokens and encryption.
-What is still open is at the end.
+vectors, `npro-jose`'s keys, signatures, tokens and encryption, and
+the tools.  What is still open is at the end.
 They come before the login and oauth2 work (ss-design.md, "Login and
 oauth2"), which is built on them.
 
@@ -442,9 +442,27 @@ and so does one that starts.  `npro-test`'s own test runs the suite on
   `lws-crypto-jwe` encrypted, by RSA-OAEP and RSA-OAEP-256, each key
   wrap, and ECDH-ES with and without one on P-256, P-384 and P-521,
   compact and as flattened JSON, which the suite decrypts; it was made
-  over OpenSSL, C having no RSA-OAEP over GnuTLS.  The other way, C's
-  tools given what npro signed and encrypted, waits for `npro jws`
-  and `npro jwe` to make them with.
+  over OpenSSL, C having no RSA-OAEP over GnuTLS.
+
+  The other way was done by hand, 2026-11-28, with `npro jwk`, `jws`
+  and `jwe` and the C tools of that tree over OpenSSL, C's not being
+  there to run in CI:
+
+  - keys `npro jwk` made (RSA, EC on the three curves, Ed25519, and
+    symmetric of 128, 192, 256 and 512 bits) are read by C's three
+    tools, private and public;
+  - what `npro jws` signed, C's `lws-crypto-jws` verifies, compact and
+    flattened, and refuses with a character changed: by HS256, HS384,
+    HS512, RS256, RS384, RS512, ES256, ES384, ES512 and EdDSA.  PS256
+    C has not.  What C signed with npro's keys npro verifies, by the
+    same ten;
+  - what `npro jwe` encrypted, `lws-crypto-jwe` decrypts, compact and
+    flattened, for every pair C does: RSA-OAEP and RSA-OAEP-256 with
+    all six encs, and each key wrap and ECDH-ES, alone and with each
+    key wrap, with the three AES-CBC-HMACs: 33 pairs.  The other 27
+    are GCM where C has it with RSA-OAEP alone, and `dir`.  What C
+    encrypted to npro's keys npro decrypts, for 30 of them: not the
+    three of ECDH-ES alone, for the encrypted key C puts there.
 - **Fuzzing**, with `NoCrypto`, so the fuzz workspace gains no library:
   JWK import, the JOSE header, compact decoding, JWS and JWE JSON, and
   the DER writers against a reader; seeded from C's jose corpus.
@@ -452,7 +470,9 @@ and so does one that starts.  `npro-test`'s own test runs the suite on
 ## The tools
 
 Subcommands of `npro`, not programs of their own, with C's options;
-they are also the worked examples.
+they are also the worked examples.  *Built (2026-11-28)*:
+`npro-cli/src/jose.rs`, with npro-cli/README.md saying how they are
+used and `tests/jose.rs` running them.
 
 | | does | C |
 |---|---|---|
@@ -460,7 +480,10 @@ they are also the worked examples.
 | `npro jws` | signs stdin (`-s ALG`) or verifies it, with `-k KEY`, flattened with `-f` | `lws-crypto-jws` |
 | `npro jwe` | encrypts stdin (`-e "ALG ENC"`) or decrypts it, with `-k KEY`, `-f` | `lws-crypto-jwe` |
 
-`lws-crypto-x509` waits for x.509.
+`lws-crypto-x509` waits for x.509.  Not C's: `-c`, a key or a JWE as
+a C string; and C's `-d`, its log level.  Not as C: they exit 1 when
+they fail, where `lws-crypto-jwe` exits 0; and a key is held to what
+it says.
 
 ## In stages
 
@@ -474,9 +497,10 @@ Each a commit or a few, building and passing alone:
    part.  *Done.*
 4. `jws` and `jwt`, the same, and the suite's part.  *Done.*
 5. `jwe`, the same.  *Done.*
-6. The fixtures from C.  *Keys, signatures and JWEs done, with the
-   stages they test; npro's own given to C's tools with 7.*
+6. The fixtures from C.  *Done: keys, signatures and JWEs with the
+   stages they test, and npro's own given to C's tools with 7.*
 7. `npro jwk`, `jws`, `jwe`, their `--help`, README and tests.
+   *Done.*
 
 Login needs 1 to 4.
 
@@ -521,7 +545,8 @@ Login needs 1 to 4.
    sent; `zip` is parsed as base64 and then nothing is done with it;
    `aad` is written by the flattened renderer and never authenticated;
    and the encrypt and decrypt paths return a length or 0 by which
-   algorithm it was.
+   algorithm it was.  `lws-crypto-jws`, verifying a compact JWS, says
+   VALID and writes no payload, where given `-f` it writes it.
 5. **JWE not done**, none of it asked for: the general serialization
    (several recipients), `aad`, the unprotected headers, `zip`,
    A*GCMKW, PBES2, and ECDH-ES on X25519.  C has none of them either.
