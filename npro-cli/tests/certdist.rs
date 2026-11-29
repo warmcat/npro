@@ -33,6 +33,7 @@ mod certdist {
     use npro_ss::id::{ListenerId, StreamId};
     use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
     use npro_ss::ss::{ConnStorage, Slot, Ss};
+    use npro_test::Scratch;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::server::WebPkiClientVerifier;
     use rustls::{RootCertStore, ServerConfig};
@@ -320,9 +321,7 @@ mod certdist {
     #[test]
     #[cfg_attr(miri, ignore = "sockets, tls and threads: native runs keep it")]
     fn the_client_fetches_installs_and_says_the_hash_next_time() {
-        let dir = std::env::temp_dir().join(format!("npro-certdist-test-{}", std::process::id()));
-        drop(std::fs::remove_dir_all(&dir));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = Scratch::new("certdist-test").unwrap();
         // the identity: the CA, and the client leaf and key, as PEM files
         let ca = dir.join("ca.pem");
         let client = dir.join("client.pem");
@@ -409,7 +408,6 @@ mod certdist {
                 std::panic::resume_unwind(e);
             }
         });
-        drop(std::fs::remove_dir_all(&dir));
     }
 
     fn clone_listening(l: &Listening) -> Listening {

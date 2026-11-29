@@ -44,6 +44,8 @@ allow = [
 	"npro-json",
 	"npro-ws",
 	"npro-io",
+	# for its tests: a directory of a test's own, gone when the test is
+	"npro-test",
 
 	# npro-io's features, as the main workspace admits them
 	"miniz_oxide",

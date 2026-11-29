@@ -621,6 +621,8 @@ impl core::fmt::Display for Named<'_> {
 
 #[cfg(test)]
 mod tests {
+    use npro_test::Scratch;
+
     use super::*;
 
     #[test]
@@ -643,11 +645,11 @@ mod tests {
 
     #[test]
     fn an_install_writes_new_files_and_moves_the_links_the_keys_first() {
-        let dir = std::env::temp_dir().join(format!("npro-certdist-{}", std::process::id()));
-        drop(fs::remove_dir_all(&dir));
+        let scratch = Scratch::new("certdist-install").unwrap();
+        let dir = scratch.path();
         let c = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
         let k = b"-----BEGIN PRIVATE KEY-----\nMIGH\n-----END PRIVATE KEY-----\n";
-        assert_eq!(install(&dir, "npro.rs", c, k), Ok(Installed::Installed));
+        assert_eq!(install(dir, "npro.rs", c, k), Ok(Installed::Installed));
         assert_eq!(fs::read(dir.join("npro.rs/fullchain.pem")).unwrap(), c);
         assert_eq!(fs::read(dir.join("npro.rs/privkey.pem")).unwrap(), k);
         assert!(
@@ -655,26 +657,25 @@ mod tests {
                 .unwrap()
                 .is_symlink()
         );
-        assert_eq!(installed_hash(&dir, "npro.rs"), Some(hash::of(c)));
+        assert_eq!(installed_hash(dir, "npro.rs"), Some(hash::of(c)));
         // the same again is unchanged; a new chain moves the links
-        assert_eq!(install(&dir, "npro.rs", c, k), Ok(Installed::Unchanged));
+        assert_eq!(install(dir, "npro.rs", c, k), Ok(Installed::Unchanged));
         let c2 = b"-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n";
-        assert_eq!(install(&dir, "npro.rs", c2, k), Ok(Installed::Installed));
+        assert_eq!(install(dir, "npro.rs", c2, k), Ok(Installed::Installed));
         assert_eq!(fs::read(dir.join("npro.rs/fullchain.pem")).unwrap(), c2);
         let files = fs::read_dir(dir.join("npro.rs")).unwrap().count();
         assert_eq!(files, 6, "two of each, and the two links");
         // what is not a pair, or a name, is refused
-        assert!(install(&dir, "npro.rs", c, b"").is_err());
-        assert!(install(&dir, "../x", c, k).is_err());
-        drop(fs::remove_dir_all(&dir));
+        assert!(install(dir, "npro.rs", c, b"").is_err());
+        assert!(install(dir, "../x", c, k).is_err());
     }
 
     #[cfg(unix)]
     #[test]
     fn an_install_is_only_into_a_private_directory_of_this_uid() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = std::env::temp_dir().join(format!("npro-certdist-priv-{}", std::process::id()));
-        drop(fs::remove_dir_all(&dir));
+        let scratch = Scratch::new("certdist-private").unwrap();
+        let dir = scratch.path();
         let c = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
         let k = b"-----BEGIN PRIVATE KEY-----\nMIGH\n-----END PRIVATE KEY-----\n";
         // a directory the group may write to is refused, and nothing is
@@ -682,15 +683,15 @@ mod tests {
         fs::create_dir_all(dir.join("npro.rs")).unwrap();
         fs::set_permissions(dir.join("npro.rs"), fs::Permissions::from_mode(0o770)).unwrap();
         assert!(
-            install(&dir, "npro.rs", c, k)
+            install(dir, "npro.rs", c, k)
                 .unwrap_err()
                 .contains("writable by others")
         );
         assert_eq!(fs::read_dir(dir.join("npro.rs")).unwrap().count(), 0);
         fs::set_permissions(dir.join("npro.rs"), fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(install(&dir, "npro.rs", c, k), Ok(Installed::Installed));
+        assert_eq!(install(dir, "npro.rs", c, k), Ok(Installed::Installed));
         // one it makes is private from the start, and its own
-        assert_eq!(install(&dir, "other", c, k), Ok(Installed::Installed));
+        assert_eq!(install(dir, "other", c, k), Ok(Installed::Installed));
         let made = fs::metadata(dir.join("other")).unwrap();
         assert_eq!(made.mode() & 0o777, 0o700);
         assert_eq!(made.uid(), own_uid().unwrap());
@@ -698,11 +699,10 @@ mod tests {
         let us = own_uid().unwrap();
         let other = us.wrapping_add(1);
         assert!(
-            private(&dir, other, 0o700, us)
+            private(dir, other, 0o700, us)
                 .unwrap_err()
                 .contains("owned by uid")
         );
-        assert_eq!(private(&dir, us, 0o755, us), Ok(()));
-        drop(fs::remove_dir_all(&dir));
+        assert_eq!(private(dir, us, 0o755, us), Ok(()));
     }
 }

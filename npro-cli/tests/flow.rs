@@ -45,6 +45,7 @@ mod flow {
     use npro_proxy::Upstream;
     use npro_ss::id::ListenerId;
     use npro_ss::policy::{H2, Listener, Match, Route, Tls, Vhost, Ws};
+    use npro_test::Scratch;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
@@ -54,9 +55,15 @@ mod flow {
         std::fs::read(format!("{CERTS}/{name}")).unwrap()
     }
 
-    /// The test CA as a PEM file of `name`'s: what the auth server is
+    /// A directory of the test `name`'s own, there for as long as it is
+    /// held.
+    fn scratch(name: &str) -> Scratch {
+        Scratch::new(&format!("flow-{name}")).unwrap()
+    }
+
+    /// The test CA as a PEM file in `dir`: what the auth server is
     /// trusted by.
-    fn ca_file(name: &str) -> PathBuf {
+    fn ca_file(dir: &Scratch) -> PathBuf {
         let der = der("ca.der");
         let mut b64 = vec![0u8; npro_core::base64::encoded_len(der.len()).unwrap()];
         let n = npro_core::base64::encode(&der, &mut b64).unwrap();
@@ -66,8 +73,7 @@ mod flow {
             pem.push('\n');
         }
         pem.push_str("-----END CERTIFICATE-----\n");
-        let path =
-            std::env::temp_dir().join(format!("npro-flow-{name}-{}-ca.pem", std::process::id()));
+        let path = dir.join("ca.pem");
         std::fs::write(&path, pem).unwrap();
         path
     }
@@ -389,12 +395,13 @@ mod flow {
         let session = token(&auth, "andy", "sso");
         let (port, asked) = auth_server(vec![granted(&session)]);
         let (up, origin) = origin(1);
+        let dir = scratch("one");
         let login = Login::new(
             &auth.public().unwrap(),
             npro_login::Config::new("auth_session"),
         )
         .unwrap()
-        .with_remote("login", &remote(port, ca_file("one")))
+        .with_remote("login", &remote(port, ca_file(&dir)))
         .unwrap();
         with_front(login, up, |addr| {
             // only a browser going somewhere is sent anywhere
@@ -484,12 +491,13 @@ mod flow {
         let auth = key();
         // the auth server answers nobody: nothing here is to ask it
         let (port, asked) = auth_server(Vec::new());
+        let dir = scratch("refused");
         let login = Login::new(
             &auth.public().unwrap(),
             npro_login::Config::new("auth_session"),
         )
         .unwrap()
-        .with_remote("login", &remote(port, ca_file("refused")))
+        .with_remote("login", &remote(port, ca_file(&dir)))
         .unwrap();
         with_front(login, "127.0.0.1:1", |addr| {
             let (state, _, jar) = begun(addr, port, "/up/x");
@@ -577,12 +585,13 @@ mod flow {
         // the auth server will not have the code
         answers.push((400, r#"{"error":"invalid_grant"}"#.to_owned()));
         let (port, asked) = auth_server(answers);
+        let dir = scratch("planted");
         let login = Login::new(
             &auth.public().unwrap(),
             npro_login::Config::new("auth_session"),
         )
         .unwrap()
-        .with_remote("login", &remote(port, ca_file("planted")))
+        .with_remote("login", &remote(port, ca_file(&dir)))
         .unwrap();
         with_front(login, "127.0.0.1:1", |addr| {
             let (state, _, jar) = begun(addr, port, "/up/x");
@@ -636,7 +645,7 @@ mod flow {
 
     /// A login for `auth`'s sessions, with the auth server at `port`,
     /// that plants them for a domain.
-    fn for_a_domain(auth: &Jwk<'static>, port: u16, ca: &str) -> Login {
+    fn for_a_domain(auth: &Jwk<'static>, port: u16, dir: &Scratch) -> Login {
         Login::new(
             &auth.public().unwrap(),
             npro_login::Config::new("auth_session"),
@@ -646,7 +655,7 @@ mod flow {
             "login",
             &Remote {
                 domain: Some("example.test".to_owned()),
-                ..remote(port, ca_file(ca))
+                ..remote(port, ca_file(dir))
             },
         )
         .unwrap()
@@ -658,7 +667,8 @@ mod flow {
         let auth = key();
         let session = token(&auth, "andy", "sso");
         let (port, asked) = auth_server(vec![granted(&session), granted(&session)]);
-        let login = for_a_domain(&auth, port, "page");
+        let dir = scratch("page");
+        let login = for_a_domain(&auth, port, &dir);
         // nothing here is the origin's to answer: there is none
         with_front(login, "127.0.0.1:1", |addr| {
             // who is there: nobody, and then somebody
@@ -730,7 +740,8 @@ mod flow {
     fn only_the_sites_own_pages_log_anyone_out_and_by_a_post() {
         let auth = key();
         let (port, asked) = auth_server(Vec::new());
-        let login = for_a_domain(&auth, port, "out");
+        let dir = scratch("out");
+        let login = for_a_domain(&auth, port, &dir);
         with_front(login, "127.0.0.1:1", |addr| {
             // a way out: a POST, from one of the site's own pages
             for ours in [
@@ -793,10 +804,9 @@ mod flow {
         assert_eq!(asked.join().unwrap().len(), 0);
     }
 
-    /// `key`'s public part as JSON in a file of the test's own.
-    fn key_file(name: &str, key: &Jwk<'_>) -> PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("npro-flow-{name}-{}.jwk", std::process::id()));
+    /// `key`'s public part as JSON in a file in `dir`.
+    fn key_file(dir: &Scratch, key: &Jwk<'_>) -> PathBuf {
+        let path = dir.join("public.jwk");
         let mut text = vec![0u8; 4096];
         let n = key.write(Part::Public, &mut text).unwrap();
         std::fs::write(&path, &text[..n]).unwrap();
@@ -810,8 +820,9 @@ mod flow {
 
     #[test]
     fn the_policys_login_is_told_its_auth_server() {
-        let public = key_file("policy", &key());
-        let ca = ca_file("policy");
+        let dir = scratch("policy");
+        let public = key_file(&dir, &key());
+        let ca = ca_file(&dir);
         let with = |members: &str| {
             format!(
                 r#"{{"services": {{"login": {{"type": "login", "key": "{}"{members}}}}},

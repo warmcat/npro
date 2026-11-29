@@ -6,7 +6,7 @@
 
 #![expect(
     unused_crate_dependencies,
-    reason = "an integration test sees all of its crate's dependencies; this one uses npro-cli, npro-core, npro-ss, rustls and, on Linux, caps"
+    reason = "an integration test sees all of its crate's dependencies; this one uses npro-cli, npro-core, npro-ss, npro-test, rustls and, on Linux, caps"
 )]
 
 // held to clippy's rules for tests
@@ -30,6 +30,7 @@ mod runner {
     use npro_ss::event::{Filled, Kind, Response};
     use npro_ss::id::ListenerId;
     use npro_ss::policy::{H2, Listener, Match, Route, Tls, Vhost, Ws};
+    use npro_test::Scratch;
     use rustls::pki_types::{CertificateDer, ServerName};
     use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
@@ -53,19 +54,19 @@ mod runner {
         out
     }
 
-    /// The test chain and key as PEM files, in a directory of `name`'s:
-    /// their paths, as a policy names them.
-    fn pem_files(name: &str) -> (&'static str, &'static str) {
-        let dir: PathBuf =
-            std::env::temp_dir().join(format!("npro-cli-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// The test chain and key as PEM files, in a directory of `name`'s
+    /// that is there for as long as it is held: and their paths, as a
+    /// policy names them.
+    fn pem_files(name: &str) -> (Scratch, &'static str, &'static str) {
+        let dir = Scratch::new(&format!("runner-{name}")).unwrap();
         let cert = dir.join("cert.pem");
         let key = dir.join("key.pem");
         let chain = pem("CERTIFICATE", &der("leaf.der")) + &pem("CERTIFICATE", &der("ca.der"));
         std::fs::write(&cert, chain).unwrap();
         std::fs::write(&key, pem("PRIVATE KEY", &der("leaf-key.der"))).unwrap();
         let leak = |p: PathBuf| -> &'static str { p.to_str().unwrap().to_owned().leak() };
-        (leak(cert), leak(key))
+        let (cert, key) = (leak(cert), leak(key));
+        (dir, cert, key)
     }
 
     const VHOSTS: [Vhost<'static>; 1] = [Vhost {
@@ -216,7 +217,7 @@ mod runner {
     #[test]
     #[cfg_attr(miri, ignore = "sockets: native runs keep it")]
     fn h2_is_served_by_alpn_over_tls_and_by_prior_knowledge_plain() {
-        let (cert, key) = pem_files("h2");
+        let (_pems, cert, key) = pem_files("h2");
         let listeners = [
             Listener {
                 h2: H2::PriorKnowledge(h2_config()),
@@ -271,7 +272,7 @@ mod runner {
     #[test]
     #[cfg_attr(miri, ignore = "sockets: native runs keep it")]
     fn h1_is_answered_plain_and_over_tls() {
-        let (cert, key) = pem_files("both");
+        let (_pems, cert, key) = pem_files("both");
         let listeners = [
             listener("plain", Tls::Plain),
             listener("tls", Tls::Server { cert, key }),
@@ -324,7 +325,7 @@ mod runner {
     #[test]
     #[cfg_attr(miri, ignore = "sockets: native runs keep it")]
     fn what_the_server_does_is_said_and_what_went_wrong_with_why() {
-        let (cert, key) = pem_files("said");
+        let (_pems, cert, key) = pem_files("said");
         let listeners = [
             listener("plain", Tls::Plain),
             listener("tls", Tls::Server { cert, key }),
@@ -397,7 +398,7 @@ mod runner {
 
     #[test]
     fn certificates_changed_on_disk_are_taken_once_they_load() {
-        let (cert, key) = pem_files("reload");
+        let (_pems, cert, key) = pem_files("reload");
         let t0 = std::time::Instant::now();
         let later = |n: u32| t0.checked_add(CHECK_EVERY.checked_mul(n).unwrap()).unwrap();
         let mut c = Certs::load(

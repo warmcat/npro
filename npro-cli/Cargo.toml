@@ -51,6 +51,10 @@ rustls      = { version = "0.23.46", default-features = false, features = ["aws_
 [target.'cfg(target_os = "linux")'.dependencies]
 caps = "0.5.6"
 
+[dev-dependencies]
+# a directory of a test's own, gone when the test is: the tests' files
+npro-test = { path = "../crates/npro-test" }
+
 [lints.rust]
 unsafe_code     = "forbid"
 missing_docs    = "deny"

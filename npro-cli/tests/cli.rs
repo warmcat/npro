@@ -4,7 +4,7 @@
 
 #![expect(
     unused_crate_dependencies,
-    reason = "an integration test sees all of its crate's dependencies; this one runs the npro binary alone"
+    reason = "an integration test sees all of its crate's dependencies; this one runs the npro binary, with npro-test's scratch directory for its files"
 )]
 
 // held to clippy's rules for tests
@@ -17,15 +17,18 @@ mod cli {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    use npro_test::Scratch;
+
     fn npro() -> Command {
         Command::new(env!("CARGO_BIN_EXE_npro"))
     }
 
-    /// A directory with a policy serving it over a unix socket: the
-    /// policy file's path, and the socket's.
-    fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("npro-cli-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+    /// A directory with a policy serving it over a unix socket, there
+    /// for as long as it is held: the policy file's path, and the
+    /// socket's.
+    fn setup(name: &str) -> (Scratch, PathBuf, PathBuf) {
+        let scratch = Scratch::new(&format!("cli-{name}")).unwrap();
+        let dir = scratch.path();
         std::fs::write(dir.join("index.html"), b"<html>served</html>").unwrap();
         let sock = dir.join("npro.sock");
         let policy = dir.join("policy.json");
@@ -46,7 +49,7 @@ mod cli {
             ),
         )
         .unwrap();
-        (dir, policy, sock)
+        (scratch, policy, sock)
     }
 
     /// Asks the server at `sock` for `request`, once it is there.
@@ -108,7 +111,6 @@ mod cli {
         child.kill().unwrap();
         let out = child.wait_with_output().unwrap();
         let log = std::fs::read_to_string(dir.join("access.log")).unwrap_or_default();
-        drop(std::fs::remove_dir_all(&dir));
         assert!(
             outcome.is_ok(),
             "npro said: {}",
@@ -134,14 +136,13 @@ mod cli {
     #[test]
     #[cfg_attr(miri, ignore = "runs the binary: native runs keep it")]
     fn a_policy_that_is_wrong_is_refused_saying_where() {
-        let (dir, policy, _) = setup("wrong");
+        let (_dir, policy, _) = setup("wrong");
         let out = npro()
             .args(["serve", "--policy"])
             .arg(&policy)
             .args(["-p", r#"{"services": {"www": {"type": "php"}}}"#])
             .output()
             .unwrap();
-        drop(std::fs::remove_dir_all(&dir));
         assert!(!out.status.success());
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(

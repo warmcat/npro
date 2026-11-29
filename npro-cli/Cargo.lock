@@ -176,6 +176,7 @@ dependencies = [
  "npro-login",
  "npro-proxy",
  "npro-ss",
+ "npro-test",
  "npro-ws",
  "rustls",
 ]
@@ -267,6 +268,17 @@ dependencies = [
  "npro-h2",
  "npro-io",
  "npro-ws",
+]
+
+[[package]]
+name = "npro-test"
+version = "0.0.2"
+dependencies = [
+ "npro-core",
+ "npro-gencrypto",
+ "npro-jose",
+ "npro-json",
+ "npro-login",
 ]
 
 [[package]]

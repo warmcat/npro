@@ -4,15 +4,17 @@
 
 #![expect(
     unused_crate_dependencies,
-    reason = "an integration test sees all of its crate's dependencies; this one runs the npro binary alone"
+    reason = "an integration test sees all of its crate's dependencies; this one runs the npro binary, with npro-test's scratch directory for its files"
 )]
 
 // held to clippy's rules for tests
 #[cfg(test)]
 mod jose {
     use std::io::Write;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::{Command, Stdio};
+
+    use npro_test::Scratch;
 
     /// What a run of `npro` came to.
     struct Ran {
@@ -68,11 +70,9 @@ mod jose {
         }
     }
 
-    /// A directory of this test's own.
-    fn dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("npro-jose-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A directory of this test's own, there for as long as it is held.
+    fn scratch(name: &str) -> Scratch {
+        Scratch::new(&format!("jose-{name}")).unwrap()
     }
 
     /// A key made by `npro jwk` with `options`: its private and its
@@ -107,7 +107,8 @@ mod jose {
 
     #[test]
     fn a_key_is_made_as_asked() {
-        let dir = dir("jwk");
+        let scratch = scratch("jwk");
+        let dir = scratch.path();
         for (name, options, has) in [
             ("rsa", &["-t", "RSA", "-b", "2048"][..], "\"kty\":\"RSA\""),
             ("oct", &["-t", "OCT", "-b", "128"], "\"kty\":\"oct\""),
@@ -125,7 +126,7 @@ mod jose {
                 "\"crv\":\"X25519\"",
             ),
         ] {
-            let (private, public) = key(&dir, name, options);
+            let (private, public) = key(dir, name, options);
             let private = std::fs::read_to_string(private).unwrap();
             assert!(private.contains(has), "{private}");
             assert!(private.ends_with("}\n"), "{private}");
@@ -144,7 +145,7 @@ mod jose {
         // what it is told to say of itself, it says, and its public
         // half says what a public key may
         let (private, public) = key(
-            &dir,
+            dir,
             "said",
             &[
                 "-t",
@@ -171,11 +172,10 @@ mod jose {
         let public = std::fs::read_to_string(public).unwrap();
         assert!(public.contains(r#""key_ops":["verify"]"#), "{public}");
         // a 128-bit symmetric key is 16 bytes: 22 characters
-        let (oct, _) = key(&dir, "oct16", &["-t", "OCT", "-b", "128"]);
+        let (oct, _) = key(dir, "oct16", &["-t", "OCT", "-b", "128"]);
         let oct = std::fs::read_to_string(oct).unwrap();
         let k = oct.split("\"k\":\"").nth(1).unwrap();
         assert_eq!(k.find('"'), Some(22), "{oct}");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -185,13 +185,14 @@ mod jose {
 
     #[test]
     fn what_is_signed_verifies() {
-        let dir = dir("jws");
-        let rsa = key(&dir, "rsa", &["-t", "RSA", "-b", "2048"]);
-        let oct = key(&dir, "oct", &["-t", "OCT", "-b", "512"]);
-        let p256 = key(&dir, "p256", &["-t", "EC", "--kid", "p256-1"]);
-        let p384 = key(&dir, "p384", &["-t", "EC", "--curve", "P-384"]);
-        let p521 = key(&dir, "p521", &["-t", "EC", "--curve", "P-521"]);
-        let ed = key(&dir, "ed", &["-t", "OKP"]);
+        let scratch = scratch("jws");
+        let dir = scratch.path();
+        let rsa = key(dir, "rsa", &["-t", "RSA", "-b", "2048"]);
+        let oct = key(dir, "oct", &["-t", "OCT", "-b", "512"]);
+        let p256 = key(dir, "p256", &["-t", "EC", "--kid", "p256-1"]);
+        let p384 = key(dir, "p384", &["-t", "EC", "--curve", "P-384"]);
+        let p521 = key(dir, "p521", &["-t", "EC", "--curve", "P-521"]);
+        let ed = key(dir, "ed", &["-t", "OKP"]);
         for (alg, (private, public)) in [
             ("HS256", &oct),
             ("HS384", &oct),
@@ -241,38 +242,38 @@ mod jose {
         );
         // another key's signature; a key of another kind; a public key
         // does not sign
-        let other = key(&dir, "other", &["-t", "EC"]);
+        let other = key(dir, "other", &["-t", "EC"]);
         npro(&["jws", "-k", &other.1], &token).failed();
         npro(&["jws", "-k", &rsa.1], &token).failed_as("npro: verifying: ");
         npro(&["jws", "-s", "ES256", "-k", &p256.1], PAYLOAD).failed_as("npro: the key: ");
         npro(&["jws", "-s", "ES384", "-k", &p256.0], PAYLOAD).failed_as("npro: the key: ");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_key_is_held_to_what_it_says() {
-        let dir = dir("held");
-        let enc = key(&dir, "enc", &["-t", "EC", "--use", "enc"]);
+        let scratch = scratch("held");
+        let dir = scratch.path();
+        let enc = key(dir, "enc", &["-t", "EC", "--use", "enc"]);
         npro(&["jws", "-s", "ES256", "-k", &enc.0], PAYLOAD).failed_as("npro: the key: ");
-        let sig = key(&dir, "sig", &["-t", "EC", "--use", "sig"]);
+        let sig = key(dir, "sig", &["-t", "EC", "--use", "sig"]);
         npro(&["jwe", "-e", "ECDH-ES A128GCM", "-k", &sig.1], PAYLOAD).failed_as("npro: the key: ");
-        let kw = key(&dir, "kw", &["-t", "OCT", "-b", "128", "--alg", "A128KW"]);
+        let kw = key(dir, "kw", &["-t", "OCT", "-b", "128", "--alg", "A128KW"]);
         npro(&["jwe", "-e", "A128KW A128GCM", "-k", &kw.0], PAYLOAD).ok();
         npro(&["jwe", "-e", "dir A128GCM", "-k", &kw.0], PAYLOAD).failed();
         npro(&["jws", "-s", "HS256", "-k", &kw.0], PAYLOAD).failed();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn what_is_encrypted_decrypts() {
-        let dir = dir("jwe");
-        let rsa = key(&dir, "rsa", &["-t", "RSA", "-b", "2048"]);
-        let oct128 = key(&dir, "oct128", &["-t", "OCT", "-b", "128"]);
-        let oct192 = key(&dir, "oct192", &["-t", "OCT", "-b", "192"]);
-        let oct256 = key(&dir, "oct256", &["-t", "OCT"]);
-        let oct512 = key(&dir, "oct512", &["-t", "OCT", "-b", "512"]);
-        let p256 = key(&dir, "p256", &["-t", "EC", "--use", "enc"]);
-        let p521 = key(&dir, "p521", &["-t", "EC", "--curve", "P-521"]);
+        let scratch = scratch("jwe");
+        let dir = scratch.path();
+        let rsa = key(dir, "rsa", &["-t", "RSA", "-b", "2048"]);
+        let oct128 = key(dir, "oct128", &["-t", "OCT", "-b", "128"]);
+        let oct192 = key(dir, "oct192", &["-t", "OCT", "-b", "192"]);
+        let oct256 = key(dir, "oct256", &["-t", "OCT"]);
+        let oct512 = key(dir, "oct512", &["-t", "OCT", "-b", "512"]);
+        let p256 = key(dir, "p256", &["-t", "EC", "--use", "enc"]);
+        let p521 = key(dir, "p521", &["-t", "EC", "--curve", "P-521"]);
         let plain = b"encrypted by npro jwe\n\0, and not only text";
         for (algs, (private, public)) in [
             ("RSA-OAEP A128CBC-HS256", &rsa),
@@ -306,12 +307,11 @@ mod jose {
         // a public key does not decrypt, nor another's private one
         let jwe = npro(&["jwe", "-e", "ECDH-ES A128GCM", "-k", &p256.1], plain).ok();
         npro(&["jwe", "-k", &p256.1], &jwe).failed_as("npro: the key: ");
-        let other = key(&dir, "other", &["-t", "EC"]);
+        let other = key(dir, "other", &["-t", "EC"]);
         npro(&["jwe", "-k", &other.0], &jwe).failed_as("npro: decrypting: does not decrypt\n");
         // nothing at all is encrypted, and decrypts to nothing
         let empty = npro(&["jwe", "-e", "dir A256GCM", "-k", &oct256.0], b"").ok();
         assert_eq!(npro(&["jwe", "-k", &oct256.0], &empty).ok(), b"");
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -397,7 +397,8 @@ mod jose {
 
     #[test]
     fn what_cannot_be_done_says_why() {
-        let dir = dir("refused");
+        let scratch = scratch("refused");
+        let dir = scratch.path();
         // not a command line: 2, and the help
         for args in [
             &["jwk"][..],
@@ -437,7 +438,7 @@ mod jose {
         npro(&["jws", "-k", long.to_str().unwrap()], b"a.b.c")
             .failed_ending("long.json: more than 65536 bytes\n");
         // what is no token, and more than is read
-        let (oct, _) = key(&dir, "oct", &["-t", "OCT"]);
+        let (oct, _) = key(dir, "oct", &["-t", "OCT"]);
         npro(&["jws", "-k", &oct], b"not a token")
             .failed_as("npro: stdin: not a compact token's parts; -f reads flattened JSON\n");
         npro(&["jwe", "-k", &oct], b"a.b.c").failed_as("npro: stdin: not a compact token");
@@ -453,6 +454,5 @@ mod jose {
             &vec![b'a'; 1024 * 1024],
         )
         .ok();
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

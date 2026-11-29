@@ -6,7 +6,7 @@
 
 #![expect(
     unused_crate_dependencies,
-    reason = "an integration test sees all of its crate's dependencies; this one uses npro-cli, npro-core, npro-files, npro-io and npro-ss"
+    reason = "an integration test sees all of its crate's dependencies; this one uses npro-cli, npro-core, npro-files, npro-io, npro-ss and npro-test"
 )]
 
 // held to clippy's rules for tests
@@ -14,7 +14,6 @@
 mod front {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::path::PathBuf;
     use std::thread;
 
     use core::time::Duration;
@@ -29,13 +28,14 @@ mod front {
     use npro_proxy::Upstream;
     use npro_ss::id::ListenerId;
     use npro_ss::policy::{H2, Listener, Match, Route, Tls, Vhost, Ws};
+    use npro_test::Scratch;
 
-    /// A directory of files to serve, `name`'s own: its path, leaked for
-    /// the policy.
-    fn www(name: &str) -> &'static str {
-        let dir: PathBuf =
-            std::env::temp_dir().join(format!("npro-front-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
+    /// A directory of files to serve, `name`'s own, there for as long as
+    /// it is held: and its path, leaked for the policy.
+    fn www(name: &str) -> (Scratch, &'static str) {
+        let scratch = Scratch::new(&format!("front-{name}")).unwrap();
+        let dir = scratch.path();
+        std::fs::create_dir(dir.join("sub")).unwrap();
         std::fs::write(dir.join("index.html"), b"<html>front</html>").unwrap();
         std::fs::write(dir.join("sub/index.html"), b"<html>sub</html>").unwrap();
         let big: Vec<u8> = (0..300_000u32)
@@ -43,7 +43,8 @@ mod front {
             .collect();
         std::fs::write(dir.join("big.txt"), big).unwrap();
         std::fs::write(dir.join("404.html"), b"<html>gone</html>").unwrap();
-        dir.to_str().unwrap().to_owned().leak()
+        let root = dir.to_str().unwrap().to_owned().leak();
+        (scratch, root)
     }
 
     /// An origin the test plays, at `address`: one connection accepted,
@@ -199,7 +200,7 @@ mod front {
     #[test]
     #[cfg_attr(miri, ignore = "sockets: native runs keep it")]
     fn files_are_served_through_the_runner_with_reads_off_the_turn() {
-        let root = www("files_are_served_through_the_runner_with_reads_off_the_turn");
+        let (_www, root) = www("files_are_served_through_the_runner_with_reads_off_the_turn");
         let (services, listener) = policy(root);
         let listeners = [listener];
         check(&services, &listeners).unwrap();
@@ -240,7 +241,6 @@ mod front {
         // each request is a line of the vhost's access log, in C's
         // form, written as its transaction ended
         let lines = std::fs::read_to_string(&log).unwrap();
-        drop(std::fs::remove_dir_all(root));
         let lines: Vec<&str> = lines.lines().collect();
         assert_eq!(lines.len(), 8, "{lines:?}");
         for l in &lines {
@@ -361,7 +361,7 @@ mod front {
             .map(|i| u8::try_from(i % 89).unwrap().wrapping_add(b'!'))
             .collect();
         let (up, origin) = origin(body.clone());
-        let root = www("a_request_is_passed_to_the_origin_and_its_answer_back");
+        let (_www, root) = www("a_request_is_passed_to_the_origin_and_its_answer_back");
         let (services, listener) = policy_with(root, up);
         let listeners = [listener];
         let mut app = App {
@@ -418,14 +418,13 @@ mod front {
                 std::panic::resume_unwind(e);
             }
         });
-        drop(std::fs::remove_dir_all(root));
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "sockets: native runs keep it")]
     fn requests_on_one_connection_are_each_passed_to_the_origin() {
         let (up, origin) = origins(vec![b"one".to_vec(), b"two".to_vec()]);
-        let root = www("requests_on_one_connection_are_each_passed_to_the_origin");
+        let (_www, root) = www("requests_on_one_connection_are_each_passed_to_the_origin");
         let (services, listener) = policy_with(root, up);
         let listeners = [listener];
         let mut app = App {
@@ -476,7 +475,6 @@ mod front {
                 std::panic::resume_unwind(e);
             }
         });
-        drop(std::fs::remove_dir_all(root));
     }
 
     #[test]
@@ -489,7 +487,7 @@ mod front {
             .unwrap()
             .to_string()
             .leak();
-        let root = www("an_origin_not_there_is_answered_503");
+        let (_www, root) = www("an_origin_not_there_is_answered_503");
         let (services, listener) = policy_with(root, nowhere);
         let listeners = [listener];
         let mut app = App {
@@ -527,7 +525,6 @@ mod front {
                 std::panic::resume_unwind(e);
             }
         });
-        drop(std::fs::remove_dir_all(root));
     }
 
     #[test]
@@ -642,7 +639,7 @@ mod front {
     #[cfg(unix)]
     #[cfg_attr(miri, ignore = "sockets and processes: native runs keep it")]
     fn a_script_answers_from_its_environment_and_its_stdin() {
-        let root = www("a_script_answers_from_its_environment_and_its_stdin");
+        let (_www, root) = www("a_script_answers_from_its_environment_and_its_stdin");
         let exec = script(root);
         let (services, listener) = policy_cgi(root, exec);
         let listeners = [listener];
@@ -730,6 +727,5 @@ mod front {
                 std::panic::resume_unwind(e);
             }
         });
-        drop(std::fs::remove_dir_all(root));
     }
 }

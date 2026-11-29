@@ -38,6 +38,7 @@ mod login {
     use npro_proxy::Upstream;
     use npro_ss::id::ListenerId;
     use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
+    use npro_test::Scratch;
 
     /// A P-256 key, kept for the test's life.
     fn key() -> Jwk<'static> {
@@ -400,10 +401,9 @@ mod login {
         assert_eq!(e.to_string(), "www, localhost, /b: no guard \"users\"");
     }
 
-    /// `key` as JSON in a file of the test's own.
-    fn key_file(name: &str, key: &Jwk<'_>, part: Part) -> PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("npro-login-{name}-{}.jwk", std::process::id()));
+    /// `key` as JSON in the file `name` in `dir`.
+    fn key_file(dir: &Scratch, name: &str, key: &Jwk<'_>, part: Part) -> PathBuf {
+        let path = dir.join(name);
         let mut text = vec![0u8; 4096];
         let n = key.write(part, &mut text).unwrap();
         std::fs::write(&path, &text[..n]).unwrap();
@@ -418,8 +418,9 @@ mod login {
     #[test]
     fn the_policys_login_and_guards_are_read_and_its_key_from_a_file() {
         let auth = key();
-        let public = key_file("public", &auth, Part::Public);
-        let private = key_file("private", &auth, Part::Private);
+        let dir = Scratch::new("login-policy").unwrap();
+        let public = key_file(&dir, "public.jwk", &auth, Part::Public);
+        let private = key_file(&dir, "private.jwk", &auth, Part::Private);
         let with = |key: &str, guards: &str, route: &str| {
             format!(
                 r#"{{"services": {{"up": {{"type": "proxy", "address": "127.0.0.1:1"}},
@@ -509,12 +510,9 @@ mod login {
             assert!(e.contains(why), "{e}");
         }
         // a file that is no key
-        let junk = std::env::temp_dir().join(format!("npro-login-junk-{}.jwk", std::process::id()));
+        let junk = dir.join("junk.jwk");
         std::fs::write(&junk, b"{}").unwrap();
         let e = policy_of(&with(junk.to_str().unwrap(), users, guarded)).unwrap_err();
         assert!(e.starts_with("services.login.key: "), "{e}");
-        for file in [PathBuf::from(public), private, junk] {
-            drop(std::fs::remove_file(file));
-        }
     }
 }
