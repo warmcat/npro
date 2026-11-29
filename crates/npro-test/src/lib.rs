@@ -16,6 +16,9 @@
 //! [`gencrypto`], which a backend's own tests call, since no backend is
 //! in npro's graph; npro-jose over that backend to the RFCs: [`jose`];
 //! and npro-login's guard over it to what a session is: [`login`].
+//!
+//! And what any test needing files has them in: [`Scratch`], a directory
+//! of its own that goes when the test does.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -29,6 +32,8 @@
 pub mod gencrypto;
 pub mod jose;
 pub mod login;
+mod scratch;
 mod transcript;
 
+pub use scratch::Scratch;
 pub use transcript::{Error, MAX_BYTES, MAX_STEPS, Side, Step, StepKind, Transcript, vendored};

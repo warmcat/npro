@@ -18,16 +18,20 @@ The keys are made new each run: throwaway, and the secrets printed.
 Needs Python 3 and OpenSSL 3.5 or later (ML-KEM).
 """
 
+import atexit
 import base64
 import hashlib
 import hmac
 import os
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 
-TMP = tempfile.mkdtemp()
+# openssl's files, which go when this does
+TMP = tempfile.mkdtemp(prefix="npro-gencrypto-")
+atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 
 
 def path(name):
