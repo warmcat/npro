@@ -371,16 +371,25 @@ mod threads {
     fn an_h1_request_over_a_unix_socket_is_answered() {
         use std::os::unix::net::UnixStream;
         use std::path::PathBuf;
-        let path: PathBuf =
-            std::env::temp_dir().join(format!("npro-ss-test-{}.sock", std::process::id()));
+        /// The socket's path, unlinked when the test is done, however
+        /// it ends.
+        struct Unlinked(PathBuf);
+        impl Drop for Unlinked {
+            fn drop(&mut self) {
+                drop(std::fs::remove_file(&self.0));
+            }
+        }
+        let socket = Unlinked(
+            std::env::temp_dir().join(format!("npro-ss-test-{}.sock", std::process::id())),
+        );
+        let path = &socket.0;
         let bind: &'static str = format!("unix:{}", path.display()).leak();
         with_server(&[listener(bind)], 2, |_| {
-            let mut c = UnixStream::connect(&path).unwrap();
+            let mut c = UnixStream::connect(path).unwrap();
             c.write_all(b"GET /uds HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
                 .unwrap();
             assert!(all(c).ends_with(b"\r\n\r\n/uds"));
         });
-        drop(std::fs::remove_file(&path));
     }
 
     #[test]
