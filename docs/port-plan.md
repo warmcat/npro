@@ -989,7 +989,8 @@ What C has for the server, as of C main-dev 648f841f:
 - **h2spec**, once the server is over sockets; `curl --http2-prior-knowledge`
   and `--http2` for h2c are a client oracle with nothing to install.
 
-What C does not have is an h2 client transcript, so 2c waits.
+What C did not have then is an h2 client transcript, so 2c waited: it
+has five since 2026-11-30, which phase 2c below lists.
 
 The C sources, 11.2k lines: `lib/sansio/h2/http2.c` (frames, streams,
 flow control), `hpack.c`, `minihuf.c` and `huftable.h`, `ops-h2.c` (the
@@ -1494,14 +1495,146 @@ record layer; a policy knob for the h2 table size; the h2 client.
 
 #### Phase 2c: the h2 client
 
-Waits for C transcripts: at least a GET with a response body, a POST, a
-kept-warm connection joined by a second request, a redirect, and ws
-over h2 from the client side, written in C's `api-test-sansio` first as
-section 1 did for h1 bodies.  Its design follows the server's: the same
-`npro_h2` carrier with the client's preface, streams born
-`H2_WAITING_TO_SEND_HEADERS`, the kept-warm `IDLING` connection and
-npro's own rule that a joining stream is connected when the peer has
-answered (docs/ss-design.md).
+Agreed 2026-11-30 (Andy): the h2 client is wanted.  Not started:
+nothing of it is in `npro-h2`, `npro-core`'s state rows, `npro-io` or
+`npro-ss`.
+
+**The transcripts are written**, in C's `api-test-sansio` as cases 56
+to 60, on the lws branch `h2-client-transcripts` (four commits on
+main-dev's f9f5bd8ff), which Andy puts on lws main-dev for sai.  They are vendored here
+once that branch is on main-dev, so `transcripts/C-COMMIT` names a
+commit that is there.  The client is h2 by prior knowledge
+(`LCCSCF_H2_PRIOR_KNOWLEDGE`), since C has no tls over a test
+transport; ALPN is the adapter's business and no transcript has it.
+
+| transcript | what it is |
+|---|---|
+| `h2-client-get` | `GET /x`, the answer's HEADERS and DATA in two reads |
+| `h2-client-post` | `POST /up`, 32 bytes in two DATA frames, the answer in one read |
+| `h2-client-join` | `GET /x`, then 3s after its answer a second request with no transport of its own, which joins the kept-warm connection as stream 3 |
+| `h2-client-redirect` | `GET /x` answered 301 `location: /y`, followed on the same connection as stream 3 |
+| `h2-client-ws` | ws over h2 (RFC 8441): an extended CONNECT, the client's masked `Hello`, a text frame to it, the peer's close answered |
+
+What they pin, byte for byte:
+
+- The client's first write is the preface and a 36-byte SETTINGS, the
+  six values the server's has: `HEADER_TABLE_SIZE` 65536, `ENABLE_PUSH`
+  0, `MAX_CONCURRENT_STREAMS` 24, `INITIAL_WINDOW_SIZE` 0,
+  `MAX_HEADER_LIST_SIZE` 65536, `ENABLE_CONNECT_PROTOCOL` 1.  Nothing
+  else goes until the peer's SETTINGS has come.
+- Then, in one write: the ack of the peer's SETTINGS, the request's
+  HEADERS on stream 1, a WINDOW_UPDATE of 262144 for
+  the stream and one of 262144 for the connection.  Each later stream
+  brings its own pair of WINDOW_UPDATEs, the connection's too, as the
+  server grants at a request's HEADERS.
+- A request's header block is literals without indexing, with literal
+  names, no huffman, in this order: `:method`, (`:protocol` for ws),
+  `:scheme`, `:path`, `:authority`, then the rest (`content-length`;
+  for ws `sec-websocket-version` and `sec-websocket-protocol`).  A
+  request with no body ends the stream in its HEADERS; a POST's body is
+  a DATA frame per write of the app's, the last with END_STREAM.
+- At the end of a response the client sends RST_STREAM NO_ERROR for the
+  stream, though both sides have ended it (decision 2).  A stream
+  answered with a redirect it follows is not reset.
+- A connection whose last stream has closed is kept for 5s
+  (`keep_warm_secs`, C's default), counted from that close, then
+  released with no GOAWAY.  A request for the same host and port in that
+  time takes the next odd stream id on it.
+- A redirect to the same place is followed on the same connection as
+  the next stream, without the application hearing of the 301.
+- ws over h2: frames are masked as on h1; the peer's close is answered
+  with its own status in a DATA frame with END_STREAM, then RST_STREAM
+  NO_ERROR, and the connection is kept warm as after any stream.
+
+**Three fixes in C came with them**, each its own commit on the branch:
+
+- A client connection over a transport (`lws_client_connect_info.
+  transport`) left the connect machine before it registered as an active
+  connection, so nothing could ever join it, and a redirect on it went
+  to dns for a new one.  It registers now, and still joins nobody's
+  itself.  This is a change at the sans-IO seam and wants Andy's eye.
+- The stream the first request migrates to did not carry
+  `keep_warm_secs`, so after a followed redirect the connection's
+  keep-warm time became 0, which is no timeout: it idled until the
+  validity check pinged it at 40s and hung it up at 50s.
+- The client acked the server's first SETTINGS twice, at its frame
+  header and again when the request moved to stream 1, unless
+  `LCCSCF_H2_QUIRK_NGHTTP2_END_STREAM`.  It acks once (Andy,
+  2026-11-30), and the transcripts were recorded after that.
+
+##### Decisions
+
+1. **RST_STREAM NO_ERROR after a response that ended: the port follows
+   C** (Andy, 2026-11-30), listed with the server's deliberate
+   departures.  C sends it from three places in http2.c ("client
+   done"), on purpose: a request whose HEADERS did not end the stream
+   would otherwise never close.  On a stream both sides ended it says
+   nothing a peer needs, and peers take it.
+2. **Where the client lives (proposed: `npro_h2::client::Client<S>`,
+   beside `server`).**  The same frame, settings, hpack and pps pieces,
+   the same eight held streams, the same lent header storage; the
+   request encoder is new (the encoder there writes responses, `:status`
+   first), and so is a response's decoding into the stream's table.
+   The connection's states are C's: awaiting the peer's SETTINGS,
+   established, and `Idling { until }` for the kept-warm wait.
+3. **A join and a redirect belong to npro-ss (proposed).**  npro-h2's
+   client only opens the next stream when asked; that a request is for
+   the same place as a kept-warm connection, and that a 301 is followed,
+   are npro-ss's `Joining { conn }` and `Restarting { conn }`
+   (docs/ss-design.md), with npro's own rule that a joiner is connected
+   when the peer answers.  The two transcripts then replay through
+   npro-ss, and through npro-h2 with the test opening stream 3 itself.
+4. **Steps with nothing arriving.**  These are the first transcripts
+   where lws acts on the clock alone: the second request's `tx` 3s on,
+   and each `close` 5s after the last stream.  C's README now says the
+   time is moved to such a step's `t` and what falls due is run;
+   `npro-test`'s replay has to do the same, and the application's own
+   act (the second request) is the test's, at the `tx` step's time.
+
+##### ws proxied, and what it needs of this
+
+ws through the proxy is wanted (Andy, 2026-11-30), and `npro-proxy`
+does not pass it yet.  It does not wait for the h2 client.  C's proxy
+takes a ws upgrade from h1, from h2 (the extended CONNECT,
+`rops_callback_on_writable`'s `lws_process_ws_upgrade()` in ops-h2.c)
+and from h3, runs the mount's gates and the protocol's
+`FILTER_PROTOCOL_CONNECTION`, and opens the onward connection as ws
+over **h1** always (`lws_http_proxy_start()` sets `alpn` to
+`http/1.1`), both ends bound to `lws-ws-proxy`, which passes messages
+across.  So the port needs what it has, an h1 ws client and ws served
+on h1 and h2, and the proxy's own part: the upgrade asked onward, the
+101 or its refusal brought back, then frames both ways under the
+proxy's flow control.  An onward ws over h2 is something C does not do;
+`h2-client-ws` pins the client for when it is wanted.
+
+##### Not pinned by any transcript yet
+
+Each wants a C case first, or is decided here as the port's own and
+unit tested: a response body past the window, so the client's
+replenishing WINDOW_UPDATEs; the server's GOAWAY, and its RST_STREAM,
+mid-response; a request waiting behind the peer's
+`MAX_CONCURRENT_STREAMS` (C queues it on the connection); a later
+SETTINGS from the server changing the window; trailers; a PUSH_PROMISE,
+which `ENABLE_PUSH` 0 forbids; ws over h2 to a server that did not say
+`ENABLE_CONNECT_PROTOCOL`; permessage-deflate on a ws stream over h2;
+a redirect to another place; a kept-warm connection the peer closed
+before the joiner's request reached it.
+
+##### Then, in order
+
+1. `npro-test`: the five transcripts vendored, and the replay's clock
+   as decision 4.
+2. `npro-h2`: the request encoder and the client carrier, replaying
+   get, post and ws through the role; a fuzz target beside the
+   server's.
+3. `npro-core`: the h2 client's state rows and events, and ws on `Ce`,
+   so the state oracle stops letting C's client edges pass unchecked.
+4. `npro-io`: `Conn` and `Event` for the h2 client, and `h2` offered by
+   ALPN on a connection out.
+5. `npro-ss`: a request on an h2 connection, the kept-warm wait, the
+   join and the redirect, replaying all five.
+6. `npro-cli`: the proxy's onward connection over h2, tested over real
+   sockets against an h2 origin; the docs.
 
 ### Later stages
 
