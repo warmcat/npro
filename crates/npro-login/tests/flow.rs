@@ -12,7 +12,7 @@ mod flow {
     use npro_jose as _;
     use npro_json::{ErrorKind, Storage};
     use npro_login::Error;
-    use npro_login::flow::{Callback, Client, Sealing, access_token};
+    use npro_login::flow::{Callback, Client, SCOPE_MAX, Sealing, access_token, basic, id_token};
 
     const AUTHORIZE: &str = "https://auth.example/api/authorize";
     const BACK: &str = "https://npro.rs/oauth/callback";
@@ -52,6 +52,59 @@ mod flow {
             assert_eq!(client.with_service(not), Err(Error::Client), "{not:?}");
             assert_eq!(client.with_issuer(not), Err(Error::Client), "{not:?}");
         }
+    }
+
+    #[test]
+    fn a_scope_is_names_with_a_space_between() {
+        let client = Client::new(AUTHORIZE, "npro-rs", BACK).unwrap();
+        assert_eq!(client.id(), "npro-rs");
+        let longest = "s".repeat(SCOPE_MAX);
+        for scope in [
+            "openid",
+            "openid email profile",
+            "https://www.googleapis.com/auth/userinfo.email",
+            "a!#$%&'()*+,-./:;<=>?@[]^_`{|}~",
+            &longest,
+        ] {
+            assert!(client.with_scope(scope).is_ok(), "{scope:?}");
+        }
+        let too_long = "s".repeat(SCOPE_MAX + 1);
+        for not in [
+            "",
+            " ",
+            " openid",
+            "openid ",
+            "openid  email",
+            "open\"id",
+            "open\\id",
+            "openid\temail",
+            "openid\nemail",
+            "caf\u{e9}",
+            &too_long,
+        ] {
+            assert_eq!(client.with_scope(not), Err(Error::Client), "{not:?}");
+        }
+        // asking for a nonce changes nothing a client is held to
+        assert!(client.with_nonce().with_scope("openid").is_ok());
+    }
+
+    #[test]
+    fn a_secret_is_said_as_basic() {
+        // RFC 6749 2.3.1's client and secret, as RFC 7617 writes them
+        let client = Client::new(AUTHORIZE, "s6BhdRkqt3", BACK).unwrap();
+        let mut out = [0u8; 64];
+        assert_eq!(
+            basic(&client, b"7Fjfp0ZBr1KtDRbnfVdmIw", &mut out),
+            Ok("Basic czZCaGRSa3F0Mzo3RmpmcDBaQnIxS3REUmJuZlZkbUl3")
+        );
+        // each is form-encoded before the two are joined: a colon in
+        // either is not the one between them
+        let odd = Client::new(AUTHORIZE, "a:b", BACK).unwrap();
+        // "a%3Ab:c%3Ad"
+        assert_eq!(basic(&odd, b"c:d", &mut out), Ok("Basic YSUzQWI6YyUzQWQ="));
+        assert_eq!(basic(&client, b"", &mut out), Err(Error::Client));
+        assert_eq!(basic(&client, b"a b", &mut out), Err(Error::Client));
+        assert_eq!(basic(&client, b"x", &mut [0u8; 8]), Err(Error::TooLong));
     }
 
     #[test]
@@ -135,6 +188,44 @@ mod flow {
                 "{}",
                 String::from_utf8_lossy(json)
             );
+        }
+    }
+
+    #[test]
+    fn a_token_response_gives_its_id_token() {
+        let id = |json: &[u8]| {
+            let (mut out, mut text, mut names) = ([0u8; 16], [0u8; 64], [0u8; 128]);
+            let scratch = Storage {
+                token: &mut text[..],
+                names: &mut names[..],
+            };
+            id_token(json, &mut out, scratch).map(str::to_owned)
+        };
+        // as Google answers
+        let answer = br#"{"access_token":"ya29.a0Af","expires_in":3599,
+            "scope":"openid https://www.googleapis.com/auth/userinfo.email",
+            "token_type":"Bearer","id_token":"e.y.J"}"#;
+        assert_eq!(id(answer).unwrap(), "e.y.J");
+        // and its access token is still there for who wants that
+        assert_eq!(token(answer, 16).unwrap(), "ya29.a0Af");
+        for (json, why) in [
+            // an oauth2 server that is no OpenID provider sends none
+            (
+                &br#"{"access_token":"t","token_type":"Bearer"}"#[..],
+                Error::Token,
+            ),
+            (br#"{"id_token":""}"#, Error::Token),
+            (br#"{"id_token":null}"#, Error::Token),
+            (br#"{"id_token":"t","token_type":"mac"}"#, Error::Token),
+            (br#"{"x":{"id_token":"t"}}"#, Error::Token),
+            (br#"{"error":"invalid_grant"}"#, Error::Token),
+            (br#"["id_token"]"#, Error::Shape),
+            (
+                br#"{"id_token":"t","id_token":"u"}"#,
+                Error::Json(ErrorKind::Duplicate),
+            ),
+        ] {
+            assert_eq!(id(json), Err(why), "{}", String::from_utf8_lossy(json));
         }
     }
 

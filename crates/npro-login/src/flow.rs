@@ -1,13 +1,18 @@
 //! The flow that gets someone a session: oauth2's authorization code
 //! grant (RFC 6749 4.1) with PKCE (RFC 7636), as the lws auth server
-//! has it.
+//! has it, and as an `OpenID` Connect provider has it (`OpenID` Connect
+//! Core 3.1).
 //!
 //! Someone with no session is sent to the auth server ([`begin`]),
 //! which sends them back with a code ([`Callback`]); the code is
-//! exchanged for a token ([`finish`] makes the request,
-//! [`access_token`] reads the answer), and the token is the session,
-//! once the [`crate::Guard`] has verified it.  Sending and receiving
-//! are the caller's: this is given what came, and says what goes.
+//! exchanged for a token ([`finish`] makes the request, with
+//! [`basic`] for a client that has a secret).  Of the lws auth server
+//! the answer's access token ([`access_token`]) is the session, once
+//! the [`crate::Guard`] has verified it; of an `OpenID` provider the
+//! answer's ID token ([`id_token`]) says who logged in, once
+//! [`crate::openid`] has verified that, and the session is made here.
+//! Sending and receiving are the caller's: this is given what came,
+//! and says what goes.
 //!
 //! What a login begun must remember until it comes back, the PKCE
 //! verifier and where the browser was going, is kept by the browser
@@ -54,19 +59,31 @@ pub const STATE_FORGOTTEN: &str =
 /// 7636 4.1 asks for 43 to 128 characters).
 const WORD: usize = 43;
 
-/// What is sealed besides where to go back to: the nonce, the
-/// verifier, when it ends, and the tag.
-const SEALED_FIXED: usize = AeadAlg::NONCE_LEN + WORD + 8 + AeadAlg::TAG_LEN;
+/// What is sealed before where to go back to: the verifier, the
+/// login's own nonce, and when it ends.
+const SEALED_PLAIN: usize = WORD + WORD + 8;
+
+/// What is sealed besides where to go back to: the cipher's nonce, the
+/// verifier, the login's own nonce, when it ends, and the tag.
+const SEALED_FIXED: usize = AeadAlg::NONCE_LEN + WORD + WORD + 8 + AeadAlg::TAG_LEN;
+
+/// The longest scope a client asks for.
+pub const SCOPE_MAX: usize = 255;
+
+/// The longest secret a client has.
+pub const SECRET_MAX: usize = 255;
 
 /// The longest value of [`STATE_COOKIE`].
 pub const SEALED_MAX: usize = (SEALED_FIXED + BACK_MAX).div_ceil(3) * 4;
 
-/// Room enough for [`begin`] to write in, for a client whose urls, id
-/// and service come to 1024 bytes or less once percent-encoded.
-pub const BEGUN_MAX: usize = 2048;
+/// Room enough for [`begin`] to write in, for a client whose urls, id,
+/// service and scope come to 1024 bytes or less once percent-encoded.
+pub const BEGUN_MAX: usize = 2560;
 
-// the cookie, and the words of the url that are not the client's
-const _: () = assert!(SEALED_MAX + 200 <= BEGUN_MAX - 1024);
+// the cookie's value; and its name and how it is kept, the words of
+// the url that are not the client's, and the three made here, which
+// come to 328
+const _: () = assert!(SEALED_MAX + 400 <= BEGUN_MAX - 1024);
 
 /// The key logins begun are sealed under: made once, when the process
 /// starts, and never written anywhere.  A login begun before a restart
@@ -125,6 +142,18 @@ pub struct Client<'p> {
     redirect_uri: &'p str,
     service: Option<&'p str>,
     issuer: Option<&'p str>,
+    scope: Option<&'p str>,
+    nonce: Nonce,
+}
+
+/// Whether a login's authorize request carries a nonce of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Nonce {
+    /// It does not: oauth2 has none.
+    Unsent,
+    /// It does, and the ID token that comes of the login is to repeat
+    /// it: `OpenID` Connect's.
+    Sent,
 }
 
 /// Whether `text` can be part of a url written into a header: visible
@@ -180,7 +209,61 @@ impl<'p> Client<'p> {
             redirect_uri,
             service: None,
             issuer: None,
+            scope: None,
+            nonce: Nonce::Unsent,
         })
+    }
+
+    /// What a login asks leave for, its `scope` (RFC 6749 3.3): names
+    /// with a space between, as `openid email` asks an `OpenID` provider
+    /// who it is and for their address.  The lws auth server has none.
+    ///
+    /// ```
+    /// use npro_login::flow::Client;
+    ///
+    /// let client = Client::new(
+    ///     "https://accounts.example/authorize",
+    ///     "an-id",
+    ///     "https://npro.rs/oauth/callback",
+    /// )?;
+    /// assert!(client.with_scope("openid email").is_ok());
+    /// assert!(client.with_scope("open\"id").is_err());
+    /// # Ok::<(), npro_login::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Client`] unless it is names of RFC 6749 3.3's
+    /// characters, one space between each, [`SCOPE_MAX`] at most.
+    pub fn with_scope(mut self, scope: &'p str) -> Result<Self, Error> {
+        let name = |name: &str| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| matches!(b, 0x21 | 0x23..=0x5b | 0x5d..=0x7e))
+        };
+        if scope.len() > SCOPE_MAX || !scope.split(' ').all(name) {
+            return Err(Error::Client);
+        }
+        self.scope = Some(scope);
+        Ok(self)
+    }
+
+    /// The login is `OpenID` Connect's: its authorize request carries a
+    /// `nonce` made for it, which the ID token that comes of it must
+    /// repeat (`OpenID` Connect Core 3.1.2.1), and [`finish`] gives it
+    /// back for that.  So a token got by one login cannot be put in
+    /// another's place.
+    #[must_use]
+    pub const fn with_nonce(mut self) -> Self {
+        self.nonce = Nonce::Sent;
+        self
+    }
+
+    /// Its id at the auth server.
+    #[must_use]
+    pub const fn id(&self) -> &'p str {
+        self.id
     }
 
     /// The service a login is for, which the lws auth server shows who
@@ -334,21 +417,23 @@ fn begun<C: Crypto>(
     now: NumericDate,
     out: &mut [u8],
 ) -> Result<(usize, usize), Error> {
-    let mut random = Zeroizing::new([0u8; 64 + AeadAlg::NONCE_LEN]);
+    let mut random = Zeroizing::new([0u8; 96 + AeadAlg::NONCE_LEN]);
     c.random(&mut random[..]).map_err(Error::Crypto)?;
-    let (words, nonce) = random.split_at(64);
-    let (for_verifier, for_state) = words.split_at(32);
+    let (words, nonce) = random.split_at(96);
+    let (for_verifier, words) = words.split_at(32);
+    let (for_state, for_own) = words.split_at(32);
     let mut verifier = Zeroizing::new([0u8; WORD]);
-    let mut state = [0u8; WORD];
+    let (mut state, mut own) = ([0u8; WORD], [0u8; WORD]);
     url::encode(for_verifier, &mut verifier[..]).map_err(|_| Error::TooLong)?;
     url::encode(for_state, &mut state).map_err(|_| Error::TooLong)?;
+    url::encode(for_own, &mut own).map_err(|_| Error::TooLong)?;
     let challenge = c
         .hash(HashAlg::Sha256, &[&verifier[..]])
         .map_err(Error::Crypto)?;
 
     // nonce, then what is sealed, then its tag
     let mut sealed = Zeroizing::new([0u8; SEALED_FIXED + BACK_MAX]);
-    let plain_len = WORD.saturating_add(8).saturating_add(back.len());
+    let plain_len = SEALED_PLAIN.saturating_add(back.len());
     let total = AeadAlg::NONCE_LEN
         .saturating_add(plain_len)
         .saturating_add(AeadAlg::TAG_LEN);
@@ -359,6 +444,7 @@ fn begun<C: Crypto>(
         };
         w.put(nonce)?;
         w.put(&verifier[..])?;
+        w.put(&own)?;
         w.put(&now.after(PENDING_SECS).secs().to_be_bytes())?;
         w.put(back)?;
         let plain = w
@@ -385,6 +471,17 @@ fn begun<C: Crypto>(
     if let Some(service) = client.service {
         w.put(b"&service_name=")?;
         w.value(service.as_bytes())?;
+    }
+    if let Some(scope) = client.scope {
+        w.put(b"&scope=")?;
+        w.value(scope.as_bytes())?;
+    }
+    match client.nonce {
+        Nonce::Sent => {
+            w.put(b"&nonce=")?;
+            w.put(&own)?;
+        }
+        Nonce::Unsent => {}
     }
     let location_len = w.len;
     w.put(STATE_COOKIE.as_bytes())?;
@@ -453,6 +550,10 @@ pub struct Returned<'o> {
     pub form: &'o [u8],
     /// Where the browser was going: a path on this site.
     pub back: &'o str,
+    /// The nonce the login's authorize request carried, if the client
+    /// sends one ([`Client::with_nonce`]): what the ID token that comes
+    /// of this request must repeat.
+    pub nonce: Option<&'o str>,
 }
 
 /// Takes a login that came back, at `now`: `callback` is what the auth
@@ -481,7 +582,7 @@ pub fn finish<'o, C: Crypto>(
     out: &'o mut [u8],
 ) -> Result<Returned<'o>, Error> {
     let written = returned(c, key, client, callback, cookie, now, out);
-    let (form_len, len) = match written {
+    let (form_len, back_len, len) = match written {
         Ok(lens) => lens,
         Err(e) => {
             out.zeroize();
@@ -489,16 +590,23 @@ pub fn finish<'o, C: Crypto>(
         }
     };
     let out: &'o [u8] = out;
+    let text = |bytes: Option<&'o [u8]>| {
+        bytes
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .ok_or(Error::TooLong)
+    };
     Ok(Returned {
         form: out.get(..form_len).ok_or(Error::TooLong)?,
-        back: out
-            .get(form_len..len)
-            .and_then(|b| core::str::from_utf8(b).ok())
-            .ok_or(Error::TooLong)?,
+        back: text(out.get(form_len..back_len))?,
+        nonce: match client.nonce {
+            Nonce::Sent => Some(text(out.get(back_len..len))?),
+            Nonce::Unsent => None,
+        },
     })
 }
 
-/// [`finish`]'s work: how long the form is, and all that was written.
+/// [`finish`]'s work: where the form ends, where what follows it, the
+/// way back, ends, and where the nonce after that does.
 fn returned<C: Crypto>(
     c: &C,
     key: &Sealing,
@@ -507,7 +615,7 @@ fn returned<C: Crypto>(
     cookie: Option<&[u8]>,
     now: NumericDate,
     out: &mut [u8],
-) -> Result<(usize, usize), Error> {
+) -> Result<(usize, usize, usize), Error> {
     if callback.error.is_some() {
         return Err(Error::Denied);
     }
@@ -538,7 +646,7 @@ fn returned<C: Crypto>(
     let plain_len = rest
         .len()
         .checked_sub(AeadAlg::TAG_LEN)
-        .filter(|n| *n > WORD.saturating_add(8))
+        .filter(|n| *n > SEALED_PLAIN)
         .ok_or(Error::State)?;
     let (plain, tag) = rest.split_at_mut(plain_len);
     c.open(AeadAlg::AesGcm, &key.0[..], nonce, state, plain, tag)
@@ -551,6 +659,7 @@ fn returned<C: Crypto>(
             | npro_gencrypto::Error::Length) => Error::Crypto(e),
         })?;
     let (verifier, after) = plain.split_at_checked(WORD).ok_or(Error::State)?;
+    let (own, after) = after.split_at_checked(WORD).ok_or(Error::State)?;
     let (until, back) = after.split_first_chunk::<8>().ok_or(Error::State)?;
     if now.secs() >= u64::from_be_bytes(*until) || !is_back(back) {
         return Err(Error::State);
@@ -567,7 +676,80 @@ fn returned<C: Crypto>(
     w.put(verifier)?;
     let form_len = w.len;
     w.put(back)?;
-    Ok((form_len, w.len))
+    let back_len = w.len;
+    w.put(own)?;
+    Ok((form_len, back_len, w.len))
+}
+
+/// The `Authorization` a token request carries for a client that has a
+/// secret, written to `out`: HTTP Basic, of the client's id and the
+/// secret, each form-encoded first, which is how RFC 6749 2.3.1 has a
+/// client say who it is, and what every server must take.  The lws
+/// auth server's clients have none: PKCE is all that holds a code to
+/// who began its login.
+///
+/// The secret is in what is written, hardly hidden: `out` is the
+/// caller's to wipe once it is sent.
+///
+/// ```
+/// use npro_login::flow::{Client, basic};
+///
+/// let client = Client::new(
+///     "https://accounts.example/authorize",
+///     "s6BhdRkqt3",
+///     "https://npro.rs/oauth/callback",
+/// )?;
+/// let mut out = [0u8; 64];
+/// // RFC 6749 2.3.1's own client, and RFC 7617's way of writing it
+/// assert_eq!(
+///     basic(&client, b"7Fjfp0ZBr1KtDRbnfVdmIw", &mut out)?,
+///     "Basic czZCaGRSa3F0Mzo3RmpmcDBaQnIxS3REUmJuZlZkbUl3"
+/// );
+/// # Ok::<(), npro_login::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// [`Error::Client`] unless the secret is visible ASCII, of
+/// [`SECRET_MAX`] at most; [`Error::TooLong`] if `out` is too short, or
+/// the client's id is longer than a secret may be.  Nothing is left in
+/// `out` then.
+pub fn basic<'o>(client: &Client<'_>, secret: &[u8], out: &'o mut [u8]) -> Result<&'o str, Error> {
+    if secret.len() > SECRET_MAX || !is_visible(secret) {
+        return Err(Error::Client);
+    }
+    // each of the two, with every byte of it encoded, and the colon
+    let mut pair = Zeroizing::new([0u8; SECRET_MAX * 6 + 1]);
+    let mut p = Out {
+        buf: &mut pair[..],
+        len: 0,
+    };
+    p.value(client.id.as_bytes())?;
+    p.put(b":")?;
+    p.value(secret)?;
+    let pair_len = p.len;
+    let written = (|| {
+        let mut w = Out {
+            buf: &mut *out,
+            len: 0,
+        };
+        w.put(b"Basic ")?;
+        let len = npro_core::base64::encoded_len(pair_len).ok_or(Error::TooLong)?;
+        npro_core::base64::encode(pair.get(..pair_len).ok_or(Error::TooLong)?, w.room(len)?)
+            .map_err(|_| Error::TooLong)?;
+        Ok(w.len)
+    })();
+    let len = match written {
+        Ok(len) => len,
+        Err(e) => {
+            out.zeroize();
+            return Err(e);
+        }
+    };
+    let out: &'o [u8] = out;
+    out.get(..len)
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .ok_or(Error::TooLong)
 }
 
 /// Where a token response's reader is.
@@ -586,6 +768,10 @@ enum At {
 /// session's token, which is no session until the [`crate::Guard`] has
 /// verified it.  `scratch` is the JSON parser's, its `token` to hold
 /// the longest string of the answer, the token itself.
+///
+/// That is the lws auth server's way.  An access token is otherwise
+/// for whatever it gives access to, and nothing a client reads: of an
+/// `OpenID` provider's answer, [`id_token`] is the one.
 ///
 /// ```
 /// use npro_login::flow::access_token;
@@ -608,6 +794,46 @@ pub fn access_token<'o>(
     out: &'o mut [u8],
     scratch: Storage<&mut [u8]>,
 ) -> Result<&'o str, Error> {
+    member(json, "access_token", out, scratch)
+}
+
+/// The ID token in `json`, an `OpenID` provider's answer to a token
+/// request (`OpenID` Connect Core 3.1.3.3), copied to the front of
+/// `out`: who logged in, signed by the provider, and to be believed
+/// only once [`crate::openid::check`] has verified it.  `scratch` is as
+/// for [`access_token`].
+///
+/// ```
+/// use npro_login::flow::id_token;
+///
+/// let json = br#"{"access_token":"opaque","token_type":"Bearer","expires_in":3599,
+///     "scope":"openid email","id_token":"a.b.c"}"#;
+/// let (mut out, mut token, mut names) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+/// let scratch = npro_json::Storage { token: &mut token[..], names: &mut names[..] };
+/// assert_eq!(id_token(json, &mut out, scratch)?, "a.b.c");
+/// # Ok::<(), npro_login::Error>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`access_token`], with [`Error::Token`] if it has no `id_token`
+/// that is a string.
+pub fn id_token<'o>(
+    json: &[u8],
+    out: &'o mut [u8],
+    scratch: Storage<&mut [u8]>,
+) -> Result<&'o str, Error> {
+    member(json, "id_token", out, scratch)
+}
+
+/// The token that is the member `wanted` of `json`, a token request's
+/// answer, copied to the front of `out`.
+fn member<'o>(
+    json: &[u8],
+    wanted: &str,
+    out: &'o mut [u8],
+    scratch: Storage<&mut [u8]>,
+) -> Result<&'o str, Error> {
     let mut parser = Parser::new(scratch, JsonConfig::new()).map_err(|_| Error::Scratch)?;
     let (mut at, mut len) = (At::Start, None);
     let mut input = json;
@@ -624,7 +850,7 @@ pub fn access_token<'o>(
         };
         at = match (at, event) {
             (At::Start, Event::ObjectStart) => At::Members,
-            (At::Members, Event::Name("access_token")) => At::Token,
+            (At::Members, Event::Name(name)) if name == wanted => At::Token,
             (At::Members, Event::Name("token_type")) => At::Type,
             (At::Members, Event::Name(_)) => At::Skip { nesting: 0 },
             (At::Members, Event::ObjectEnd) => At::Done,

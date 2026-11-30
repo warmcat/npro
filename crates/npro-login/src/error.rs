@@ -2,8 +2,9 @@
 
 use core::fmt;
 
-/// A claim of a session's token that npro-login reads itself: the
-/// registered ones are [`npro_jose::jwt::Claims`]'.
+/// A claim of a session's token, or of an `OpenID` provider's ID token,
+/// that npro-login reads itself or holds the token to: the registered
+/// ones are read by [`npro_jose::jwt::Claims`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Claim {
     /// `pur`: what the token is for.
@@ -16,6 +17,18 @@ pub enum Claim {
     Sec,
     /// `grants`: what they may use, a level by each service's name.
     Grants,
+    /// `iat`: when an ID token was made.
+    Iat,
+    /// `nonce`: the login an ID token is of.
+    Nonce,
+    /// `azp`: the client an ID token was made for, where it has more
+    /// audiences than that.
+    Azp,
+    /// `email`: their address.
+    Email,
+    /// `email_verified`: whether the provider knows the address is
+    /// theirs.
+    EmailVerified,
 }
 
 impl Claim {
@@ -28,6 +41,11 @@ impl Claim {
             Self::Uid => "uid",
             Self::Sec => "sec",
             Self::Grants => "grants",
+            Self::Iat => "iat",
+            Self::Nonce => "nonce",
+            Self::Azp => "azp",
+            Self::Email => "email",
+            Self::EmailVerified => "email_verified",
         }
     }
 }
@@ -84,8 +102,14 @@ pub enum Error {
     /// The callback is for no login begun here by this browser, or
     /// for one that took too long.
     State,
-    /// The auth server's answer has no access token to take.
+    /// The auth server's answer has no token to take.
     Token,
+    /// An ID token is not of the login that came back: its `nonce` is
+    /// another's, or it has none.
+    Nonce,
+    /// A session made here grants more services than
+    /// [`crate::GRANTS_MAX`].
+    Grants,
 }
 
 impl fmt::Display for Error {
@@ -110,6 +134,8 @@ impl fmt::Display for Error {
             Self::Issuer => f.write_str("the callback is not from the auth server"),
             Self::State => f.write_str("no login begun here, or one that took too long"),
             Self::Token => f.write_str("the auth server's answer has no token"),
+            Self::Nonce => f.write_str("the ID token is of another login"),
+            Self::Grants => f.write_str("more grants than a session made here has"),
         }
     }
 }

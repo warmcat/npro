@@ -227,6 +227,10 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
         }
     };
     // and what each login's auth server is trusted by
+    for login in services.logins() {
+        // why a login come back got no session is worth hearing
+        login.hear(log);
+    }
     for (name, ca) in services.logins().filter_map(|l| l.trust()) {
         let config = tls::trust(ca).map_err(|e| format!("{name}: {e}"))?;
         identities.add(name, config);

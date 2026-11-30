@@ -76,13 +76,14 @@ use npro_h2::server::Config as H2Config;
 use npro_h2::settings::{Id as SettingId, Settings};
 use npro_io::threads::tasks::Tasks;
 use npro_json::{Config, Event, Parser, Storage};
+use npro_login::openid::Names;
 use npro_proxy::Upstream;
 use npro_ss::policy::{Deflate, H2, Listener, Match, Payload, Route, Tls, Vhost, Ws, WsServer};
 
 use crate::certdist::{DEFAULT_PKI, Server};
 use crate::counter::Counter;
 use crate::front::{Append, Redirect, Service, Services};
-use crate::login::{Gate, Guards, Login, Remote};
+use crate::login::{Gate, Grants, Guards, Login, OpenId, Remote};
 
 /// The lowest layer: what npro does with no policy at all.
 pub const BUILT_IN: &str =
@@ -770,58 +771,131 @@ fn files(m: &Members<'_>) -> Result<Service<'static>, PolicyError> {
 /// The cookie the lws auth server's sessions are in.
 const DEFAULT_COOKIE: &str = "auth_session";
 
+/// The cookie sessions made here, for those someone else's provider
+/// says logged in, are in.
+const PROVIDED_COOKIE: &str = "npro_session";
+
+/// What only a login with an auth server reads.
+const OF_THE_FLOW: [&str; 9] = [
+    "authorize",
+    "token",
+    "client-id",
+    "client-secret",
+    "redirect",
+    "auth-issuer",
+    "ca",
+    "domain",
+    "scope",
+];
+
+/// What only a login by someone else's provider reads.
+const OF_A_PROVIDER: [&str; 5] = ["keys", "names", "users", "everyone", "session"];
+
 /// A login service: what knows a session, for the guards that are `by`
 /// it.  Its key is read here, once.
 ///
-/// With `auth`, the auth server's url, it is a route's service too:
+/// With `auth`, the lws auth server's url, it is a route's service too:
 /// those with no session are sent there, and come back to the route
 /// that is `to` it, the `redirect` registered there for `client-id`.
+///
+/// With `"provider": "openid"` the auth server is someone else's
+/// `OpenID` Connect provider, at the `authorize`, `token` and `keys`
+/// urls it documents, and the sessions are made here ([`provided`]).
 fn login(name: &str, m: &Members<'_>) -> Result<&'static Login, PolicyError> {
     m.only(&[
         "type",
+        "provider",
         "key",
         "cookie",
         "issuer",
         "leeway",
         "auth",
+        "authorize",
+        "token",
         "client-id",
+        "client-secret",
         "redirect",
         "auth-issuer",
         "ca",
         "domain",
+        "scope",
+        "keys",
+        "names",
+        "users",
+        "everyone",
+        "session",
     ])?;
+    let leeway = m
+        .number("leeway")?
+        .map(|secs| {
+            u32::try_from(secs).map_err(|_| PolicyError::Type {
+                at: m.path("leeway"),
+                expected: "seconds, fewer than 2^32",
+            })
+        })
+        .transpose()?;
+    match m.string("provider")? {
+        None | Some("lws") => {}
+        Some("openid") => return provided(name, m, leeway.unwrap_or(0)),
+        Some(other) => {
+            return Err(PolicyError::NoSuch {
+                at: m.path("provider"),
+                name: other.to_owned(),
+                known: vec!["lws".into(), "openid".into()],
+            });
+        }
+    }
+    for of_a_provider in OF_A_PROVIDER {
+        if m.get(of_a_provider).is_some() {
+            return Err(PolicyError::Missing(m.path("provider")));
+        }
+    }
     let mut config = npro_login::Config::new(keep(m.string("cookie")?.unwrap_or(DEFAULT_COOKIE)));
     if let Some(issuer) = m.string("issuer")? {
         config = config.with_issuer(keep(issuer));
     }
-    if let Some(secs) = m.number("leeway")? {
-        config = config.with_leeway(u32::try_from(secs).map_err(|_| PolicyError::Type {
-            at: m.path("leeway"),
-            expected: "seconds, fewer than 2^32",
-        })?);
+    if let Some(secs) = leeway {
+        config = config.with_leeway(secs);
     }
     let made =
         Login::load(Path::new(m.required("key")?), config).map_err(|error| PolicyError::Login {
             at: m.path("key"),
             error,
         })?;
-    let Some(auth) = m.string("auth")? else {
+    // said of the url as it was given, and not of what is made of it
+    if let Some(auth) = m
+        .string("auth")?
+        .filter(|auth| !crate::login::is_asked_at(auth))
+    {
+        return Err(PolicyError::Login {
+            at: m.path("auth"),
+            error: crate::login::Error::Auth(auth.to_owned()),
+        });
+    }
+    // the lws auth server's two endpoints are under its url; either may
+    // be given whole, for one that is not where C has it
+    let under = |path: &str| -> Result<Option<String>, PolicyError> {
+        Ok(m.string("auth")?
+            .map(|auth| format!("{}{path}", auth.trim_end_matches('/'))))
+    };
+    let authorize = match m.string("authorize")? {
+        Some(url) => Some(url.to_owned()),
+        None => under("/api/authorize")?,
+    };
+    let token = match m.string("token")? {
+        Some(url) => Some(url.to_owned()),
+        None => under("/api/token")?,
+    };
+    let (Some(authorize), Some(token)) = (authorize, token) else {
         // what only the flow reads, with no auth server to flow to
-        for of_the_flow in ["client-id", "redirect", "auth-issuer", "ca", "domain"] {
+        for of_the_flow in OF_THE_FLOW {
             if m.get(of_the_flow).is_some() {
                 return Err(PolicyError::Missing(m.path("auth")));
             }
         }
         return Ok(Box::leak(Box::new(made)));
     };
-    let remote = Remote {
-        auth: auth.to_owned(),
-        client_id: m.required("client-id")?.to_owned(),
-        redirect: m.required("redirect")?.to_owned(),
-        issuer: m.string("auth-issuer")?.map(str::to_owned),
-        ca: PathBuf::from(m.required("ca")?),
-        domain: m.string("domain")?.map(str::to_owned),
-    };
+    let remote = remote(m, authorize, token, m.string("scope")?.map(str::to_owned))?;
     let made = made
         .with_remote(name, &remote)
         .map_err(|error| PolicyError::Login {
@@ -829,6 +903,118 @@ fn login(name: &str, m: &Members<'_>) -> Result<&'static Login, PolicyError> {
             error,
         })?;
     Ok(Box::leak(Box::new(made)))
+}
+
+/// The auth server of the login `m` is, and this site as its client.
+fn remote(
+    m: &Members<'_>,
+    authorize: String,
+    token: String,
+    scope: Option<String>,
+) -> Result<Remote, PolicyError> {
+    Ok(Remote {
+        authorize,
+        token,
+        client_id: m.required("client-id")?.to_owned(),
+        redirect: m.required("redirect")?.to_owned(),
+        issuer: m.string("auth-issuer")?.map(str::to_owned),
+        ca: PathBuf::from(m.required("ca")?),
+        domain: m.string("domain")?.map(str::to_owned),
+        scope,
+        secret: m.string("client-secret")?.map(PathBuf::from),
+    })
+}
+
+/// What a member of a login grants: a level by each service's name.
+fn grants(m: &Members<'_>) -> Result<Grants, PolicyError> {
+    m.members
+        .iter()
+        .map(|(service, _)| {
+            let level = m
+                .number(service)?
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| PolicyError::Type {
+                    at: m.path(service),
+                    expected: "a grant's level, a whole number under 2^32",
+                })?;
+            Ok((service.clone(), npro_login::Level::new(level)))
+        })
+        .collect()
+}
+
+/// A login by someone else's `OpenID` Connect provider: its `issuer`,
+/// and the `authorize`, `token` and `keys` urls it documents, each
+/// whole; this site's `client-id` there, and the file its
+/// `client-secret` is in if it has one.  `names` says which claim
+/// names people, `sub` or `email`, and `users` what each so named is
+/// granted, `everyone` what anyone else is.  The sessions are made
+/// here, in `cookie`, to last `session` seconds, signed with the secret
+/// in `key` if one is given.
+fn provided(name: &str, m: &Members<'_>, leeway: u32) -> Result<&'static Login, PolicyError> {
+    if m.get("auth").is_some() {
+        return Err(PolicyError::Unknown(m.path("auth")));
+    }
+    let names = match m.string("names")? {
+        None | Some("sub") => Names::Sub,
+        Some("email") => Names::Email,
+        Some(other) => {
+            return Err(PolicyError::NoSuch {
+                at: m.path("names"),
+                name: other.to_owned(),
+                known: vec!["sub".into(), "email".into()],
+            });
+        }
+    };
+    // `openid` is what makes a login one of OpenID Connect's, and an
+    // address is only sent to who asks for it
+    let scope = match (m.string("scope")?, names) {
+        (Some(scope), _) if scope.split(' ').any(|word| word == "openid") => scope,
+        (Some(_), _) => {
+            return Err(PolicyError::Type {
+                at: m.path("scope"),
+                expected: "a scope with openid in it",
+            });
+        }
+        (None, Names::Sub) => "openid",
+        (None, Names::Email) => "openid email",
+    };
+    let mut users = Vec::new();
+    if let Some(all) = m.object("users")? {
+        for (who, _) in all.members {
+            let Some(granted) = all.object(who)? else {
+                continue;
+            };
+            // an address is its lower case, as it is read from a token
+            let who = match names {
+                Names::Sub => who.clone(),
+                Names::Email => who.to_ascii_lowercase(),
+            };
+            users.push((who, grants(&granted)?));
+        }
+    }
+    let openid = OpenId {
+        issuer: m.required("issuer")?.to_owned(),
+        keys: m.required("keys")?.to_owned(),
+        names,
+        leeway,
+        users,
+        everyone: m.object("everyone")?.map(|e| grants(&e)).transpose()?,
+        session: m.number("session")?,
+    };
+    let remote = remote(
+        m,
+        m.required("authorize")?.to_owned(),
+        m.required("token")?.to_owned(),
+        Some(scope.to_owned()),
+    )?;
+    let cookie = keep(m.string("cookie")?.unwrap_or(PROVIDED_COOKIE));
+    let key = m.string("key")?.map(Path::new);
+    Login::provided(name, key, cookie, &remote, openid)
+        .map(|login| &*Box::leak(Box::new(login)))
+        .map_err(|error| PolicyError::Login {
+            at: m.path("provider"),
+            error,
+        })
 }
 
 /// The logins, by name, for the guards that are `by` them.

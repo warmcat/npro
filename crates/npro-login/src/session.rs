@@ -1,8 +1,17 @@
 //! What a session's token says besides the registered claims: the lws
 //! auth server's `pur`, `uid`, `sec` and `grants`.
 
+use core::fmt;
+
+use npro_gencrypto::Crypto;
+use npro_jose::jwa::Signing;
+use npro_jose::jwk::Jwk;
+use npro_jose::jws::{self, Header, Signer};
+use npro_jose::jwt::NumericDate;
 use npro_json::{Config, Event, Parser, Storage};
 
+use crate::flow::Out;
+use crate::guard::{SERVICE_MAX, decimal};
 use crate::{Claim, Error};
 
 /// What a session's token is for, its `pur`: C's
@@ -12,6 +21,20 @@ pub const PURPOSE: &str = "sso";
 
 /// The longest `sub`, a user's name: C's.
 pub const SUB_MAX: usize = 127;
+
+/// The most services a session made here ([`Minter`]) grants.
+pub const GRANTS_MAX: usize = 16;
+
+/// The longest name a [`Minter`] signs as.
+pub const ISSUER_MAX: usize = 127;
+
+/// The longest claims a [`Minter`] writes: every name with each byte
+/// escaped, and the numbers.
+const MINTED_MAX: usize =
+    96 + (ISSUER_MAX + SUB_MAX) * 2 + 40 + GRANTS_MAX * (SERVICE_MAX * 2 + 14);
+
+/// Room enough for [`Minter::session`] to write in.
+pub const MINTED_ROOM: usize = MINTED_MAX.div_ceil(3) * 4 + 128;
 
 /// How far a grant goes: for the lws auth server, 1 is a user of the
 /// service and 2 its admin.
@@ -148,7 +171,19 @@ impl Reader<'_> {
                 self.state = State::Grants;
                 return Ok(());
             }
-            (Claim::Pur | Claim::Sub | Claim::Uid | Claim::Sec | Claim::Grants, _) => {
+            (
+                Claim::Pur
+                | Claim::Sub
+                | Claim::Uid
+                | Claim::Sec
+                | Claim::Grants
+                | Claim::Iat
+                | Claim::Nonce
+                | Claim::Azp
+                | Claim::Email
+                | Claim::EmailVerified,
+                _,
+            ) => {
                 return Err(Error::Type(claim));
             }
         }
@@ -300,5 +335,165 @@ impl Session {
     #[must_use]
     pub const fn granted(&self) -> Granted {
         self.granted
+    }
+}
+
+/// What makes sessions here, for those someone else's provider says
+/// logged in ([`crate::openid`]): tokens of the lws auth server's shape,
+/// so the [`crate::Guard`] that takes them, and what is behind it, are
+/// what they are for the lws auth server's own.
+///
+/// It signs by HS256 with a secret that the guard verifies by, the two
+/// being one program: nobody else is to tell a session from a forgery,
+/// so nobody else needs a key.
+///
+/// ```
+/// use npro_gencrypto::NoCrypto;
+/// use npro_jose::jwk::{Jwk, Key, Oct};
+/// use npro_login::Minter;
+///
+/// let key = Jwk::new(Key::Oct(Oct::new(&[7u8; 32])?))?;
+/// let minter = Minter::new(&NoCrypto, &key, "npro.rs")?;
+/// assert_eq!(minter.issuer(), "npro.rs");
+/// // a short secret signs nothing
+/// let short = Jwk::new(Key::Oct(Oct::new(&[7u8; 16])?))?;
+/// assert!(Minter::new(&NoCrypto, &short, "npro.rs").is_err());
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
+pub struct Minter<'k, C: Crypto> {
+    signer: Signer<'k, C>,
+    issuer: &'k str,
+}
+
+impl<C: Crypto> fmt::Debug for Minter<'_, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Minter")
+            .field("issuer", &self.issuer)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `text` as the inside of a JSON string: it is printable ASCII, of
+/// which two characters need escaping.
+fn quoted(w: &mut Out<'_>, text: &str) -> Result<(), Error> {
+    for b in text.bytes() {
+        if matches!(b, b'"' | b'\\') {
+            w.put(b"\\")?;
+        }
+        w.put(&[b])?;
+    }
+    Ok(())
+}
+
+impl<'k, C: Crypto> Minter<'k, C> {
+    /// A minter that signs with `key`, a secret of 32 bytes or more,
+    /// as `issuer`: the sessions' `iss`, which the guard that takes
+    /// them is to hold them to.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Key`] if the key is not a secret long enough, or the
+    /// library will not have it; [`Error::Client`] unless `issuer` is
+    /// visible ASCII, of [`ISSUER_MAX`] at most.
+    pub fn new(c: &C, key: &Jwk<'k>, issuer: &'k str) -> Result<Self, Error> {
+        let secret = match key.key() {
+            npro_jose::jwk::Key::Oct(k) => k.bytes().len() >= 32,
+            npro_jose::jwk::Key::RsaPublic(_)
+            | npro_jose::jwk::Key::RsaPrivate(_)
+            | npro_jose::jwk::Key::EcPublic(_)
+            | npro_jose::jwk::Key::EcPrivate(_)
+            | npro_jose::jwk::Key::OkpPublic(_)
+            | npro_jose::jwk::Key::OkpPrivate(_) => false,
+        };
+        if !secret {
+            return Err(Error::Key(npro_jose::Error::Algorithm));
+        }
+        let visible = issuer.bytes().all(|b| matches!(b, 0x21..=0x7e));
+        if issuer.is_empty() || issuer.len() > ISSUER_MAX || !visible {
+            return Err(Error::Client);
+        }
+        let signer = Signer::new(c, key, Signing::Hs256).map_err(Error::Key)?;
+        Ok(Self { signer, issuer })
+    }
+
+    /// Whom it signs as.
+    #[must_use]
+    pub const fn issuer(&self) -> &'k str {
+        self.issuer
+    }
+
+    /// A session for `name`, made at `now` and ending at `exp`, that
+    /// grants each service of `grants` its level (`*` is every
+    /// service): the token, written to `out`, for
+    /// [`crate::Guard::plant`] to make a browser's.  [`MINTED_ROOM`] is
+    /// always room enough.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unusable`] with [`Claim::Sub`] unless `name` is one a
+    /// header can carry, [`SUB_MAX`] of printable ASCII at most;
+    /// [`Error::Service`] for a service's name that is not one;
+    /// [`Error::Grants`] for more than [`GRANTS_MAX`] of them;
+    /// [`Error::Key`] if the library will not sign;
+    /// [`Error::TooLong`] if `out` is too short.
+    pub fn session<'o>(
+        &self,
+        c: &C,
+        name: &str,
+        grants: &[(&str, Level)],
+        now: NumericDate,
+        exp: NumericDate,
+        out: &'o mut [u8],
+    ) -> Result<&'o str, Error> {
+        let printable = name.bytes().all(|b| matches!(b, 0x20..=0x7e));
+        if name.is_empty() || name.len() > SUB_MAX || !printable {
+            return Err(Error::Unusable(Claim::Sub));
+        }
+        if grants.len() > GRANTS_MAX {
+            return Err(Error::Grants);
+        }
+        let mut claims = [0u8; MINTED_MAX];
+        let mut digits = [0u8; 20];
+        let mut w = Out {
+            buf: &mut claims,
+            len: 0,
+        };
+        w.put(b"{\"iss\":\"")?;
+        quoted(&mut w, self.issuer)?;
+        w.put(b"\",\"pur\":\"")?;
+        w.put(PURPOSE.as_bytes())?;
+        w.put(b"\",\"sub\":\"")?;
+        quoted(&mut w, name)?;
+        w.put(b"\",\"iat\":")?;
+        w.put(decimal(now.secs(), &mut digits))?;
+        w.put(b",\"exp\":")?;
+        w.put(decimal(exp.secs(), &mut digits))?;
+        w.put(b",\"grants\":{")?;
+        for (i, (service, level)) in grants.iter().enumerate() {
+            let named = service.bytes().all(|b| matches!(b, 0x21..=0x7e));
+            if service.is_empty() || service.len() > SERVICE_MAX || !named {
+                return Err(Error::Service);
+            }
+            if i > 0 {
+                w.put(b",")?;
+            }
+            w.put(b"\"")?;
+            quoted(&mut w, service)?;
+            w.put(b"\":")?;
+            w.put(decimal(u64::from(level.get()), &mut digits))?;
+        }
+        w.put(b"}}")?;
+        let len = w.len;
+        let payload = claims.get(..len).ok_or(Error::TooLong)?;
+        let header = Header::new().with_typ("JWT");
+        let fits = jws::compact_len(&self.signer, &header, len).is_some_and(|n| n <= out.len());
+        if !fits {
+            return Err(Error::TooLong);
+        }
+        let n = jws::sign(c, &self.signer, &header, payload, out).map_err(Error::Key)?;
+        let out: &'o [u8] = out;
+        out.get(..n)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .ok_or(Error::TooLong)
     }
 }

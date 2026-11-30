@@ -1,17 +1,18 @@
 //! The login target: npro-login's reading of a request's cookies, of a
 //! session's claims, of a token request's answer, of a login come
-//! back and of what a page asks, and its guard with nothing to verify
-//! by.
+//! back, of what a page asks and of a provider's ID token, and its
+//! guard with nothing to verify by.
 
 use npro_gencrypto::NoCrypto;
 use npro_jose::jwk::{Jwk, Key, Oct};
 use npro_jose::jwt::NumericDate;
 use npro_json::Storage;
 use npro_login::flow::{self, Callback, Client, Sealing};
+use npro_login::openid::{self, Said};
 use npro_login::page::{self, Asks, LogsIn};
 use npro_login::{
-    Anonymous, Config, Guard, Level, Rule, Session, State, TOKEN_MAX, Verdict, Who, Why, Work,
-    cookie,
+    Anonymous, Config, Guard, Level, Rule, SUB_MAX, Session, State, TOKEN_MAX, Verdict, Who, Why,
+    Work, cookie,
 };
 
 use crate::targets::{control, finding};
@@ -119,16 +120,29 @@ fn claims(payload: &[u8], small: bool) {
     }
 }
 
-/// The auth server's answer to a token request: the same token
-/// whatever room there is for it, or refused, and never an empty one.
+/// One of the tokens of a token request's answer, read from it.
+type Reads =
+    for<'o> fn(&[u8], &'o mut [u8], Storage<&mut [u8]>) -> Result<&'o str, npro_login::Error>;
+
+/// The auth server's answer to a token request: of its access token,
+/// and of the ID token a provider's has, each the same token whatever
+/// room there is for it, or refused, and never an empty one.
 fn answer(json: &[u8], small: bool) {
+    let readers: [Reads; 2] = [flow::access_token, flow::id_token];
+    for reads in readers {
+        answered(json, small, reads);
+    }
+}
+
+/// [`answer`], for one of the answer's tokens.
+fn answered(json: &[u8], small: bool, reads: Reads) {
     let read = |room: usize, token: usize, names: usize| {
         let (mut out, mut token, mut names) = (vec![0u8; room], vec![0u8; token], vec![0u8; names]);
         let scratch = Storage {
             token: &mut token[..],
             names: &mut names[..],
         };
-        flow::access_token(json, &mut out, scratch).map(str::to_owned)
+        reads(json, &mut out, scratch).map(str::to_owned)
     };
     let all = json.len().max(16);
     let roomy = read(all, all, all.saturating_mul(4).max(64));
@@ -213,6 +227,65 @@ fn client(issuer: Issuer) -> Client<'static> {
         finding(TARGET, format_args!("a client is not one"));
     };
     client
+}
+
+/// A provider's ID token: the first line is the login's nonce, and the
+/// rest the token, or the JSON of its payload.  As a token, the key it
+/// names is one of its header's own, no longer than the token; with no
+/// library nothing verifies, so what its claims say is read of the
+/// payload as it is: the same whatever room the parser has, or
+/// refused, and an address is one a header can carry, in lower case.
+fn provided(data: &[u8], small: bool) {
+    let (nonce, rest) = match data.iter().position(|b| *b == b'\n') {
+        Some(at) => (
+            data.get(..at).unwrap_or_default(),
+            data.get(at.saturating_add(1)..).unwrap_or_default(),
+        ),
+        None => (&b""[..], data),
+    };
+    let nonce = core::str::from_utf8(nonce).unwrap_or("n");
+
+    let room = if small { 32 } else { rest.len().max(64) };
+    let (mut store, mut text, mut open) = (vec![0u8; room], vec![0u8; room], vec![0u8; 256]);
+    let for_header = Storage {
+        token: &mut text[..],
+        names: &mut open[..],
+    };
+    if let Ok(Some(kid)) = openid::kid(rest, &mut store, for_header) {
+        if kid.len() > rest.len() {
+            finding(TARGET, format_args!("a key's name of {} bytes", kid.len()));
+        }
+    }
+
+    let read = |token: usize, names: usize| {
+        let (mut token, mut names) = (vec![0u8; token], vec![0u8; names]);
+        let scratch = Storage {
+            token: &mut token[..],
+            names: &mut names[..],
+        };
+        Said::read(rest, nonce, "an-id", scratch)
+    };
+    let roomy = read(rest.len().max(16), rest.len().saturating_mul(4).max(64));
+    if let Ok(said) = &roomy {
+        if let Some(email) = said.email() {
+            let carried = email
+                .bytes()
+                .all(|b| matches!(b, 0x20..=0x7e) && !b.is_ascii_uppercase());
+            if email.is_empty() || email.len() > SUB_MAX || !carried {
+                finding(TARGET, format_args!("an address {email:?}"));
+            }
+        }
+    }
+    if small {
+        // with less room it says the same, or is refused
+        if let (Ok(tight), Ok(said)) = (read(16, 64), roomy) {
+            if tight != said {
+                finding(TARGET, format_args!("{tight:?} and {said:?}"));
+            }
+        }
+    } else if read(rest.len().max(16).saturating_mul(2), 4096) != roomy && rest.len() < 512 {
+        finding(TARGET, format_args!("read two ways with room for both"));
+    }
 }
 
 /// What a request asks of its guard, a line each: its path, and its
@@ -303,6 +376,7 @@ pub fn login(data: &[u8]) {
         1 => claims(rest, small),
         2 => answer(rest, small),
         3 => returned(rest, small),
-        _ => asks(rest, small),
+        4 => asks(rest, small),
+        _ => provided(rest, small),
     }
 }

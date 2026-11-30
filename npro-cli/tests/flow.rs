@@ -20,8 +20,8 @@ mod flow {
     use core::time::Duration;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,7 +29,7 @@ mod flow {
     use npro_cli::front::{
         App, Front, Logs, Service, Services, act, check, check_guards, check_logins,
     };
-    use npro_cli::login::{Gate, Guards, Login, Remote};
+    use npro_cli::login::{Gate, Guards, Login, OpenId, Remote};
     use npro_cli::policy;
     use npro_cli::runner::{Identities, Streams, bind};
     use npro_cli::tls;
@@ -40,6 +40,7 @@ mod flow {
     use npro_jose::jwa::Signing;
     use npro_jose::jwk::{Jwk, Kind, Part};
     use npro_jose::jws::{self, Header, Signer};
+    use npro_login::openid::Names;
     use npro_login::page;
     use npro_login::{Anonymous, Level, Rule};
     use npro_proxy::Upstream;
@@ -115,6 +116,14 @@ mod flow {
     /// connection accepted for each of `answers`, the request read
     /// whole and kept, and the answer sent back.  Then it is gone.
     fn auth_server(answers: Vec<(u16, String)>) -> (u16, thread::JoinHandle<Vec<String>>) {
+        auth_server_of(answers)
+    }
+
+    /// [`auth_server`], answering with each of `answers` as it comes:
+    /// from a channel, with what the test learns as it goes.
+    fn auth_server_of(
+        answers: impl IntoIterator<Item = (u16, String)> + Send + 'static,
+    ) -> (u16, thread::JoinHandle<Vec<String>>) {
         let config = ServerConfig::builder_with_provider(npro_aws_lc::provider())
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -210,14 +219,15 @@ mod flow {
     }
 
     /// The auth server at `port`, as a login is told of it.
-    fn remote(port: u16, ca: PathBuf) -> Remote {
+    fn remote(port: u16, ca: &Path) -> Remote {
         Remote {
-            auth: format!("https://localhost:{port}"),
-            client_id: "npro+test".to_owned(),
-            redirect: "https://localhost/oauth/callback".to_owned(),
             issuer: Some(format!("https://localhost:{port}")),
-            ca,
-            domain: None,
+            ..Remote::lws(
+                &format!("https://localhost:{port}/"),
+                "npro+test",
+                "https://localhost/oauth/callback",
+                ca,
+            )
         }
     }
 
@@ -401,7 +411,7 @@ mod flow {
             npro_login::Config::new("auth_session"),
         )
         .unwrap()
-        .with_remote("login", &remote(port, ca_file(&dir)))
+        .with_remote("login", &remote(port, &ca_file(&dir)))
         .unwrap();
         with_front(login, up, |addr| {
             // only a browser going somewhere is sent anywhere
@@ -497,7 +507,7 @@ mod flow {
             npro_login::Config::new("auth_session"),
         )
         .unwrap()
-        .with_remote("login", &remote(port, ca_file(&dir)))
+        .with_remote("login", &remote(port, &ca_file(&dir)))
         .unwrap();
         with_front(login, "127.0.0.1:1", |addr| {
             let (state, _, jar) = begun(addr, port, "/up/x");
@@ -591,7 +601,7 @@ mod flow {
             npro_login::Config::new("auth_session"),
         )
         .unwrap()
-        .with_remote("login", &remote(port, ca_file(&dir)))
+        .with_remote("login", &remote(port, &ca_file(&dir)))
         .unwrap();
         with_front(login, "127.0.0.1:1", |addr| {
             let (state, _, jar) = begun(addr, port, "/up/x");
@@ -655,7 +665,7 @@ mod flow {
             "login",
             &Remote {
                 domain: Some("example.test".to_owned()),
-                ..remote(port, ca_file(dir))
+                ..remote(port, &ca_file(dir))
             },
         )
         .unwrap()
@@ -894,12 +904,541 @@ mod flow {
                 "not an oauth2 client's details",
             ),
             (
-                full("https://auth.example", r#", "scope": "openid""#),
-                "scope",
+                full("https://auth.example", r#", "scopes": "openid""#),
+                "scopes",
+            ),
+            (
+                full("https://auth.example", r#", "scope": "a  b""#),
+                "not an oauth2 client's details",
+            ),
+            (
+                full("https://auth.example", r#", "token": "http://t.example/t""#),
+                "http://t.example/t: not https://host[:port][/path]",
+            ),
+            // what only someone else's provider has
+            (
+                full("https://auth.example", r#", "keys": "https://k.example/k""#),
+                "services.login.provider: required, and not given",
+            ),
+            (
+                full("https://auth.example", r#", "provider": "saml""#),
+                "services.login.provider: no \"saml\"; there is lws, openid",
             ),
         ] {
             let e = policy_of(&with(&members)).unwrap_err();
             assert!(e.contains(why), "{members}: {e}");
         }
+    }
+
+    #[test]
+    fn the_lws_auth_servers_endpoints_may_be_given_whole() {
+        let dir = scratch("policy-whole");
+        let public = key_file(&dir, &key());
+        let ca = ca_file(&dir).display().to_string();
+        let with = |members: &str| {
+            format!(
+                r#"{{"services": {{"login": {{"type": "login", "key": "{}"{members}}}}},
+                    "vhosts": {{"v": {{"routes": [{{"path": "/oauth/callback", "to": "login"}}]}}}}}}"#,
+                public.display()
+            )
+        };
+        // with no url they are under; and its client may have a scope
+        let whole = format!(
+            r#", "authorize": "https://a.example/authorize", "token": "https://t.example:8443/t",
+                "client-id": "npro", "redirect": "https://npro.example/cb", "scope": "a b",
+                "ca": "{ca}""#
+        );
+        let p = policy_of(&with(&whole)).unwrap();
+        let login = p.services.logins().next().unwrap();
+        let token = login.token().unwrap();
+        assert_eq!(
+            (token.address, token.host, token.path, token.authorization),
+            ("t.example:8443", "t.example", "/t", None)
+        );
+        assert!(login.keys().is_none());
+        let begun = login.begin("sai", b"/x").unwrap();
+        assert!(
+            begun
+                .location
+                .starts_with("https://a.example/authorize?client_id=npro&"),
+            "{}",
+            begun.location
+        );
+        assert!(
+            begun.location.ends_with("&service_name=sai&scope=a%20b"),
+            "{}",
+            begun.location
+        );
+    }
+
+    /// A policy whose login is by a provider, with `members` more.
+    fn by_a_provider(members: &str) -> String {
+        format!(
+            r#"{{"services": {{"login": {{"type": "login", "provider": "openid"{members}}}}},
+                "guards": {{"users": {{"by": "login", "service": "rtr", "min-grant": 1}}}},
+                "vhosts": {{"v": {{"routes": [{{"path": "/oauth/callback", "to": "login"}}]}}}}}}"#
+        )
+    }
+
+    /// A login's members for Google, as its discovery document has it,
+    /// with files in `dir`; and the path of the client's secret.
+    fn google(dir: &Scratch) -> (String, String) {
+        let ca = ca_file(dir).display().to_string();
+        let secret = dir.join("client.secret");
+        std::fs::write(&secret, "GOCSPX-abc\n").unwrap();
+        let secret = secret.display().to_string();
+        let members = format!(
+            r#", "issuer": "https://accounts.google.com",
+                "authorize": "https://accounts.google.com/o/oauth2/v2/auth",
+                "token": "https://oauth2.googleapis.com/token",
+                "keys": "https://www.googleapis.com/oauth2/v3/certs",
+                "client-id": "407408718192.apps.googleusercontent.com",
+                "client-secret": "{secret}",
+                "redirect": "https://npro.example/oauth/callback", "ca": "{ca}""#
+        );
+        (members, secret)
+    }
+
+    #[test]
+    fn the_policys_login_may_be_by_someone_elses_provider() {
+        let dir = scratch("policy-provider");
+        let (google, _) = google(&dir);
+        let with = by_a_provider;
+        let people = r#", "names": "email", "session": 28800, "leeway": 5,
+            "users": {"Andy@Example.com": {"*": 2}, "bob@example.com": {"rtr": 1}},
+            "everyone": {}"#;
+        let p = policy_of(&with(&format!("{google}{people}"))).unwrap();
+        let login = p.services.logins().next().unwrap();
+        let token = login.token().unwrap();
+        assert_eq!(
+            (token.address, token.host, token.path),
+            (
+                "oauth2.googleapis.com:443",
+                "oauth2.googleapis.com",
+                "/token"
+            )
+        );
+        assert!(
+            token
+                .authorization
+                .is_some_and(|a| a.starts_with(b"Basic "))
+        );
+        let keys = login.keys().unwrap();
+        assert_eq!(
+            (keys.address, keys.path, keys.authorization),
+            ("www.googleapis.com:443", "/oauth2/v3/certs", None)
+        );
+        // an address is asked for where people are named by theirs, and
+        // the lws auth server's own word is not sent
+        let begun = login.begin("rtr", b"/rtr/").unwrap();
+        let (asks, nonce) = begun.location.split_once("&nonce=").unwrap();
+        assert!(
+            asks.starts_with(
+                "https://accounts.google.com/o/oauth2/v2/auth\
+                 ?client_id=407408718192.apps.googleusercontent.com&"
+            ),
+            "{asks}"
+        );
+        assert!(
+            asks.ends_with("&response_type=code&scope=openid%20email"),
+            "{asks}"
+        );
+        assert_eq!(nonce.len(), 43);
+        // named by `sub`, nothing more than who they are is asked for
+        let by_sub = policy_of(&with(&google)).unwrap();
+        let asks_less = by_sub
+            .services
+            .logins()
+            .next()
+            .unwrap()
+            .begin("rtr", b"/")
+            .unwrap();
+        assert!(
+            asks_less.location.contains("&scope=openid&nonce="),
+            "{}",
+            asks_less.location
+        );
+    }
+
+    #[test]
+    fn a_provider_the_policy_cannot_have_is_refused() {
+        let dir = scratch("policy-no-provider");
+        let (google, secret) = google(&dir);
+        let with = by_a_provider;
+        for (members, why) in [
+            (
+                google.replace(r#""issuer": "https://accounts.google.com","#, ""),
+                "services.login.issuer: required, and not given",
+            ),
+            (
+                google.replace(
+                    r#""keys": "https://www.googleapis.com/oauth2/v3/certs","#,
+                    "",
+                ),
+                "services.login.keys: required, and not given",
+            ),
+            (
+                google.replace(
+                    "https://oauth2.googleapis.com/token",
+                    "https://t.example/t?x=1",
+                ),
+                "https://t.example/t?x=1: not https://host[:port][/path]",
+            ),
+            (
+                google.replace("https://www.googleapis.com/", "http://www.googleapis.com/"),
+                "not https://host[:port][/path]",
+            ),
+            (
+                format!(r#"{google}, "auth": "https://accounts.google.com""#),
+                "services.login.auth: nothing is declared under that name",
+            ),
+            (
+                format!(r#"{google}, "names": "phone""#),
+                "services.login.names: no \"phone\"; there is sub, email",
+            ),
+            (
+                format!(r#"{google}, "scope": "email profile""#),
+                "services.login.scope: expected a scope with openid in it",
+            ),
+            (
+                format!(r#"{google}, "users": {{"a\nb": {{"rtr": 1}}}}"#),
+                "what \"a\\nb\" is granted",
+            ),
+            (
+                format!(r#"{google}, "users": {{"andy": {{"a b": 1}}}}"#),
+                "what \"andy\" is granted: not a service's name",
+            ),
+            (
+                format!(r#"{google}, "everyone": {{"rtr": "1"}}"#),
+                "services.login.everyone.rtr: expected a number",
+            ),
+            (
+                format!(r#"{google}, "users": {{"andy": {{"rtr": 4294967296}}}}"#),
+                "services.login.users.andy.rtr: expected a grant's level",
+            ),
+            (
+                google.replace(&secret, "/nonexistent/secret"),
+                "/nonexistent/secret: ",
+            ),
+            (
+                // the key sessions are made with is a secret, and no
+                // provider's public key
+                format!(r#"{google}, "key": "{}""#, key_file(&dir, &key()).display()),
+                "the key sessions are made with",
+            ),
+        ] {
+            let e = policy_of(&with(&members)).unwrap_err();
+            assert!(e.contains(why), "{members}: {e}");
+        }
+        // a secret that is no secret: two lines of it
+        let two = dir.join("two.secret");
+        std::fs::write(&two, "a\nb\n").unwrap();
+        let e = policy_of(&with(&google.replace(&secret, &two.display().to_string()))).unwrap_err();
+        assert!(e.contains("not a client's secret"), "{e}");
+    }
+
+    /// The provider's issuer, as its ID tokens say it.
+    const PROVIDER: &str = "https://provider.example";
+
+    /// An RSA key, as a provider signs with, named `kid`.
+    fn provider_key(name: &'static str) -> Jwk<'static> {
+        let kind = Kind::Rsa(2048);
+        Jwk::generate(&AwsLc, kind, vec![0u8; kind.store_len()].leak())
+            .unwrap()
+            .with_kid(name)
+            .unwrap()
+    }
+
+    /// The set a provider publishes `keys` in, among what else such a
+    /// set may hold.
+    fn published(keys: &[&Jwk<'_>]) -> (u16, String) {
+        let mut set = String::from(
+            r#"{"keys":[{"kty":"future","kid":"k0"},{"kty":"oct","kid":"k2","k":"GawgguFyGrWKav7AX4VKUg"}"#,
+        );
+        for key in keys {
+            let mut out = vec![0u8; 2048];
+            let n = key.write(Part::Public, &mut out).unwrap();
+            set.push(',');
+            set.push_str(core::str::from_utf8(&out[..n]).unwrap());
+        }
+        set.push_str("]}");
+        (200, set)
+    }
+
+    /// The answer to a token request with an ID token for `email`, of
+    /// the login whose nonce is `nonce`, signed by `key`.
+    fn identified(key: &Jwk<'_>, email: &str, nonce: &str) -> (u16, String) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let exp = now.saturating_add(3600);
+        let claims = format!(
+            r#"{{"iss":"{PROVIDER}","azp":"npro+test","aud":"npro+test","sub":"110169484474386276334","email":"{email}","email_verified":true,"at_hash":"HK6E_P6Dh8Y93mRNtsDB1Q","nonce":"{nonce}","iat":{now},"exp":{exp}}}"#
+        );
+        let signer = Signer::new(&AwsLc, key, Signing::Rs256).unwrap();
+        let header = Header::new().with_typ("JWT").with_kid(key.kid().unwrap());
+        let mut out = vec![0u8; jws::compact_len(&signer, &header, claims.len()).unwrap()];
+        let n = jws::sign(&AwsLc, &signer, &header, claims.as_bytes(), &mut out).unwrap();
+        let id = core::str::from_utf8(&out[..n]).unwrap();
+        (
+            200,
+            format!(
+                r#"{{"access_token":"ya29.opaque","expires_in":3599,"scope":"openid email","token_type":"Bearer","id_token":"{id}"}}"#
+            ),
+        )
+    }
+
+    /// A login by the provider the test plays at `port`: its client
+    /// has a secret, and one address is granted the guarded service.
+    fn by_provider(port: u16, dir: &Scratch) -> Login {
+        let secret = dir.join("client.secret");
+        std::fs::write(&secret, "GOCSPX-s3cr3t/+\n").unwrap();
+        let remote = Remote {
+            authorize: format!("https://localhost:{port}/o/authorize"),
+            token: format!("https://localhost:{port}/token"),
+            client_id: "npro+test".to_owned(),
+            redirect: "https://localhost/oauth/callback".to_owned(),
+            issuer: None,
+            ca: ca_file(dir),
+            domain: None,
+            scope: Some("openid email".to_owned()),
+            secret: Some(secret),
+        };
+        let openid = OpenId {
+            issuer: PROVIDER.to_owned(),
+            keys: format!("https://localhost:{port}/certs"),
+            names: Names::Email,
+            leeway: 0,
+            users: vec![(
+                "andy@example.com".to_owned(),
+                vec![("sai".to_owned(), Level::new(1))],
+            )],
+            everyone: Some(Vec::new()),
+            session: Some(900),
+        };
+        Login::provided("login", None, "npro_session", &remote, openid).unwrap()
+    }
+
+    /// A login begun at `addr` by navigating to `path`, for a provider:
+    /// its `state`, its nonce, and the `Cookie` line that keeps it.
+    fn begun_for_provider(addr: SocketAddr, port: u16, path: &str) -> (String, String, String) {
+        let got = ask(addr, "GET", path, NAVIGATE);
+        assert!(got.starts_with("HTTP/1.1 302 "), "{got}");
+        let location = header(&got, "location");
+        let rest = location[0]
+            .strip_prefix(&format!(
+                "https://localhost:{port}/o/authorize?client_id=npro%2Btest\
+                 &redirect_uri=https%3A%2F%2Flocalhost%2Foauth%2Fcallback&state="
+            ))
+            .unwrap_or_else(|| panic!("{got}"));
+        let (state, rest) = rest.split_once("&code_challenge=").unwrap();
+        // a provider is asked who it is, and told nothing of the lws
+        // auth server's own
+        let (_, nonce) = rest
+            .split_once(
+                "&code_challenge_method=S256&response_type=code&scope=openid%20email&nonce=",
+            )
+            .unwrap_or_else(|| panic!("{got}"));
+        assert_eq!(nonce.len(), 43, "{got}");
+        let set = header(&got, "set-cookie");
+        let (kept, _) = set[0].split_once("; ").unwrap();
+        (
+            state.to_owned(),
+            nonce.to_owned(),
+            format!("Cookie: {kept}\r\n"),
+        )
+    }
+
+    /// What a provider answers a login with, given the login's nonce.
+    type Answers<'a> = dyn Fn(&str) -> Vec<(u16, String)> + 'a;
+
+    /// A login by the provider gone through at `addr`, from the
+    /// navigation to `path` to what the callback is answered: the
+    /// provider answers with what `answers` makes of the login's nonce.
+    fn gone_through(
+        addr: SocketAddr,
+        port: u16,
+        path: &str,
+        script: &mpsc::Sender<(u16, String)>,
+        answers: impl FnOnce(&str) -> Vec<(u16, String)>,
+    ) -> String {
+        let (state, nonce, jar) = begun_for_provider(addr, port, path);
+        for answer in answers(&nonce) {
+            script.send(answer).unwrap();
+        }
+        // a provider's callback: Google's has what was granted, and no
+        // `iss`
+        let back = format!("/oauth/callback?code=4%2F0Af&state={state}&scope=email+openid");
+        ask(addr, "GET", &back, &jar)
+    }
+
+    /// The session a login that landed was given: its cookie, and how
+    /// it is kept.
+    fn session_of(landed: &str) -> (String, String) {
+        assert!(landed.starts_with("HTTP/1.1 302 "), "{landed}");
+        let set = header(landed, "set-cookie");
+        assert_eq!(set.len(), 2, "{landed}");
+        let (planted, how) = set[0].split_once("; ").unwrap();
+        (planted.to_owned(), how.to_owned())
+    }
+
+    /// What the provider was asked, and that its client's secret went
+    /// to its token endpoint and nowhere else.
+    fn asked_as_a_client(asked: &[String], lines: &[&str]) {
+        let firsts: Vec<&str> = asked.iter().map(|r| r.lines().next().unwrap()).collect();
+        assert_eq!(firsts, lines);
+        let (head, form) = asked[0].split_once("\r\n\r\n").unwrap();
+        // "npro%2Btest:GOCSPX-s3cr3t%2F%2B"
+        assert!(
+            head.to_ascii_lowercase().contains(
+                "\r\nauthorization: basic bnbybyuyqnrlc3q6r09du1bylxmzy3izdcuyriuyqg==\r\n"
+            ),
+            "{head}"
+        );
+        assert!(form.contains("&code=4%2F0Af&code_verifier="), "{form}");
+        assert!(!form.contains("GOCSPX"), "{form}");
+        assert!(!asked[1].to_ascii_lowercase().contains("authorization"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, tls and threads: native runs keep it")]
+    fn someone_a_provider_names_gets_a_session_made_here() {
+        let (first, second) = (provider_key("k1"), provider_key("k2"));
+        let (script, answers) = mpsc::channel();
+        let (port, asked) = auth_server_of(answers);
+        let (up, origin) = origin(1);
+        let dir = scratch("provider");
+        with_front(by_provider(port, &dir), up, |addr| {
+            // the provider answers the code with who it was, and then,
+            // its key not being known here, is asked for its keys
+            let landed = gone_through(addr, port, "/up/x?a=1", &script, |nonce| {
+                vec![
+                    identified(&first, "Andy@Example.com", nonce),
+                    published(&[&first]),
+                ]
+            });
+            assert_eq!(header(&landed, "location"), ["/up/x?a=1"]);
+            // the session is one made here, and lasts as the policy
+            // says; nothing the provider sent is the browser's
+            let (planted, how) = session_of(&landed);
+            assert!(planted.starts_with("npro_session=eyJ"), "{planted}");
+            assert!(!landed.contains("ya29.opaque"), "{landed}");
+            assert_eq!(how, "Path=/; Max-Age=900; HttpOnly; Secure; SameSite=Lax");
+
+            // with it, the route is theirs, as who the provider named
+            let cookie = format!("Cookie: {planted}\r\n");
+            let served = ask(addr, "GET", "/up/x", &format!("{NAVIGATE}{cookie}"));
+            assert!(served.starts_with("HTTP/1.1 200 "), "{served}");
+            let status = ask(addr, "GET", "/up/.lws-login-status", &cookie);
+            assert!(
+                status.contains(r#""identity":"andy@example.com","grant_level":1,"has_grant":1"#),
+                "{status}"
+            );
+
+            // the next login is by a key now known: nothing is fetched.
+            // Whom the policy does not name is logged in, with no grant
+            let other = gone_through(addr, port, "/up/y", &script, |nonce| {
+                vec![identified(&first, "someone@else.example", nonce)]
+            });
+            let stranger = format!("{NAVIGATE}Cookie: {}\r\n", session_of(&other).0);
+            let refused = ask(addr, "GET", "/up/y", &stranger);
+            assert!(refused.starts_with("HTTP/1.1 403 "), "{refused}");
+
+            // the provider changes its key: its keys are fetched again
+            let rotated = gone_through(addr, port, "/up/z", &script, |nonce| {
+                vec![
+                    identified(&second, "andy@example.com", nonce),
+                    published(&[&first, &second]),
+                ]
+            });
+            assert_eq!(header(&rotated, "location"), ["/up/z"]);
+            session_of(&rotated);
+        });
+        drop(script);
+        asked_as_a_client(
+            &asked.join().unwrap(),
+            &[
+                "POST /token HTTP/1.1",
+                "GET /certs HTTP/1.1",
+                "POST /token HTTP/1.1",
+                "POST /token HTTP/1.1",
+                "GET /certs HTTP/1.1",
+            ],
+        );
+        let heads = origin.join().unwrap();
+        for told in [
+            "\r\nx-lws-login-sub: andy@example.com\r\n",
+            "\r\nx-lws-login-grant-level: 1\r\n",
+        ] {
+            assert!(heads[0].contains(told), "{}", heads[0]);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "sockets, tls and threads: native runs keep it")]
+    fn what_is_not_the_providers_word_is_no_session() {
+        let (known, unknown) = (provider_key("k1"), provider_key("k9"));
+        let (script, answers) = mpsc::channel();
+        let (port, asked) = auth_server_of(answers);
+        let (up, origin) = origin(0);
+        let dir = scratch("not-provider");
+        with_front(by_provider(port, &dir), up, |addr| {
+            let other = "n".repeat(43);
+            let cases: [(&str, &str, Box<Answers<'_>>); 5] = [
+                (
+                    "an ID token of another login",
+                    "502",
+                    Box::new(|_| {
+                        vec![
+                            identified(&known, "andy@example.com", &other),
+                            published(&[&known]),
+                        ]
+                    }),
+                ),
+                (
+                    // its keys are asked for, once, and have it not
+                    "one signed by a key the provider does not publish",
+                    "502",
+                    Box::new(|nonce| {
+                        vec![
+                            identified(&unknown, "andy@example.com", nonce),
+                            published(&[&known]),
+                        ]
+                    }),
+                ),
+                (
+                    "an oauth2 server that is no provider: no ID token",
+                    "502",
+                    Box::new(|_| vec![granted("opaque")]),
+                ),
+                (
+                    "a provider that will not have the code",
+                    "403",
+                    Box::new(|_| vec![(400, r#"{"error":"invalid_grant"}"#.to_owned())]),
+                ),
+                (
+                    "keys that cannot be had",
+                    "502",
+                    Box::new(|nonce| {
+                        vec![
+                            identified(&unknown, "andy@example.com", nonce),
+                            (503, String::new()),
+                        ]
+                    }),
+                ),
+            ];
+            for (what, status, theirs) in cases {
+                let got = gone_through(addr, port, "/up/x", &script, theirs);
+                assert!(
+                    got.starts_with(&format!("HTTP/1.1 {status} ")),
+                    "{what}: {got}"
+                );
+                assert_eq!(header(&got, "set-cookie").len(), 0, "{what}: {got}");
+            }
+        });
+        drop(script);
+        assert_eq!(asked.join().unwrap().len(), 8);
+        assert_eq!(origin.join().unwrap().len(), 0);
     }
 }

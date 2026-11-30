@@ -58,7 +58,7 @@ use npro_ss::ss::ClientTls;
 
 use crate::certdist::{self, Dist};
 use crate::counter::{self, Counter, Counting};
-use crate::login::{Begun, Exchange, Gate, Guards, Login};
+use crate::login::{self, Begun, Exchange, Gate, Guards, Keys, Landing, Login};
 use crate::random::ProviderRandom;
 use crate::runner::Streams;
 
@@ -526,22 +526,37 @@ impl Sending {
     }
 }
 
-/// The longest answer to a token request taken: the token, and as much
-/// again for what the auth server says beside it.
-const ANSWER_MAX: usize = TOKEN_MAX * 2;
+/// The longest answer to a token request taken: a provider's has an
+/// access token, an ID token and sometimes one to renew by, and what
+/// it says beside them.
+const ANSWER_MAX: usize = TOKEN_MAX * 4;
 
-/// A token being asked of an auth server, for a login come back.
+/// What is being asked of an auth server, for a login come back.
+#[derive(Debug)]
+enum Wanted {
+    /// The token the login's code is exchanged for.
+    Token,
+    /// A provider's keys, its ID token naming one not known here:
+    /// `answer` is the token request's, kept until they are.
+    Keys { answer: Vec<u8> },
+}
+
+/// Something being asked of an auth server, for a login come back.
 #[derive(Debug)]
 pub struct Asking {
     /// Whose auth server it is.
     login: &'static Login,
     /// The stream whose request waits on it.
     client: StreamId,
+    /// What is asked.
+    wanted: Wanted,
     /// The request's body, and how much of it has gone.
     form: Zeroizing<Vec<u8>>,
     sent: usize,
     /// Where the browser goes once it has its session.
     back: String,
+    /// The login's nonce, which a provider's ID token is to repeat.
+    nonce: Option<String>,
     /// The answer: its status, 0 until its head came, and its body.
     status: u16,
     answer: Vec<u8>,
@@ -563,10 +578,14 @@ impl Asking {
         }
     }
 
-    /// A piece of the answer's body: one longer than any token's
-    /// answer is no answer.
+    /// A piece of the answer's body: one longer than any answer to
+    /// what was asked is no answer.
     fn take(&mut self, data: &[u8]) {
-        if self.answer.len().saturating_add(data.len()) > ANSWER_MAX {
+        let most = match self.wanted {
+            Wanted::Token => ANSWER_MAX,
+            Wanted::Keys { .. } => login::KEYS_MAX,
+        };
+        if self.answer.len().saturating_add(data.len()) > most {
             self.status = 0;
         } else {
             self.answer.extend_from_slice(data);
@@ -971,54 +990,86 @@ fn exchange(
     login: &'static Login,
     exchange: Exchange,
 ) {
-    let Some(token) = login.token() else {
-        return status(ss, now, stream, 500);
+    let Exchange { form, back, nonce } = exchange;
+    ask(
+        ss,
+        now,
+        Asking {
+            login,
+            client: stream,
+            wanted: Wanted::Token,
+            form,
+            sent: 0,
+            back,
+            nonce,
+            status: 0,
+            answer: Vec::new(),
+        },
+    );
+}
+
+/// Asks an auth server what `asking` wants of it, over a stream of its
+/// own; the login's request waits on that stream, or is answered if
+/// the auth server cannot be asked.
+fn ask(ss: &mut Streams<'_, Front>, now: Instant, asking: Asking) {
+    let client = asking.client;
+    let at = match asking.wanted {
+        Wanted::Token => asking.login.token(),
+        Wanted::Keys { .. } => asking.login.keys(),
     };
-    let Exchange { form, back } = exchange;
+    let Some(at) = at else {
+        return status(ss, now, client, 500);
+    };
+    let mut headers: Vec<(&[u8], &[u8])> = vec![(b"accept", b"application/json")];
+    let (method, body): (&[u8], _) = match asking.wanted {
+        Wanted::Token => {
+            headers.push((b"content-type", b"application/x-www-form-urlencoded"));
+            let len = u64::try_from(asking.form.len()).unwrap_or(u64::MAX);
+            (b"POST", RequestBody::Length(len))
+        }
+        Wanted::Keys { .. } => (b"GET", RequestBody::None),
+    };
+    if let Some(authorization) = at.authorization {
+        headers.push((b"authorization", authorization));
+    }
     let request = Request {
-        method: b"POST",
-        path: token.path.as_bytes(),
-        host: Some(token.host.as_bytes()),
+        method,
+        path: at.path.as_bytes(),
+        host: Some(at.host.as_bytes()),
         origin: None,
         scheme: ClientScheme::Https,
         no_cache: false,
         connection: Connection::Close,
-        headers: &[
-            (b"content-type", b"application/x-www-form-urlencoded"),
-            (b"accept", b"application/json"),
-        ],
-        body: RequestBody::Length(u64::try_from(form.len()).unwrap_or(u64::MAX)),
+        headers: &headers,
+        body,
     };
     let tls = ClientTls {
-        server_name: token.host,
-        identity: Some(token.trust),
+        server_name: at.host,
+        identity: Some(at.trust),
     };
-    let asking = Asking {
-        login,
-        client: stream,
-        form,
-        sent: 0,
-        back,
-        status: 0,
-        answer: Vec::new(),
-    };
-    match ss.connect(token.address, Some(tls), request, Front::token(asking)) {
+    let address = at.address.to_owned();
+    let sends = matches!(body, RequestBody::Length(_));
+    match ss.connect(&address, Some(tls), request, Front::token(asking)) {
         Ok(asked) => {
-            // the form is there before the connection is
-            let _ = ss.request_tx(asked);
-            if let Ok(u) = ss.user(stream) {
+            // a form is there before the connection is
+            if sends {
+                let _ = ss.request_tx(asked);
+            }
+            if let Ok(u) = ss.user(client) {
                 u.state = State::Login(asked);
             }
         }
-        Err(_) => status(ss, now, stream, 502),
+        Err(_) => status(ss, now, client, 502),
     }
 }
 
 /// The auth server answered `asking`, on `stream`, or never will: the
 /// login's request, if it still waits, is sent on with its session, or
 /// told what became of it.  A token is a session only if it verifies
-/// as one: C plants what the auth server answered unread.
-fn landed(ss: &mut Streams<'_, Front>, now: Instant, stream: StreamId, asking: &Asking) {
+/// as one: C plants what the auth server answered unread.  A provider's
+/// ID token signed by a key not known here has its keys asked for
+/// first, once.
+fn landed(ss: &mut Streams<'_, Front>, now: Instant, stream: StreamId, asking: Asking) {
     let _ = ss.destroy(now, stream);
     match ss.user(asking.client) {
         Ok(Front {
@@ -1027,21 +1078,47 @@ fn landed(ss: &mut Streams<'_, Front>, now: Instant, stream: StreamId, asking: &
         }) if *asked == stream => {}
         Ok(_) | Err(_) => return,
     }
-    let session = match asking.status {
-        200 => asking.login.session(&asking.answer),
+    let login = asking.login;
+    let nonce = asking.nonce.as_deref();
+    let landing = match (&asking.wanted, asking.status) {
+        (Wanted::Token, 200) => login.landing(&asking.answer, nonce, Keys::Kept),
         // the auth server will not have the code
-        400..=499 => return status(ss, now, asking.client, 403),
-        _ => None,
+        (Wanted::Token, 400..=499) => return status(ss, now, asking.client, 403),
+        (Wanted::Keys { answer }, 200) => {
+            login.published(&asking.answer);
+            login.landing(answer, nonce, Keys::Fetched)
+        }
+        (Wanted::Token | Wanted::Keys { .. }, _) => Landing::Refused,
     };
-    match session {
-        Some(set) => sent_away(
+    match landing {
+        Landing::Session(set) => sent_away(
             ss,
             now,
             asking.client,
             &asking.back,
             &[&set, STATE_FORGOTTEN],
         ),
-        None => status(ss, now, asking.client, 502),
+        Landing::Keys => {
+            // the same asking, of its keys now, with the token
+            // request's answer kept for when they are here
+            let answer = asking.answer;
+            ask(
+                ss,
+                now,
+                Asking {
+                    wanted: Wanted::Keys { answer },
+                    form: Zeroizing::new(Vec::new()),
+                    sent: 0,
+                    status: 0,
+                    answer: Vec::new(),
+                    login,
+                    client: asking.client,
+                    back: asking.back,
+                    nonce: asking.nonce,
+                },
+            );
+        }
+        Landing::Refused => status(ss, now, asking.client, 502),
     }
 }
 
@@ -1789,7 +1866,7 @@ fn carry_out<'s>(
                 sent_away(ss, now, stream, &begun.location, &[&begun.set_cookie]);
             }
             Then::Exchange(login, came) => exchange(ss, now, stream, login, *came),
-            Then::Landed(asking) => landed(ss, now, stream, &asking),
+            Then::Landed(asking) => landed(ss, now, stream, *asking),
             Then::Destroy(other) => {
                 let _ = ss.destroy(now, other);
             }

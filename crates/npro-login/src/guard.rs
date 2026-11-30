@@ -80,7 +80,7 @@ impl State {
 
 /// A user's name, kept.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Sub {
+pub(crate) struct Sub {
     bytes: [u8; SUB_MAX],
     len: usize,
 }
@@ -88,7 +88,7 @@ struct Sub {
 impl Sub {
     /// `text`, if it is a name that can go in a header: printable
     /// ASCII, and no more of it than [`SUB_MAX`].
-    fn new(text: &str) -> Option<Self> {
+    pub(crate) fn new(text: &str) -> Option<Self> {
         let mut bytes = [0u8; SUB_MAX];
         if text.is_empty() || !text.bytes().all(|b| matches!(b, 0x20..=0x7e)) {
             return None;
@@ -102,7 +102,15 @@ impl Sub {
         })
     }
 
-    fn as_str(&self) -> &str {
+    /// `text` as [`Sub::new`] keeps it, with its letters in lower
+    /// case.
+    pub(crate) fn lowered(text: &str) -> Option<Self> {
+        let mut sub = Self::new(text)?;
+        sub.bytes.make_ascii_lowercase();
+        Some(sub)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
         // it was printable ASCII when it was kept
         self.bytes
             .get(..self.len)

@@ -4,7 +4,8 @@
 //!
 //! The sessions are signed here as the lws auth server signs them: its
 //! claims, by ES256 with a key made for the run, and by HS256 with a
-//! shared secret.
+//! shared secret.  A login by someone else's provider, whose word for
+//! who logged in is an ID token, is the suite's `openid` part.
 
 use npro_core::base64::url;
 use npro_gencrypto::{Crypto, Curve, HashAlg};
@@ -19,6 +20,8 @@ use npro_login::{
     Anonymous, Config, Guard, Level, ONWARD, Rule, SUB_MAX, State, TOKEN_MAX, TRIED_MAX, Verdict,
     Why, Work,
 };
+
+mod openid;
 
 /// When the suite's sessions are checked.
 const NOW: u64 = 1_800_000_000;
@@ -1008,9 +1011,9 @@ fn a_pages_status<C: Crypto>(c: &C, keys: &Keys<'_>, guard: &Guard<'_, C>) -> Ch
     )
 }
 
-/// Runs the suite on `c`, which must sign and verify by ES256 and
-/// HS256 and make keys for them, and for the flow have random, SHA-256
-/// and AES-256-GCM.
+/// Runs the suite on `c`, which must sign and verify by ES256, HS256
+/// and RS256 and make keys for them, and for the flow have random,
+/// SHA-256 and AES-256-GCM.
 ///
 /// # Errors
 ///
@@ -1048,5 +1051,5 @@ pub fn run<C: Crypto>(c: &C) -> Result<(), Failure> {
     for (check, tried) in checks {
         tried().map_err(|why| Failure { check, why })?;
     }
-    Ok(())
+    openid::run(c).map_err(|(check, why)| Failure { check, why })
 }

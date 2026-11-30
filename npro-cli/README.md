@@ -195,6 +195,77 @@ authority come after; nothing here stops them):
     which begin again.  The cookies are `Secure`: the site is to be
     served over tls.  docs/login.md is the design, and says what is
     still to come (revocation).
+
+    The lws auth server's two endpoints may be given whole in place of
+    `auth`, as `authorize` and `token`, for one that is not where C has
+    it.  `scope` is what a login asks leave for (RFC 6749 3.3), and
+    `client-secret` the file a client's secret is in, if it has one:
+    the token request then says who asks, by HTTP Basic (RFC 6749
+    2.3.1).  The lws auth server needs neither.
+
+    With `"provider": "openid"` the auth server is someone else's, an
+    OpenID Connect provider that knows who logs in and nothing of this
+    site: Google's, a Keycloak.
+
+    ```json
+    "login": { "type": "login", "provider": "openid",
+               "issuer": "https://accounts.google.com",
+               "authorize": "https://accounts.google.com/o/oauth2/v2/auth",
+               "token": "https://oauth2.googleapis.com/token",
+               "keys": "https://www.googleapis.com/oauth2/v3/certs",
+               "auth-issuer": "https://accounts.google.com",
+               "client-id": "….apps.googleusercontent.com",
+               "client-secret": "/etc/npro/google.secret",
+               "redirect": "https://example.com/oauth/callback",
+               "ca": "/etc/ssl/certs/ca-bundle.crt",
+               "names": "email", "session": 28800,
+               "users": { "andy@example.com": { "*": 2 },
+                          "bob@example.com": { "git": 1 } },
+               "everyone": {} }
+    ```
+
+    `issuer` is what its ID tokens' `iss` must be, exactly; `authorize`,
+    `token` and `keys` are the three urls its discovery document
+    (`<issuer>/.well-known/openid-configuration`) gives as
+    `authorization_endpoint`, `token_endpoint` and `jwks_uri`, which
+    npro does not fetch: they are written here.  `client-id`,
+    `client-secret`, `redirect`, `auth-issuer`, `ca` and `domain` are
+    as above.  `scope` is `openid`, or `openid email` where people are
+    named by their address, if not given; one given must have `openid`
+    in it.
+
+    What comes back from the provider is its *ID token*, saying who
+    logged in.  It is held to OpenID Connect Core 3.1.3.7: signed by
+    the key of the provider's that it names, by an algorithm that has a
+    public key (never by a secret); its `iss` the `issuer`, this client
+    its `aud` and its `azp`; not ended; and of this login, by the
+    `nonce` the login was begun with.  The provider's keys are fetched
+    from `keys` when a token names one not known, at most once for a
+    login, and are kept for an hour.  `leeway` is the seconds an ID
+    token is taken past its end.
+
+    The session is then made here, since the provider knows nothing of
+    what this site grants: a token of the lws auth server's shape, in
+    the cookie `cookie` (`npro_session` if not given), signed with a
+    secret made at start, so a restart ends every session, and a
+    navigation gets one again.  `key`, if given, is a file with that
+    secret instead (a JWK, `kty` `oct`, of 32 bytes or more), for
+    processes that share one.  It lasts `session` seconds, or as long
+    as the ID token did if not given.  `names` says which claim names
+    someone: `sub`, the provider's own name for them, often only a
+    number; or `email`, in lower case, taken only if the provider says
+    it has verified it (`email_verified`).  `users` is what each so
+    named is granted, a level by each service's name (`*` is every
+    service) as the `guards` ask; `everyone` is what anyone else the
+    provider vouches for is granted, and with none of either they are
+    logged in and granted nothing, 403 where a grant is asked.  What is
+    granted is in the session: taking it away takes effect when the
+    session ends.  What is behind a guard, and a page's status, see no
+    difference.
+
+    A login whose answer has no ID token that is the provider's word,
+    or whose keys cannot be had, is 502, and why is said to the log, at
+    `warn`.
 - **guards**: by name, what a route's `guard` asks before the route's
   service sees a request, C's `interceptor-path`: `by` a login;
   `service`, the name the auth server grants by; `min-grant`, the

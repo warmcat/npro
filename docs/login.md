@@ -6,6 +6,11 @@
 someone logged in at a remote lws auth server may reach.  It is built
 on [crypto.md](crypto.md)'s `npro-jose`, which is done.
 
+**Extended (2026-11-30)** to someone else's OpenID Connect provider
+("Someone else's provider"): built and tested here against a provider
+the tests play, with design calls that are **proposed, and Andy's to
+settle** ("Proposed").
+
 The C it replaces was read at `4ceb3415f`; where this says what C
 does, that is what its code does there.  **It is not a port of
 `lws-login`**: that was written some months ago and grew by accretion,
@@ -338,8 +343,145 @@ verifies and has no business holding what signs.  The key is not fetched
 from the auth server's `/api/.well-known/jwks.json` ("Decided"): a
 new key there is a new file here, and a restart.
 
+## Someone else's provider
+
+Everything above is the lws auth server's own dialect: its paths, a
+JWT access token that the client reads, `pur`, `grants`, a pinned key.
+None of that is oauth2's, and no other server speaks it.  So that npro
+is known to do what oauth2 and OpenID Connect ask of a client, and not
+only what one server of our own accepts, a login may be by someone
+else's provider: Google's is the one meant first (Andy, 2026-11-30).
+
+What the lws auth server does that a provider does not:
+
+| | the lws auth server | an OpenID provider (Google) |
+|---|---|---|
+| its endpoints | `/api/authorize`, `/api/token` under one url | three urls on three hosts, from its discovery document |
+| the client | public: PKCE alone | has a secret, sent with the token request, and PKCE |
+| asked for | nothing | `scope=openid …`, and a `nonce` |
+| the access token | a JWT, which is the session | opaque, for Google's own APIs, and nothing a client reads |
+| who logged in | the access token's `sub` | the **ID token**, a JWT for this client and this login |
+| signed by | one key, pinned | keys it changes when it likes, a JWK Set at `jwks_uri`, named by `kid` |
+| what they may do | `grants`, in the token | nothing: it knows who, not what this site grants |
+| the session's life | the token's | the client's to say |
+
+### What is the same
+
+The route is guarded and what it serves knows nothing of any of it;
+the guard begins the flow and takes it back at the one redirect uri;
+the code flow with PKCE (S256), `state`, and what a login begun must
+remember sealed in the browser's cookie; the token asked for over a
+client stream on tls verified by `ca`; the session a cookie holding a
+JWT the guard verifies on every request; the onward headers, the
+page's status, script and logout.  **`Guard::check` is not changed at
+all.**
+
+### What is added
+
+- **The flow** (`npro_login::flow`): `Client::with_scope`;
+  `Client::with_nonce`, a nonce made with the `state` and the verifier,
+  sealed with them, sent in the authorize url and given back by
+  `finish` (`Returned::nonce`); `basic`, the `Authorization` of a
+  client with a secret, HTTP Basic over the id and the secret each
+  form-encoded, which RFC 6749 2.3.1 has every server take;
+  `id_token`, beside `access_token`.  The lws auth server's
+  `service_name` is not sent to a provider.
+- **The ID token** (`npro_login::openid`), held to OpenID Connect Core
+  3.1.3.7 by `check`:
+  - signed by the key it names (`kid`), by an algorithm that has a
+    public key.  **One signed by HMAC is not taken**, whatever key is
+    offered: OpenID lets a provider sign with the client's secret, and
+    then the secret is something that forges logins;
+  - `iss` the provider's issuer, exactly;
+  - this client among its `aud`; its `azp` this client if it has one,
+    and it must have one if there are other audiences;
+  - not ended (`exp`), and saying when it was made (`iat`);
+  - its `nonce` the login's;
+  - naming someone: a `sub` always, and where people are named by
+    address, an `email` with `email_verified` true.  An address is
+    kept in lower case, and is one a header can carry (printable
+    ASCII, 127 at most), as a `sub` is.
+- **The provider's keys** are fetched, by the front, from the `keys`
+  url, when an ID token names a key not known here: at most once for a
+  login (a token whose key the provider's set, just fetched, has not,
+  is refused), and what was fetched is believed for an hour, so a key
+  the provider withdraws is taken for no longer.  A token that names
+  no key is verified by the set's one key for signatures, if it has
+  one and no more.
+- **The session is made here** (`npro_login::Minter`): a token of the
+  lws auth server's shape (`iss`, `pur: "sso"`, `sub`, `iat`, `exp`,
+  `grants`), signed by HS256 with a secret this process makes when it
+  starts, and verified by the same guard, with the same secret, held
+  to an `iss` that is this login's own (`npro:<name>`).  Nothing the
+  provider sent is planted in the browser.  What it grants is the
+  policy's: `users`, by name, and `everyone`.
+
+### The policy
+
+```json
+"login": { "type": "login", "provider": "openid",
+           "issuer": "https://accounts.google.com",
+           "authorize": "https://accounts.google.com/o/oauth2/v2/auth",
+           "token": "https://oauth2.googleapis.com/token",
+           "keys": "https://www.googleapis.com/oauth2/v3/certs",
+           "auth-issuer": "https://accounts.google.com",
+           "client-id": "….apps.googleusercontent.com",
+           "client-secret": "/etc/npro/google.secret",
+           "redirect": "https://npro.rs/oauth/callback",
+           "ca": "/etc/ssl/certs/ca-bundle.crt",
+           "names": "email", "session": 28800,
+           "users": { "andy@warmcat.com": { "*": 2 } },
+           "everyone": {} }
+```
+
+Those urls are Google's, as its discovery document had them on
+2026-11-30, which also says it takes `client_secret_basic`, S256, signs
+by RS256, and sends `iss` back with a code (so `auth-issuer` can be
+held to).  npro-cli/README.md says what each member is.  The lws auth
+server's login also takes `authorize` and `token` whole in place of
+`auth`, and `scope` and `client-secret`, since none of the four is a
+provider's alone.
+
+### Not done
+
+1. **No browser has gone round it, and Google has not been asked.**
+   It needs a client registered with Google (an id, a secret, and the
+   redirect uri of a host npro serves), which is Andy's to make.
+   Google's own keys, as published, are read and found by `kid` in a
+   test; its tokens have not been seen.
+2. **The discovery document is not fetched**: the three urls are
+   written in the policy.  Fetching it means a navigation with no
+   session waiting on a request out before it can be sent anywhere,
+   and trusting the urls it gives.
+3. **No renewal without a navigation**, as with the lws auth server:
+   a page open past its session finds its script's requests and its ws
+   refused until it is loaded again.  Here the session's life is the
+   policy's (`session`), so it can be made a working day; oauth's
+   refresh grant (Google's `access_type=offline`) is not used.
+4. **Logout ends the session here only**: the provider's own goes on,
+   and Login after Logout is answered at once.  OpenID's RP-initiated
+   logout (`end_session_endpoint`) is not used; Google has none.
+5. **What is granted is in the session**: taking a grant away, or a
+   user out, takes effect when their session ends, or at a restart
+   where the secret is made at start.
+6. A client that says who it is in the form (`client_secret_post`), or
+   by a signed assertion, is not offered: Basic is the one every
+   server must take.
+7. Names are an exact match: no rule by domain (Google's `hd`), group
+   or role.
+
 ## Tests
 
+- **A provider's login**, as the lws auth server's is tested: with no
+  library, a scope, Basic and an answer's ID token; over a backend
+  (the suite's `openid` part), the flow with its nonce, ID tokens
+  signed by RS256 and ES256 as Google writes them, each thing one is
+  held to refused as what it is, and a session made here taken by the
+  guard that has its secret and by no other; over real sockets
+  (`npro-cli/tests/flow.rs`), a provider the test plays on tls: a
+  login whose key is fetched, one by a key then known, one after the
+  provider changed its key, and what is not its word answered 502;
+  the policy; and the fuzz target reading an ID token's claims.
 - **The guard**, with no library, by `NoCrypto`, for everything short
   of the signature: cookies, claims, limits, what is refused and as
   what.  Its fuzz target: a cookie header and a request, the verdict
@@ -422,6 +564,11 @@ new key there is a new file here, and a restart.
    callback carried by hand; a browser round it, and npro.rs' routes,
    wait on its own client there.
 
+6. Someone else's provider.  *Built (2026-11-30)*, as "Someone else's
+   provider" says, in the crate, the suite, the fuzz target and
+   npro-cli; a browser round it, and Google itself, wait on a client
+   registered there.
+
 ## Asked of C
 
 For the lws auth server, found on the way; none stops stages 1 to 3.
@@ -454,6 +601,34 @@ For the lws auth server, found on the way; none stops stages 1 to 3.
   in `ca`.  Fetching would also want a verifier that owns its key, a
   guard whose keys can change, and an answer for a guard with no key
   yet.
+
+## Proposed
+
+For a provider, made while building it (2026-11-30) and **not yet
+settled with Andy**: each is how it is built now, and can be changed.
+
+1. **The session is made here, and nothing of the provider's is the
+   browser's.**  The other way is to plant the ID token as the cookie
+   and verify it on every request: then the guard needs the provider's
+   changing keys on every request, the session is an hour because
+   Google's token is, and there is nowhere for grants.
+2. **Grants are the policy's**, by name, baked into the session.
+   Looking them up on every request instead would make taking one
+   away immediate, at the cost of a guard that reads the policy's
+   table where it now reads only the token.
+3. **The provider's keys are fetched**, which "Decided" has not for
+   the lws auth server.  A provider's keys cannot be pinned: it
+   changes them.  The trust is then in its tls endpoint, by the CAs
+   in `ca`, which is what OpenID Connect itself rests on.  The lws
+   auth server's key stays pinned.
+4. **The secret sessions are signed with is made at start**, unless
+   `key` gives one: a restart ends every session, and a navigation
+   gets another without the user seeing it while the provider's own
+   session lasts.
+5. **The urls are written, not discovered** ("Not done", 2).
+6. **An ID token signed by HMAC is refused.**
+7. **A name is `sub` unless the policy says `email`**, and an address
+   only if verified.
 
 ## Open
 

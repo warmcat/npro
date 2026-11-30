@@ -16,6 +16,12 @@
 //! grant with PKCE, begun for whoever has none and finished when the
 //! auth server sends them back.
 //!
+//! The auth server may be someone else's, an `OpenID` Connect provider
+//! that knows who logs in and nothing of this site.  Then what comes
+//! back is its ID token, checked by [`openid`], and the session is one
+//! made here for whom it names ([`Minter`]), of the same shape, so the
+//! guard and what is behind it see no difference.
+//!
 //! Nothing here knows a socket or an http server, or which crypto
 //! library verifies: it is given what a request said and the time, and
 //! answers with a [`Verdict`].  Nothing allocates: the work is done in
@@ -60,6 +66,7 @@ pub mod cookie;
 mod error;
 pub mod flow;
 mod guard;
+pub mod openid;
 pub mod page;
 mod session;
 
@@ -68,4 +75,6 @@ pub use guard::{
     Anonymous, Config, Guard, ONWARD, Rule, SERVICE_MAX, State, TOKEN_MAX, TRIED_MAX, User,
     Verdict, Who, Why, Work,
 };
-pub use session::{Granted, Level, PURPOSE, SUB_MAX, Session};
+pub use session::{
+    GRANTS_MAX, Granted, ISSUER_MAX, Level, MINTED_ROOM, Minter, PURPOSE, SUB_MAX, Session,
+};
