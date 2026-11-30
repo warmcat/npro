@@ -1,65 +1,15 @@
-//! One stream of a server connection: C's child wsi, its h2 state, its
-//! credit each way, the storage the host lent it, and the transaction it
-//! carries.
+//! What a server's stream carries: its request's transaction and the
+//! answer composed for it, or a ws connection.
 
 use npro_core::time::Instant;
-use npro_h1::table::HeaderTable;
+use npro_h1::transaction;
 use npro_h1::transaction::{
     Body, RESERVED, Response, Settlement, StatusPage, Timeouts, Transaction, check_header,
 };
-use npro_h1::{Storage, transaction};
 
-use crate::frame::{ErrorCode, Flags, FrameType, HEADER_LEN, Header, Kind, StreamId};
-use crate::hpack::{EncodeError, Encoder};
-
-/// RFC 9113 5.1's stream states a server reaches, C's `lws_h2_states`:
-/// no stream is reserved, since the server pushes nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    /// Opened by the peer's HEADERS, its block not yet whole.
-    Idle,
-    /// Both sides may send.
-    Open,
-    /// The peer ended its side.
-    HalfClosedRemote,
-    /// We ended ours.
-    HalfClosedLocal,
-    /// Both ended, or it was reset.
-    Closed,
-}
-
-impl State {
-    /// Whether a frame of `kind` may arrive in this state: C's
-    /// `http2_rx_validity[]`, which takes some the RFC does not, and
-    /// refuses some it allows, deliberately (port-plan, phase 2).
-    #[must_use]
-    pub const fn takes(self, kind: FrameType) -> bool {
-        use FrameType as F;
-        match self {
-            Self::Idle => matches!(
-                kind,
-                F::Settings | F::Priority | F::Headers | F::Continuation
-            ),
-            Self::Open | Self::HalfClosedLocal => matches!(
-                kind,
-                F::Data
-                    | F::Headers
-                    | F::Priority
-                    | F::RstStream
-                    | F::Settings
-                    | F::PushPromise
-                    | F::Ping
-                    | F::Goaway
-                    | F::WindowUpdate
-                    | F::Continuation
-            ),
-            Self::HalfClosedRemote | Self::Closed => matches!(
-                kind,
-                F::Settings | F::WindowUpdate | F::Priority | F::RstStream
-            ),
-        }
-    }
-}
+use crate::conn::stream::State;
+use crate::frame::{ErrorCode, StreamId};
+use crate::hpack::EncodeError;
 
 /// Why a response cannot be composed on a stream.
 pub use npro_h1::transaction::RespondError;
@@ -111,93 +61,39 @@ pub struct Closed {
     pub told: bool,
 }
 
-/// A stream of the connection.
-#[derive(Clone, Debug)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "C's per-stream flags, each a fact of its own that no state implies: the peer's END_STREAM, the block's END_HEADERS, our END_STREAM, our RST_STREAM, the request told, a ws handshake refused"
-)]
-pub(super) struct Stream<S> {
-    pub(super) sid: StreamId,
-    pub(super) state: State,
-    /// The peer's `END_STREAM` was taken: C's `END_STREAM`, the one source
-    /// of "the peer closed its side".
-    pub(super) peer_ended: bool,
-    /// The request's block is whole.
-    pub(super) end_headers: bool,
-    /// Our `END_STREAM` has been written.
-    pub(super) we_ended: bool,
-    /// Our `RST_STREAM` for it is queued or sent.
-    pub(super) rst_queued: bool,
-    /// Our credit to send on it.
-    pub(super) tx_cr: i64,
-    /// What we gave the peer to send on it.
-    pub(super) peer_cr_est: i64,
-    /// Its request's headers.
-    pub(super) table: HeaderTable<S>,
-    /// Its composed frames, and a status page's body after them.
-    out: S,
-    out_len: usize,
-    out_sent: usize,
-    own: OwnPayload,
+/// What a server keeps of a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Serving {
     pub(super) phase: Phase,
-    /// Bytes written for it.
-    pub(super) sent: u64,
+    own: OwnPayload,
     pub(super) answered: Option<u16>,
     /// The request was given to the application.
     pub(super) told: bool,
-    pub(super) peer_rst: Option<u32>,
     /// Its extended CONNECT was refused, or could not be carried: the
     /// close path resets it with `REFUSED_STREAM`, as C's does for a ws
     /// handshake that failed.
     #[cfg(feature = "ws")]
     pub(super) ws_refused: bool,
-    /// It is over, and its storage is to be taken.
-    pub(super) done: Option<Closed>,
 }
 
-impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
-    pub(super) const fn new(
-        sid: StreamId,
-        state: State,
-        table: HeaderTable<S>,
-        out: S,
-        tx_cr: i64,
-        peer_cr_est: i64,
-    ) -> Self {
+impl Serving {
+    /// A stream whose request's block is still to come.
+    pub(super) const fn new() -> Self {
         Self {
-            sid,
-            state,
-            peer_ended: false,
-            end_headers: false,
-            we_ended: false,
-            rst_queued: false,
-            tx_cr,
-            peer_cr_est,
-            table,
-            out,
-            out_len: 0,
-            out_sent: 0,
-            own: OwnPayload::None,
             phase: Phase::Headers,
-            sent: 0,
+            own: OwnPayload::None,
             answered: None,
             told: false,
-            peer_rst: None,
             #[cfg(feature = "ws")]
             ws_refused: false,
-            done: None,
         }
     }
+}
 
-    /// The storage back, the stream being done with.
-    pub(super) fn into_storage(self) -> Storage<S> {
-        Storage {
-            table: self.table.into_storage(),
-            out: self.out,
-        }
-    }
+/// A stream of a server's connection.
+pub(super) type Stream<S> = crate::conn::stream::Stream<S, Serving>;
 
+impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
     /// Whether it holds storage while still waiting on the peer: what
     /// C's `lws_mux_ah_cap_reached()` counts.
     pub(super) const fn waits_on_peer(&self) -> bool {
@@ -206,7 +102,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
 
     /// The transaction, if a request is in hand.
     pub(super) const fn txn(&self) -> Option<&Transaction<()>> {
-        match &self.phase {
+        match &self.role.phase {
             Phase::Http { txn, .. } => Some(txn),
             Phase::Headers => None,
             #[cfg(feature = "ws")]
@@ -215,7 +111,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
     }
 
     pub(super) const fn txn_mut(&mut self) -> Option<&mut Transaction<()>> {
-        match &mut self.phase {
+        match &mut self.role.phase {
             Phase::Http { txn, .. } => Some(txn),
             Phase::Headers => None,
             #[cfg(feature = "ws")]
@@ -226,36 +122,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
     /// Whether the stream has composed frames, or its own payload, still
     /// to write.
     pub(super) const fn has_own(&self) -> bool {
-        self.out_sent < self.out_len || !matches!(self.own, OwnPayload::None)
-    }
-
-    /// Whether composed frames are still to go, before anything else of
-    /// the stream's.
-    pub(super) const fn frames_pending(&self) -> bool {
-        self.out_sent < self.out_len
-    }
-
-    /// Writes what is left of the composed frames into `room`: how much.
-    pub(super) fn drain_frames(&mut self, room: &mut [u8]) -> usize {
-        let rest = self
-            .out
-            .as_ref()
-            .get(self.out_sent..self.out_len)
-            .unwrap_or_default();
-        let n = rest.len().min(room.len());
-        if let (Some(d), Some(s)) = (room.get_mut(..n), rest.get(..n)) {
-            d.copy_from_slice(s);
-        }
-        self.out_sent = self.out_sent.saturating_add(n);
-        self.sent = self
-            .sent
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        n
+        self.out_sent < self.out_len || !matches!(self.role.own, OwnPayload::None)
     }
 
     /// The stream's own payload still to go, if any: how much.
     pub(super) const fn own_payload_left(&self) -> usize {
-        match self.own {
+        match self.role.own {
             OwnPayload::None => 0,
             OwnPayload::Page { at, end } => end.saturating_sub(at),
         }
@@ -264,7 +136,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
     /// Copies up to `n` bytes of the stream's own payload into `room`,
     /// taking them: how many.
     pub(super) fn take_own_payload(&mut self, room: &mut [u8]) -> usize {
-        let OwnPayload::Page { at, end } = self.own else {
+        let OwnPayload::Page { at, end } = self.role.own else {
             return 0;
         };
         let piece = self.out.as_ref().get(at..end).unwrap_or_default();
@@ -273,7 +145,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
             d.copy_from_slice(s);
         }
         let at = at.saturating_add(n);
-        self.own = if at >= end {
+        self.role.own = if at >= end {
             OwnPayload::None
         } else {
             OwnPayload::Page { at, end }
@@ -281,42 +153,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         n
     }
 
-    /// Composes a header block with `f` into the stream's storage, framed
-    /// as HEADERS and what CONTINUATION it needs under `max_frame`, with
-    /// `END_STREAM` on the HEADERS if `end_stream`; `after` bytes are left
-    /// free after the frames for the stream's own payload.  All or
-    /// nothing: on an error the storage holds nothing.
-    fn compose(
-        &mut self,
-        max_frame: u32,
-        end_stream: bool,
-        f: impl FnOnce(&mut Encoder<'_>) -> Result<(), EncodeError>,
-    ) -> Result<usize, RespondError> {
-        self.out_len = 0;
-        self.out_sent = 0;
-        self.own = OwnPayload::None;
-        let out = self.out.as_mut();
-        let block_len = {
-            let room = out.get_mut(HEADER_LEN..).ok_or(RespondError::TooLong)?;
-            let mut e = Encoder::new(room);
-            f(&mut e).map_err(|err| match err {
-                EncodeError::TooSmall => RespondError::TooLong,
-                EncodeError::Name => RespondError::Header(transaction::HeaderRefused::Name),
-                EncodeError::Value | EncodeError::DuplicatePseudo => {
-                    RespondError::Header(transaction::HeaderRefused::Value)
-                }
-            })?;
-            e.len()
-        };
-        let total = frame_block(out, block_len, max_frame, self.sid, end_stream)?;
-        self.out_len = total;
-        Ok(total)
-    }
-
     /// Answers the request with `r`: the HEADERS, `END_STREAM` on them if
     /// nothing is owed.
     pub(super) fn respond(&mut self, r: &Response<'_>, max_frame: u32) -> Result<(), RespondError> {
-        let Phase::Http { txn, .. } = &self.phase else {
+        let Phase::Http { txn, .. } = &self.role.phase else {
             return Err(RespondError::NotNow);
         };
         if !txn.is_awaiting_answer() {
@@ -327,6 +167,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         }
         let bodiless = r.is_bodiless() || txn.is_head();
         let owed_nothing = bodiless || r.content_length == Some(0);
+        self.role.own = OwnPayload::None;
         self.compose(max_frame, owed_nothing, |e| {
             e.status(r.status)?;
             if let Some(ct) = r.content_type {
@@ -341,11 +182,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
             }
             Ok(())
         })?;
-        let Phase::Http { txn: t, .. } = &mut self.phase else {
+        let Phase::Http { txn: t, .. } = &mut self.role.phase else {
             return Err(RespondError::NotNow);
         };
         t.respond(r)?;
-        self.answered = Some(r.status);
+        self.role.answered = Some(r.status);
         Ok(())
     }
 
@@ -359,7 +200,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         headers: &[(&[u8], &[u8])],
         max_frame: u32,
     ) -> Result<(), RespondError> {
-        let Phase::Http { txn, .. } = &self.phase else {
+        let Phase::Http { txn, .. } = &self.role.phase else {
             return Err(RespondError::NotNow);
         };
         if !txn.is_awaiting_answer() {
@@ -371,6 +212,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         let head_only = txn.is_head();
         let page = StatusPage::new(code, text);
         let page_len = page.len().ok_or(RespondError::TooLong)?;
+        self.role.own = OwnPayload::None;
         let frames = self.compose(max_frame, head_only, |e| {
             e.status(code)?;
             e.header(b"content-type", b"text/html")?;
@@ -394,13 +236,13 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
                 self.out_len = 0;
                 return Err(RespondError::TooLong);
             }
-            self.own = OwnPayload::Page { at: frames, end };
+            self.role.own = OwnPayload::Page { at: frames, end };
         }
-        let Phase::Http { txn: t, .. } = &mut self.phase else {
+        let Phase::Http { txn: t, .. } = &mut self.role.phase else {
             return Err(RespondError::NotNow);
         };
         t.answered_whole()?;
-        self.answered = Some(code);
+        self.role.answered = Some(code);
         Ok(())
     }
 
@@ -413,7 +255,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         headers: &[(&[u8], &[u8])],
         max_frame: u32,
     ) -> Result<(), RespondError> {
-        let Phase::Http { txn, .. } = &self.phase else {
+        let Phase::Http { txn, .. } = &self.role.phase else {
             return Err(RespondError::NotNow);
         };
         if !txn.is_awaiting_answer() {
@@ -423,6 +265,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         for (name, value) in headers {
             check_header(name, value, &RESERVED).map_err(RespondError::Header)?;
         }
+        self.role.own = OwnPayload::None;
         self.compose(max_frame, true, |e| {
             e.status(code)?;
             e.header(b"location", location)?;
@@ -433,11 +276,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
             }
             Ok(())
         })?;
-        let Phase::Http { txn: t, .. } = &mut self.phase else {
+        let Phase::Http { txn: t, .. } = &mut self.role.phase else {
             return Err(RespondError::NotNow);
         };
         t.answered_whole()?;
-        self.answered = Some(code);
+        self.role.answered = Some(code);
         Ok(())
     }
 
@@ -451,6 +294,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         extensions: Option<&[u8]>,
         max_frame: u32,
     ) -> Result<(), RespondError> {
+        self.role.own = OwnPayload::None;
         self.compose(max_frame, false, |e| {
             e.status(200)?;
             if let Some(p) = protocol {
@@ -461,15 +305,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
             }
             Ok(())
         })?;
-        self.answered = Some(200);
-        self.told = true;
+        self.role.answered = Some(200);
+        self.role.told = true;
         Ok(())
     }
 
     /// Whether the transaction is over and the stream has nothing more of
     /// its own to write: see [`Settlement`].
     pub(super) const fn settlement(&self) -> Settlement {
-        match self.phase {
+        match self.role.phase {
             // the END_STREAM that ends it is still to go
             Phase::Http { end_due: true, .. } => Settlement::NotYet,
             Phase::Http { txn, .. } if !self.has_own() => txn.answer_settlement(),
@@ -505,91 +349,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Stream<S> {
         now: Instant,
         t: &Timeouts,
     ) {
-        if let Phase::Http { txn, .. } = &mut self.phase {
+        if let Phase::Http { txn, .. } = &mut self.role.phase {
             txn.body_taken(body, consumed, now, t);
         }
     }
-
-    /// The stream's end, as far as it is known now.
-    pub(super) const fn closed(&self, by_peer: Option<u32>) -> Closed {
-        Closed {
-            stream: self.sid,
-            by_peer,
-            answered: self.answered,
-            sent: self.sent,
-            told: self.told,
-        }
-    }
-}
-
-/// Frames a header block of `block_len` bytes lying at `out[HEADER_LEN..]`
-/// in place: a HEADERS of at most `max_frame` bytes with `END_HEADERS` if
-/// it is all, else CONTINUATION frames after it, each needing its own
-/// header, for which the later pieces are moved up.  Returns the frames'
-/// total length.
-fn frame_block(
-    out: &mut [u8],
-    block_len: usize,
-    max_frame: u32,
-    sid: StreamId,
-    end_stream: bool,
-) -> Result<usize, RespondError> {
-    let max = usize::try_from(max_frame).map_err(|_| RespondError::TooLong)?;
-    if max == 0 {
-        return Err(RespondError::TooLong);
-    }
-    // how many frames, and the last piece's length
-    let frames = block_len.div_ceil(max).max(1);
-    let total = frames
-        .checked_mul(HEADER_LEN)
-        .and_then(|h| h.checked_add(block_len))
-        .ok_or(RespondError::TooLong)?;
-    if total > out.len() {
-        return Err(RespondError::TooLong);
-    }
-    // move the later pieces up, last first, so none is overwritten
-    for i in (1..frames).rev() {
-        let src = HEADER_LEN
-            .checked_add(i.checked_mul(max).ok_or(RespondError::TooLong)?)
-            .ok_or(RespondError::TooLong)?;
-        let len = block_len.saturating_sub(i.saturating_mul(max)).min(max);
-        let dst = src
-            .checked_add(i.checked_mul(HEADER_LEN).ok_or(RespondError::TooLong)?)
-            .ok_or(RespondError::TooLong)?;
-        let src_end = src.checked_add(len).ok_or(RespondError::TooLong)?;
-        if src_end > out.len() || dst.checked_add(len).is_none_or(|e| e > out.len()) {
-            return Err(RespondError::TooLong);
-        }
-        out.copy_within(src..src_end, dst);
-    }
-    for i in 0..frames {
-        let at = i
-            .checked_mul(max.saturating_add(HEADER_LEN))
-            .ok_or(RespondError::TooLong)?;
-        let len = block_len.saturating_sub(i.saturating_mul(max)).min(max);
-        let last = i.saturating_add(1) == frames;
-        let mut flags = Flags::NONE;
-        if last {
-            flags = flags | Flags::END_HEADERS;
-        }
-        if i == 0 && end_stream {
-            flags = flags | Flags::END_STREAM;
-        }
-        let kind = if i == 0 {
-            FrameType::Headers
-        } else {
-            FrameType::Continuation
-        };
-        let hdr = Header {
-            length: u32::try_from(len).map_err(|_| RespondError::TooLong)?,
-            kind: Kind::Known(kind),
-            flags,
-            stream: sid,
-        };
-        hdr.write(out.get_mut(at..).ok_or(RespondError::TooLong)?)
-            .map_err(|_| RespondError::TooLong)?;
-    }
-    Ok(total)
 }
 
 /// The least storage a stream's `out` may have, for the status pages the
@@ -620,23 +383,6 @@ pub(super) const fn close_rst(
     None
 }
 
-/// A DATA frame's header for `len` payload bytes on `sid`, `END_STREAM` if
-/// `end`.
-pub(super) fn data_header(out: &mut [u8], sid: StreamId, len: usize, end: bool) -> bool {
-    let Ok(length) = u32::try_from(len) else {
-        return false;
-    };
-    let flags = if end { Flags::END_STREAM } else { Flags::NONE };
-    Header {
-        length,
-        kind: Kind::Known(FrameType::Data),
-        flags,
-        stream: sid,
-    }
-    .write(out)
-    .is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -645,7 +391,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
     use npro_core::time::Instant;
-    use npro_h1::table::DEFAULT_CAPACITY;
+    use npro_h1::table::{DEFAULT_CAPACITY, HeaderTable};
 
     const T0: Instant = Instant::from_micros(1_000_000);
 
@@ -658,8 +404,9 @@ mod tests {
             vec![0u8; 1024],
             65535,
             0,
+            Serving::new(),
         );
-        s.phase = Phase::Http {
+        s.role.phase = Phase::Http {
             txn: Transaction::new(Body::Over, false, T0, &Timeouts::DEFAULT),
             budget: 0,
             end_due: false,
@@ -686,33 +433,7 @@ mod tests {
         assert_eq!(s.take_own_payload(&mut piece), 90);
         assert_eq!(s.own_payload_left(), 0);
         assert_eq!(s.settlement(), Settlement::Done);
-        assert_eq!(s.answered, Some(431));
-    }
-
-    #[test]
-    fn a_block_over_the_peers_frame_size_is_continued() {
-        let mut out = vec![0u8; 64];
-        // a block of 10 bytes, framed at 4
-        for (i, b) in out[HEADER_LEN..HEADER_LEN + 10].iter_mut().enumerate() {
-            *b = u8::try_from(i).unwrap();
-        }
-        let total = frame_block(&mut out, 10, 4, StreamId::new(3).unwrap(), true).unwrap();
-        assert_eq!(total, 3 * 9 + 10);
-        assert_eq!(&out[..13], [0, 0, 4, 1, 1, 0, 0, 0, 3, 0, 1, 2, 3]);
-        assert_eq!(&out[13..26], [0, 0, 4, 9, 0, 0, 0, 0, 3, 4, 5, 6, 7]);
-        assert_eq!(&out[26..37], [0, 0, 2, 9, 4, 0, 0, 0, 3, 8, 9]);
-        // no room for the extra headers
-        let mut small = vec![0u8; 9 + 10 + 8];
-        assert_eq!(
-            frame_block(&mut small, 10, 4, StreamId::new(3).unwrap(), false),
-            Err(RespondError::TooLong)
-        );
-        // an empty block is one empty HEADERS
-        let mut empty = vec![0u8; 16];
-        assert_eq!(
-            frame_block(&mut empty, 0, 4, StreamId::new(3).unwrap(), false),
-            Ok(9)
-        );
+        assert_eq!(s.role.answered, Some(431));
     }
 
     #[test]
@@ -744,7 +465,7 @@ mod tests {
         assert_eq!(room[4], 5);
         assert!(m > 9);
         let mut head = stream();
-        if let Phase::Http { txn, .. } = &mut head.phase {
+        if let Phase::Http { txn, .. } = &mut head.role.phase {
             *txn = Transaction::new(Body::Over, true, T0, &Timeouts::DEFAULT);
         }
         head.respond(&r, 16384).unwrap();

@@ -1570,13 +1570,27 @@ What they pin, byte for byte:
    done"), on purpose: a request whose HEADERS did not end the stream
    would otherwise never close.  On a stream both sides ended it says
    nothing a peer needs, and peers take it.
-2. **Where the client lives (proposed: `npro_h2::client::Client<S>`,
-   beside `server`).**  The same frame, settings, hpack and pps pieces,
-   the same eight held streams, the same lent header storage; the
-   request encoder is new (the encoder there writes responses, `:status`
-   first), and so is a response's decoding into the stream's table.
-   The connection's states are C's: awaiting the peer's SETTINGS,
-   established, and `Idling { until }` for the kept-warm wait.
+2. **Where the client lives: `npro_h2::client::Client<S>`, beside
+   `server`, both over one frame engine** (Andy, 2026-11-30: "unify the
+   frame engine properly between client and server", h3 needing the
+   same thought later).  C has one `lws_h2_parser()` with the role asked
+   where the ends differ, and the port has `npro_h2::conn::Conn<S, R>`
+   (private): the frames, SETTINGS, header blocks and CONTINUATIONs,
+   flow control, the queued sends, each stream's h2 state and the ws a
+   stream carries, with `R` the end it is.  A role is two traits:
+   `Role`, what it keeps of the connection and of a stream, and
+   `Hooks<S>`, a function for each point where C asks
+   `lwsi_role_client()`: a HEADERS on a stream or none, a whole block,
+   a piece of body, either side's END_STREAM, what a stream owes and
+   writes, when the connection is idle.  `Server<S>` is a facade over
+   `Conn<S, AsServer>` and its public API did not change; `Client<S>` is
+   the same over the client's role.  *Built for the server
+   (2026-11-30)*: the split changed no behaviour, the server's unit
+   tests, its six transcripts and the driver and ss replays passing
+   untouched; only the log target of what the frames have to say moved,
+   `npro_h2::server` to `npro_h2::conn`.  The encoder already writes any
+   pseudo-header, so a request's block needs nothing new; a response's
+   decoding into the stream's table is the role's.
 3. **A join and a redirect belong to npro-ss (proposed).**  npro-h2's
    client only opens the next stream when asked; that a request is for
    the same place as a kept-warm connection, and that a 301 is followed,

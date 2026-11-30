@@ -10,6 +10,7 @@ use npro_h1::head::{Config as HeadConfig, Head, Side};
 use npro_h1::server::NoPayload;
 
 use super::*;
+use crate::frame::FrameType;
 
 const T0: Instant = Instant::from_micros(1_000_000);
 

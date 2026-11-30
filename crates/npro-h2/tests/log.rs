@@ -128,8 +128,12 @@ mod log {
         )
     }
 
+    // what a server says of its requests and its waits
     const WARN: &str = "W npro_h2::server: [conn 3.1] ";
     const DEBUG: &str = "D npro_h2::server: [conn 3.1] ";
+    // what the connection says of the frames, whichever end it is
+    const CONN_WARN: &str = "W npro_h2::conn: [conn 3.1] ";
+    const CONN_DEBUG: &str = "D npro_h2::conn: [conn 3.1] ";
 
     #[test]
     fn what_ends_the_connection_is_said_with_its_code_and_what_it_was() {
@@ -139,7 +143,7 @@ mod log {
         assert_eq!(
             SAID.take(),
             [format!(
-                "{WARN}what came is not the h2 preface: closing, with no GOAWAY"
+                "{CONN_WARN}what came is not the h2 preface: closing, with no GOAWAY"
             )]
         );
         assert_eq!(not_h2.close(), Some(Close::Shutdown));
@@ -152,7 +156,7 @@ mod log {
         assert_eq!(
             SAID.take(),
             [format!(
-                "{WARN}ending the connection with a GOAWAY, PROTOCOL_ERROR: Zero length window update"
+                "{CONN_WARN}ending the connection with a GOAWAY, PROTOCOL_ERROR: Zero length window update"
             )]
         );
 
@@ -164,7 +168,7 @@ mod log {
         assert_eq!(
             SAID.take(),
             [format!(
-                "{DEBUG}the peer ended the connection with a GOAWAY"
+                "{CONN_DEBUG}the peer ended the connection with a GOAWAY"
             )]
         );
         drop(established(
@@ -179,7 +183,7 @@ mod log {
         assert_eq!(
             SAID.take(),
             [format!(
-                "{WARN}the peer ended the connection with a GOAWAY, INTERNAL_ERROR"
+                "{CONN_WARN}the peer ended the connection with a GOAWAY, INTERNAL_ERROR"
             )]
         );
         drop(established(
@@ -194,7 +198,7 @@ mod log {
         assert_eq!(
             SAID.take(),
             [format!(
-                "{WARN}the peer ended the connection with a GOAWAY, its error code 0xabcd"
+                "{CONN_WARN}the peer ended the connection with a GOAWAY, its error code 0xabcd"
             )]
         );
     }
@@ -206,7 +210,7 @@ mod log {
         assert_eq!(
             SAID.take(),
             [format!(
-                "{WARN}stream 1: a Host naming another authority than its :authority: reset with PROTOCOL_ERROR"
+                "{CONN_WARN}stream 1: a Host naming another authority than its :authority: reset with PROTOCOL_ERROR"
             )]
         );
         drop(established(&SAID, &get(3, &[(b"expect", b"200-ok")])));

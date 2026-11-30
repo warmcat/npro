@@ -15,7 +15,7 @@ pub const MAX_PENDING: usize = 50;
 
 /// One of the connection's own frames to send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Pps {
+pub(crate) enum Pps {
     /// The http/1.1 101 answering an h2c upgrade: not a frame.
     H2c101,
     /// Our SETTINGS.
@@ -52,7 +52,7 @@ pub(super) enum Pps {
 /// The queue: a ring with one spare place, so a GOAWAY can always be
 /// queued when the rest is full.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Queue {
+pub(crate) struct Queue {
     items: [Option<Pps>; MAX_PENDING + 1],
     head: usize,
     len: usize,
@@ -60,10 +60,10 @@ pub(super) struct Queue {
 
 /// The queue is full: [`Queue::push`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Full;
+pub(crate) struct Full;
 
 impl Queue {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             items: [None; MAX_PENDING + 1],
             head: 0,
@@ -72,11 +72,11 @@ impl Queue {
     }
 
     #[cfg(test)]
-    pub(super) const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.len
     }
 
-    pub(super) const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
@@ -90,7 +90,7 @@ impl Queue {
 
     /// Queues `p` at the tail, if there is room: the GOAWAY may take the
     /// spare place, nothing else may.
-    pub(super) fn push(&mut self, p: Pps) -> Result<(), Full> {
+    pub(crate) fn push(&mut self, p: Pps) -> Result<(), Full> {
         let cap = if matches!(p, Pps::Goaway { .. }) {
             MAX_PENDING.saturating_add(1)
         } else {
@@ -111,7 +111,7 @@ impl Queue {
     /// is and the sum stays under 2^31: whether it did.  C's
     /// `lws_h2_pps_window_update()`: grants are additive, and each would
     /// otherwise take its own place.
-    pub(super) fn coalesce_window(&mut self, sid: StreamId, credit: u32) -> bool {
+    pub(crate) fn coalesce_window(&mut self, sid: StreamId, credit: u32) -> bool {
         for i in 0..self.len {
             let at = self.slot(i);
             if let Some(Some(Pps::WindowUpdate { sid: s, credit: c })) = self.items.get_mut(at) {
@@ -125,7 +125,7 @@ impl Queue {
     }
 
     /// The oldest, without taking it.
-    pub(super) fn peek(&self) -> Option<Pps> {
+    pub(crate) fn peek(&self) -> Option<Pps> {
         if self.len == 0 {
             return None;
         }
@@ -133,7 +133,7 @@ impl Queue {
     }
 
     /// Takes the oldest.
-    pub(super) fn pop(&mut self) -> Option<Pps> {
+    pub(crate) fn pop(&mut self) -> Option<Pps> {
         let p = self.peek()?;
         if let Some(s) = self.items.get_mut(self.head) {
             *s = None;
@@ -144,7 +144,7 @@ impl Queue {
     }
 
     /// Drops everything waiting.
-    pub(super) const fn clear(&mut self) {
+    pub(crate) const fn clear(&mut self) {
         self.head = 0;
         self.len = 0;
     }

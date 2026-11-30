@@ -14,6 +14,11 @@
 //!   table in the caller's storage, and the encoder;
 //! - [`server`]: a server connection and its streams.
 //!
+//! The connection itself, the frames, SETTINGS, header blocks, flow
+//! control and each stream's h2 state, is one implementation for either
+//! end (the private `conn`), as C's parser is; `server` is what a server
+//! makes of it.
+//!
 //! Nothing here owns a socket or reads a clock: bytes come in as the
 //! caller's slices, output goes into the caller's buffer, and time is a
 //! value passed in.
@@ -21,6 +26,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod conn;
 pub mod frame;
 pub mod hpack;
 pub mod huffman;
