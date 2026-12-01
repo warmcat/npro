@@ -55,10 +55,7 @@ impl Scratch {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir)?;
+        private_dir_builder().create(&dir)?;
         Ok(Self { dir })
     }
 
@@ -85,6 +82,23 @@ impl Scratch {
     pub fn join<P: AsRef<Path>>(&self, name: P) -> PathBuf {
         self.dir.join(name)
     }
+}
+
+/// A builder for a directory only this user may enter.
+#[cfg(unix)]
+fn private_dir_builder() -> fs::DirBuilder {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+}
+
+/// A builder for a directory: the system's defaults decide who else may
+/// enter it, there being no mode bits to set.
+#[cfg(not(unix))]
+fn private_dir_builder() -> fs::DirBuilder {
+    fs::DirBuilder::new()
 }
 
 impl Drop for Scratch {
