@@ -22,7 +22,7 @@
 		"rocky9/aarch64-a72a55-rk3588/gcc": {
 			"build": [ "scripts/sai.sh ${cmake}" ]
 		},
-		"linux-ubuntu-2404/aarch64-a72-bcm2711-rpi4/gcc": {
+		"linux-debian13/x86_64-amd/gcc": {
 			"build": [ "scripts/sai.sh ${cmake}" ]
 		},
 		"ubuntu-noble/riscv64/gcc": {
