@@ -211,8 +211,15 @@ mod jose {
             let token = npro(&["jws", "-s", alg, "-k", private], PAYLOAD).ok();
             assert_eq!(token.split(|b| *b == b'.').count(), 3, "{alg}");
             // nothing after it, as C's tools write one; white space
-            // after one is passed over
-            assert!(token.last().is_some_and(u8::is_ascii_alphanumeric), "{alg}");
+            // after one is passed over.  The last character is
+            // base64url, so it may be '-' or '_' as well: an ES384 or
+            // ES512 signature fills its last one's six bits
+            assert!(
+                token
+                    .last()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+                "{alg}"
+            );
             let mut lined = token.clone();
             lined.extend_from_slice(b"\r\n");
             assert_eq!(npro(&["jws", "-k", public], &lined).ok(), PAYLOAD, "{alg}");
