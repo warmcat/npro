@@ -958,17 +958,28 @@ mod tests {
         }
     }
 
+    /// Stops a host's threads when it goes, however the scope holding it
+    /// ends.
+    struct Stopper<'h>(&'h Host);
+
+    impl Drop for Stopper<'_> {
+        fn drop(&mut self) {
+            self.0.stop.store(true, Ordering::Release);
+        }
+    }
+
     /// Runs `body` with a pool of `limits` over a host, its threads
-    /// started, and stops them after.
-    fn with_pool<'j>(limits: Tasks, body: impl FnOnce(&Pool<'j, &'j Host>, &'j Host)) {
-        let host: &'j Host = Box::leak(Box::new(Host::default()));
-        let pool: Pool<'j, &'j Host> = Pool::new(limits);
+    /// started, and stops them after: also when `body` panics, so that a
+    /// failed test fails, instead of waiting on its threads for ever.
+    fn with_pool(limits: Tasks, body: impl for<'j> FnOnce(&Pool<'j, &'j Host>, &'j Host)) {
+        let host = &Host::default();
+        let pool = Pool::new(limits);
         thread::scope(|s| {
+            let _stopper = Stopper(host);
             for _ in 0..pool.threads() {
                 s.spawn(|| pool.work(&host));
             }
             body(&pool, host);
-            host.stop.store(true, Ordering::Release);
         });
     }
 
@@ -1189,6 +1200,8 @@ mod tests {
             assert_eq!(link.take(), Some(1));
             assert_eq!(link.give(()), Err(Give::Ended(())));
             drop(link);
+            // the thread tells the stream before it is free again
+            host.wait(|| lock(&pool.waiting).idle == 1);
             let next: Link<(), ()> = pool.start(room(1, 1), count, |_| {}).unwrap();
             host.wait(|| next.state() == State::Finished);
         });
