@@ -16,3 +16,4 @@ pub mod sha1;
 pub mod state;
 pub mod time;
 pub mod utf8;
+pub mod version;

@@ -186,6 +186,12 @@ another's (Andy, 2026-10-12: a provider is admitted where it is chosen),
 and one crate of its own.  `scripts/cli.sh` checks its door and runs its
 tests.  Not published.
 
+Its own build script, `npro-cli/build.rs`, asks the local git which
+commit `npro` is built from, for `--version`: read-only, no network, and
+never a reason for the build to fail.  It is here rather than in
+npro-core so that npro's crates keep having no build script, and nothing
+using them has one to admit.
+
 | crate | why | build script | unsafe | licence |
 |---|---|---|---|---|
 | `caps` 0.5.6 | dropping every capability once the listeners are bound, so code an attacker runs in the server cannot bind a privileged port (Andy, 2026-10-12, rather than `rustix`, which opens the rest of POSIX).  Linux only, as capabilities are; its one dependency is `libc`, admitted already for aws-lc-sys | none | `capget`, `capset` and `prctl`, by `libc` | MIT OR Apache-2.0 |

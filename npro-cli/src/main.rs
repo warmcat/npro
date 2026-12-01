@@ -268,6 +268,17 @@ fn serve(policy: Option<&Path>, fragments: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// npro's version and the git commit it was built from, as `--version`
+/// says them: `0.0.2 (3410e924ac)`, or the version alone where the
+/// build could not tell the commit (build.rs).
+fn build() -> String {
+    let version = npro_core::version::VERSION;
+    match option_env!("NPRO_GIT_REV") {
+        Some(rev) => format!("{version} ({rev})"),
+        None => version.to_owned(),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match parse(&args) {
@@ -283,7 +294,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Version => {
-            println!("npro {}", env!("CARGO_PKG_VERSION"));
+            println!("npro {}", build());
             ExitCode::SUCCESS
         }
         Command::Serve { policy, fragments } => match serve(policy.as_deref(), &fragments) {

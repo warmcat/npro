@@ -85,6 +85,9 @@ allow = [
 
 [bans.build]
 allow-build-scripts = [
+	# npro's utility's own: asks the local git which commit it is built
+	# from, for --version; writes nothing, no network
+	"npro-cli",
 	"rustls",
 	# compiles AWS-LC's C and assembly, carried in the crate, with cc or
 	# cmake; no network
@@ -130,6 +133,22 @@ crate = "aws-lc-rs"
 allow-globs = [
 	"scripts/*.sh",
 	"util/*.rs",
+]
+
+# npro-cli's build script makes its dependencies looked at too
+# (include-dependencies), npro's own among them, and two carry the
+# scripts that made their test fixtures, which no build runs.  They are
+# npro's, reviewed as its code is, so admitted by path, not checksum.
+[[bans.build.bypass]]
+crate = "npro-aws-lc"
+allow = [
+	{ path = "tests/certs/make.sh" },
+]
+
+[[bans.build.bypass]]
+crate = "npro-test"
+allow = [
+	{ path = "gencrypto/make.py" },
 ]
 
 [sources]

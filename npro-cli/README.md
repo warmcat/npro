@@ -18,6 +18,11 @@ npro jwe -k KEY [-e "ALG ENC"] [-f]
 npro --help | --version
 ```
 
+`--version` says npro's version and the git commit it was built from,
+`npro 0.0.2 (3410e924ac)`, with `-dirty` after the commit if the tree
+had changes not committed; the version alone where the build could not
+ask git (build.rs).
+
 `serve` serves everything the policy says until it is killed.  The
 policy is read in layers, each over the last:
 

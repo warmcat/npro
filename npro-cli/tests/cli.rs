@@ -171,6 +171,18 @@ mod cli {
         assert!(help.status.success());
         assert!(String::from_utf8_lossy(&help.stdout).contains("npro serve [--policy FILE]"));
         let version = npro().arg("--version").output().unwrap();
-        assert!(String::from_utf8_lossy(&version.stdout).starts_with("npro "));
+        // npro's own version, and the commit where the build knew it
+        let said = String::from_utf8_lossy(&version.stdout);
+        let ours = npro_core::version::VERSION;
+        let build = match option_env!("NPRO_GIT_REV") {
+            Some(rev) => {
+                let hash = rev.strip_suffix("-dirty").unwrap_or(rev);
+                assert!(hash.len() >= 10, "{rev}");
+                assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()), "{rev}");
+                format!("{ours} ({rev})")
+            }
+            None => ours.to_owned(),
+        };
+        assert_eq!(said.trim_end(), format!("npro {build}"));
     }
 }
