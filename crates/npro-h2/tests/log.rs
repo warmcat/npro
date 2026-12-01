@@ -3,9 +3,12 @@
 //! request refused and for what, which deadline a stream missed, the
 //! peer's own GOAWAY; and nothing until it is told where.
 
-#![expect(
-    unused_crate_dependencies,
-    reason = "an integration test sees all of its crate's dependencies; this one uses npro-core, npro-h1 and npro-h2"
+#![cfg_attr(
+    feature = "ws",
+    expect(
+        unused_crate_dependencies,
+        reason = "an integration test sees all of its crate's dependencies; this one uses npro-core, npro-h1 and npro-h2, not npro-ws, which only the ws feature brings"
+    )
 )]
 
 // held to clippy's rules for tests

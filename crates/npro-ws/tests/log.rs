@@ -3,9 +3,12 @@
 //! or a ping left unanswered, and which; and nothing until it is told
 //! where.
 
-#![expect(
-    unused_crate_dependencies,
-    reason = "an integration test sees all of its crate's dependencies; this one uses npro-core, npro-h1 and npro-ws"
+#![cfg_attr(
+    feature = "pmd",
+    expect(
+        unused_crate_dependencies,
+        reason = "an integration test sees all of its crate's dependencies; this one uses npro-core, npro-h1 and npro-ws, not miniz_oxide, which only the pmd feature brings"
+    )
 )]
 
 // held to clippy's rules for tests
