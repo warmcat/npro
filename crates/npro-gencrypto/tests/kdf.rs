@@ -284,6 +284,12 @@ mod kdf {
             derive(b"password", b"salt", 2, 20),
             hex("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957")
         );
+        // Miri gives each allocation an address of its own: the thousands
+        // of HMACs below run a 32-bit target out of them.  The 64-bit
+        // Miri runs, big-endian among them, keep the rest
+        if cfg!(all(miri, target_pointer_width = "32")) {
+            return;
+        }
         assert_eq!(
             derive(b"password", b"salt", 4096, 20),
             hex("4b007901b765489abead49d926f721d065a429c1")
