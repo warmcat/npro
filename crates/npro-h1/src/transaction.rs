@@ -200,12 +200,15 @@ pub fn check_header(name: &[u8], value: &[u8], reserved: &[&[u8]]) -> Result<(),
     Ok(())
 }
 
-/// C's reason phrase for a status code, empty for one it has none for.
+/// C's reason phrase for a status code, empty for one it has none for;
+/// and for 206, which C has none for, the standard's, since a server
+/// that answers ranges says it on every one.
 ///
 /// ```
 /// use npro_h1::transaction::reason;
 ///
 /// assert_eq!(reason(200), b"OK");
+/// assert_eq!(reason(206), b"Partial Content");
 /// assert_eq!(reason(431), b"Request Header Fields Too Large");
 /// assert_eq!(reason(299), b"");
 /// ```
@@ -242,6 +245,7 @@ pub fn reason(code: u16) -> &'static [u8] {
     match code {
         100 => b"Continue",
         200 => b"OK",
+        206 => b"Partial Content",
         304 => b"Not Modified",
         300..=399 => b"Redirect",
         400..=417 => E400
