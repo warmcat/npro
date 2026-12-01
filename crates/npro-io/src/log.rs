@@ -113,15 +113,19 @@ impl Sink for Stderr {
 /// line is one `write_all`, under this sink's lock, then flushed; one
 /// that fails is lost, a log having nowhere to say so.
 ///
+/// A buffer can be a `static` as it stands, [`Lines::new`] being `const`;
+/// a writer opened at run time, a `File`, is leaked once with
+/// `Box::leak`, living as long as the process as a logger does.
+///
 /// ```
 /// use npro_core::log::{Level, Log};
 /// use npro_io::log::Lines;
 ///
-/// let sink: &'static Lines<Vec<u8>> = Box::leak(Box::new(Lines::new(Level::Info, Vec::new())));
-/// let log = Log::to(sink);
+/// static SINK: Lines<Vec<u8>> = Lines::new(Level::Info, Vec::new());
+/// let log = Log::to(&SINK);
 /// npro_core::info!(log, on "listener 0", "listening on {}", "[::]:443");
 /// npro_core::debug!(log, "not wanted");
-/// let wrote = sink.with(|w| String::from_utf8(w.clone()).unwrap());
+/// let wrote = SINK.with(|w| String::from_utf8(w.clone()).unwrap());
 /// assert!(wrote.ends_with("] I: [listener 0] listening on [::]:443\n"), "{wrote}");
 /// assert_eq!(wrote.lines().count(), 1);
 /// ```
@@ -226,7 +230,6 @@ impl Sink for ToLog {
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
-    use alloc::boxed::Box;
     use alloc::vec::Vec;
     use npro_core::log::Log;
 
@@ -252,13 +255,12 @@ mod tests {
 
     #[test]
     fn lines_go_whole_and_only_at_the_threshold() {
-        let sink: &'static Lines<Vec<u8>> =
-            Box::leak(Box::new(Lines::new(Level::Warn, Vec::new())));
-        let log = Log::to(sink);
+        static SINK: Lines<Vec<u8>> = Lines::new(Level::Warn, Vec::new());
+        let log = Log::to(&SINK);
         npro_core::error!(log, "one");
         npro_core::warn!(log, on 2, "two");
         npro_core::info!(log, "three");
-        let wrote = sink.with(|w| String::from_utf8_lossy(w).into_owned());
+        let wrote = SINK.with(|w| String::from_utf8_lossy(w).into_owned());
         let lines: Vec<&str> = wrote.lines().collect();
         assert_eq!(lines.len(), 2, "{wrote}");
         assert!(lines[0].ends_with("] E: one"), "{wrote}");

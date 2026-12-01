@@ -313,22 +313,21 @@ mod connect {
     #[test]
     #[cfg_attr(miri, ignore = "sockets: native runs keep it")]
     fn a_connection_that_cannot_be_made_is_told_so() {
+        static SAID: Lines<Vec<u8>> = Lines::new(Level::Warn, Vec::new());
         // bound then dropped: nothing listens there
         let addr = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap();
         let until = AtomicBool::new(false);
-        let said: &'static Lines<Vec<u8>> =
-            Box::leak(Box::new(Lines::new(Level::Warn, Vec::new())));
         let mut one = One::new(&addr.to_string());
-        one.log = Log::to(said);
+        one.log = Log::to(&SAID);
         let host = run(one, &until);
         assert!(host.failed);
         assert!(host.driver.is_none());
         // and the adapter said why, which the host is not told: the
         // system's own words for it
-        let said = said.with(|w| String::from_utf8_lossy(w).into_owned());
+        let said = SAID.with(|w| String::from_utf8_lossy(w).into_owned());
         assert_eq!(said.lines().count(), 1, "{said}");
         assert!(
             said.contains(&format!(
